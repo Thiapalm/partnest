@@ -2187,7 +2187,7 @@ fn page(state: &AppState, title: &str, body: &str) -> String {
           }}
           * {{ box-sizing: border-box; }}
           body {{ margin: 0; min-height: 100vh; background: var(--bg); color: var(--text);
-                  font: 15px/1.55 Inter, ui-sans-serif, system-ui, -apple-system, sans-serif; }}
+                  font: 13px/1.45 Inter, ui-sans-serif, system-ui, -apple-system, sans-serif; }}
           .shell {{ max-width: 1440px; margin: 0 auto; padding: 22px; }}
           .topbar {{ display: flex; justify-content: space-between; gap: 20px; align-items: center;
                      margin-bottom: 22px; }}
@@ -2212,34 +2212,34 @@ fn page(state: &AppState, title: &str, body: &str) -> String {
           .sidebar a:hover, .sidebar a.active {{ color: var(--primary-strong); background: var(--surface-alt); }}
           .sidebar .status {{ margin-top: 20px; padding: 11px; border: 1px solid var(--border);
                               border-radius: 11px; color: var(--muted); font-size: .78rem; }}
-          main {{ min-width: 0; padding: 30px; border: 1px solid var(--border); border-radius: 20px;
+          main {{ min-width: 0; padding: 22px; border: 1px solid var(--border); border-radius: 16px;
                   background: var(--surface); box-shadow: var(--shadow); }}
-          h1 {{ margin: 0 0 7px; font-size: clamp(1.7rem, 3vw, 2.35rem); letter-spacing: -.04em; }}
-          h2 {{ margin: 28px 0 12px; font-size: 1.15rem; letter-spacing: -.02em; }}
+          h1 {{ margin: 0 0 6px; font-size: clamp(1.35rem, 2.4vw, 1.85rem); letter-spacing: -.035em; }}
+          h2 {{ margin: 22px 0 10px; font-size: 1rem; letter-spacing: -.015em; }}
           p {{ color: var(--muted); }}
           a {{ color: var(--primary-strong); }}
           .eyebrow {{ margin: 0 0 4px; color: var(--primary-strong); font-size: .78rem;
                       font-weight: 800; letter-spacing: .1em; text-transform: uppercase; }}
-          .grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(270px, 1fr)); gap: 16px; }}
-          .card {{ padding: 18px; border: 1px solid var(--border); border-radius: 14px;
+          .grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 12px; }}
+          .card {{ padding: 14px; border: 1px solid var(--border); border-radius: 12px;
                    background: var(--surface); }}
           .card h2 {{ margin-top: 0; }}
-          form {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
-                 gap: 13px; align-items: end; }}
+          form {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+                 gap: 10px; align-items: end; }}
           form.inline {{ display: flex; flex-wrap: wrap; align-items: center; }}
-          label {{ display: grid; gap: 6px; color: var(--muted); font-size: .88rem; font-weight: 650; }}
+          label {{ display: grid; gap: 5px; color: var(--muted); font-size: .78rem; font-weight: 650; }}
           input, select, button {{ width: 100%; border: 1px solid var(--border); border-radius: 10px;
-                                   padding: 10px 12px; color: var(--text); background: var(--surface);
+                                   padding: 8px 10px; color: var(--text); background: var(--surface);
                                    font: inherit; }}
           input:focus, select:focus {{ outline: 3px solid color-mix(in srgb, var(--primary) 22%, transparent);
                                        border-color: var(--primary); }}
-          button {{ width: auto; min-width: 110px; color: white; background: var(--primary);
+          button {{ width: auto; min-width: 88px; color: white; background: var(--primary);
                     border-color: var(--primary); cursor: pointer; font-weight: 750; }}
           button:hover {{ background: var(--primary-strong); }}
           .button {{ display: inline-flex; align-items: center; justify-content: center; width: auto;
-                     min-width: 110px; padding: 10px 12px; border: 1px solid var(--primary);
+                     min-width: 84px; padding: 7px 10px; border: 1px solid var(--primary);
                      border-radius: 10px; color: white; background: var(--primary);
-                     text-decoration: none; font-weight: 750; }}
+                     text-decoration: none; font-size: .78rem; font-weight: 750; }}
           .button.secondary {{ color: var(--text); border-color: var(--border); background: var(--surface); }}
           .button.secondary:hover {{ background: var(--surface-alt); }}
           .muted {{ color: var(--muted); }}
@@ -2247,8 +2247,10 @@ fn page(state: &AppState, title: &str, body: &str) -> String {
                  color: var(--text); background: var(--surface-alt); white-space: pre-wrap; }}
           .table-wrap {{ overflow-x: auto; border: 1px solid var(--border); border-radius: 12px; }}
           table {{ width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }}
-          th, td {{ padding: 11px 13px; border-bottom: 1px solid var(--border); text-align: left; white-space: nowrap; }}
-          th {{ color: var(--muted); background: var(--surface-alt); font-size: .76rem; letter-spacing: .06em; text-transform: uppercase; }}
+          th, td {{ padding: 8px 10px; border-bottom: 1px solid var(--border); text-align: left; white-space: nowrap; }}
+          th {{ color: var(--muted); background: var(--surface-alt); font-size: .68rem; letter-spacing: .06em; text-transform: uppercase; }}
+          th:last-child, td:last-child {{ text-align: right; }}
+          td:last-child .button {{ margin-left: 5px; }}
           tr:last-child td {{ border-bottom: 0; }}
           tr:hover td {{ background: color-mix(in srgb, var(--primary) 5%, transparent); }}
           .badge {{ display: inline-flex; align-items: center; padding: 3px 8px; border-radius: 999px;
@@ -2256,7 +2258,7 @@ fn page(state: &AppState, title: &str, body: &str) -> String {
                     font-size: .75rem; font-weight: 800; }}
           .empty {{ padding: 28px; border: 1px dashed var(--border); border-radius: 13px; color: var(--muted);
                     text-align: center; }}
-          .toolbar {{ display: flex; justify-content: space-between; flex-wrap: wrap; gap: 12px;
+          .toolbar {{ display: flex; justify-content: space-between; flex-wrap: wrap; gap: 9px;
                       align-items: center; margin-bottom: 18px; }}
           .toolbar p {{ margin: 0; }}
           @media (max-width: 800px) {{ .app-layout {{ grid-template-columns: 1fr; }}
