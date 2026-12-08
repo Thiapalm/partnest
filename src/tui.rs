@@ -37,6 +37,10 @@ enum WizardKind {
     ReserveBuild,
     ConsumeBuild,
     RegisterLoss,
+    AddPart,
+    CreateBoard,
+    ImportBom,
+    PurchaseList,
 }
 
 #[derive(Debug)]
@@ -75,12 +79,24 @@ impl Wizard {
             Some(WizardKind::MoveStock) => {
                 ["Componente", "Quantidade", "Origem", "Destino"][self.step]
             }
-            Some(WizardKind::CheckBom | WizardKind::PlanBuild) => ["Placa", "Revisão"][self.step],
+            Some(WizardKind::CheckBom | WizardKind::PlanBuild | WizardKind::PurchaseList) => {
+                ["Placa", "Revisão"][self.step]
+            }
             Some(WizardKind::ReserveBuild) => ["Placa", "Revisão", "Quantidade"][self.step],
             Some(WizardKind::ConsumeBuild) => ["ID da ordem", "Quantidade"][self.step],
             Some(WizardKind::RegisterLoss) => {
                 ["ID da ordem", "Componente", "Quantidade", "Motivo"][self.step]
             }
+            Some(WizardKind::AddPart) => [
+                "Part number",
+                "Company part number",
+                "Fabricante",
+                "MPN",
+                "Descrição",
+                "Categoria (opcional)",
+            ][self.step],
+            Some(WizardKind::CreateBoard) => ["Nome da placa", "Descrição (opcional)"][self.step],
+            Some(WizardKind::ImportBom) => ["Placa", "Revisão", "Arquivo CSV"][self.step],
             None => "",
         }
     }
@@ -93,8 +109,15 @@ impl Wizard {
                 | WizardKind::MoveStock
                 | WizardKind::RegisterLoss,
             ) => 4,
-            Some(WizardKind::CheckBom | WizardKind::PlanBuild | WizardKind::ConsumeBuild) => 2,
-            Some(WizardKind::ReserveBuild) => 3,
+            Some(
+                WizardKind::CheckBom
+                | WizardKind::PlanBuild
+                | WizardKind::ConsumeBuild
+                | WizardKind::PurchaseList
+                | WizardKind::CreateBoard,
+            ) => 2,
+            Some(WizardKind::ReserveBuild | WizardKind::ImportBom) => 3,
+            Some(WizardKind::AddPart) => 6,
             None => 0,
         }
     }
@@ -161,7 +184,7 @@ impl App {
             }
             KeyCode::Char('a') => {
                 self.wizard = Some(Wizard::menu());
-                "Choose an action: 1 receive, 2 issue, 3 move, 4 BOM check, 5 plan, 6 reserve, 7 consume, 8 loss."
+                "Ações: 1 receber, 2 retirar, 3 transferir, 4 verificar BOM, 5 planejar, 6 reservar, 7 consumir, 8 perda, 9 componente, 0 placa, i importar BOM, l compras."
                     .clone_into(&mut self.status);
                 false
             }
@@ -211,6 +234,10 @@ impl App {
                     '6' => Some(WizardKind::ReserveBuild),
                     '7' => Some(WizardKind::ConsumeBuild),
                     '8' => Some(WizardKind::RegisterLoss),
+                    '9' => Some(WizardKind::AddPart),
+                    '0' => Some(WizardKind::CreateBoard),
+                    'i' => Some(WizardKind::ImportBom),
+                    'l' => Some(WizardKind::PurchaseList),
                     _ => None,
                 };
                 if let Some(kind) = kind {
@@ -420,7 +447,11 @@ fn wizard_display(wizard: &Wizard) -> String {
                 5  Planejar montagem\n\
                 6  Reservar montagem\n\
                 7  Consumir montagem\n\
-                8  Registrar perda\n\n\
+                8  Registrar perda\n\
+                9  Adicionar componente\n\
+                0  Criar placa\n\
+                i  Importar BOM\n\
+                l  Gerar lista de compras\n\n\
                 Escolha uma opção ou pressione Esc."
             .to_owned();
     }
@@ -444,9 +475,14 @@ fn wizard_title(kind: WizardKind) -> &'static str {
         WizardKind::ReserveBuild => "Reservar montagem",
         WizardKind::ConsumeBuild => "Consumir montagem",
         WizardKind::RegisterLoss => "Registrar perda",
+        WizardKind::AddPart => "Adicionar componente",
+        WizardKind::CreateBoard => "Criar placa",
+        WizardKind::ImportBom => "Importar BOM",
+        WizardKind::PurchaseList => "Gerar lista de compras",
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn wizard_tokens(kind: WizardKind, values: &[String]) -> Vec<String> {
     match kind {
         WizardKind::ReceiveStock => {
@@ -532,6 +568,55 @@ fn wizard_tokens(kind: WizardKind, values: &[String]) -> Vec<String> {
             "--reason".to_owned(),
             values[3].clone(),
         ],
+        WizardKind::AddPart => {
+            let mut tokens = vec![
+                "add-part".to_owned(),
+                "--part-number".to_owned(),
+                values[0].clone(),
+                "--company-part-number".to_owned(),
+                values[1].clone(),
+                "--manufacturer".to_owned(),
+                values[2].clone(),
+                "--manufacturer-part-number".to_owned(),
+                values[3].clone(),
+                "--description".to_owned(),
+                values[4].clone(),
+            ];
+            if !values[5].is_empty() {
+                tokens.extend(["--category".to_owned(), values[5].clone()]);
+            }
+            tokens
+        }
+        WizardKind::CreateBoard => {
+            let mut tokens = vec![
+                "board".to_owned(),
+                "create".to_owned(),
+                "--name".to_owned(),
+                values[0].clone(),
+            ];
+            if !values[1].is_empty() {
+                tokens.extend(["--description".to_owned(), values[1].clone()]);
+            }
+            tokens
+        }
+        WizardKind::ImportBom => vec![
+            "bom".to_owned(),
+            "import".to_owned(),
+            "--board".to_owned(),
+            values[0].clone(),
+            "--revision".to_owned(),
+            values[1].clone(),
+            "--file".to_owned(),
+            values[2].clone(),
+        ],
+        WizardKind::PurchaseList => vec![
+            "bom".to_owned(),
+            "purchase-list".to_owned(),
+            "--board".to_owned(),
+            values[0].clone(),
+            "--revision".to_owned(),
+            values[1].clone(),
+        ],
     }
 }
 
@@ -591,6 +676,56 @@ mod tests {
             vec!["build", "loss", "--reason", "assembly damage"]
         );
         assert!(super::tokenize("build --board 'controller").is_err());
+    }
+
+    #[test]
+    fn builds_tokens_for_guided_component_and_bom_actions() {
+        assert_eq!(
+            super::wizard_tokens(
+                super::WizardKind::AddPart,
+                &[
+                    "PART-1".to_owned(),
+                    "CMP-1".to_owned(),
+                    "TI".to_owned(),
+                    "LM7805".to_owned(),
+                    "Regulator".to_owned(),
+                    String::new(),
+                ],
+            ),
+            vec![
+                "add-part",
+                "--part-number",
+                "PART-1",
+                "--company-part-number",
+                "CMP-1",
+                "--manufacturer",
+                "TI",
+                "--manufacturer-part-number",
+                "LM7805",
+                "--description",
+                "Regulator",
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            super::wizard_tokens(
+                super::WizardKind::PurchaseList,
+                &["controller".to_owned(), "A".to_owned()],
+            ),
+            vec![
+                "bom",
+                "purchase-list",
+                "--board",
+                "controller",
+                "--revision",
+                "A",
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect::<Vec<_>>()
+        );
     }
 
     #[test]
