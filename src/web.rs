@@ -803,17 +803,47 @@ async fn index(State(state): State<Arc<AppState>>) -> ResultHtml {
     let pt = matches!(state.language, Language::PortugueseBrazil);
     let connection = connection(&state)?;
     let metrics = dashboard_metrics(&connection)?;
+    let overview = format!(
+        "<div class=\"table-wrap\"><table><thead><tr><th>{}</th><th>{}</th><th>{}</th><th>{}</th></tr></thead><tbody>\
+         <tr><td>{}</td><td><span class=\"badge\">{}</span></td><td>{}</td><td><a class=\"button secondary\" href=\"/parts\">{}</a></td></tr>\
+         <tr><td>{}</td><td><span class=\"badge\">{}</span></td><td>{}</td><td><a class=\"button secondary\" href=\"/stock\">{}</a></td></tr>\
+         <tr><td>{}</td><td><span class=\"badge\">{}</span></td><td>{}</td><td><a class=\"button secondary\" href=\"/boards\">{}</a></td></tr>\
+         <tr><td>{}</td><td><span class=\"badge\">{}</span></td><td>{}</td><td><a class=\"button secondary\" href=\"/reports/build\">{}</a></td></tr>\
+         </tbody></table></div>",
+        if pt { "Módulo" } else { "Module" },
+        if pt { "Estado" } else { "Status" },
+        if pt { "Quantidade" } else { "Count" },
+        if pt { "Ações" } else { "Actions" },
+        if pt { "Componentes" } else { "Components" },
+        if pt {
+            "Catálogo ativo"
+        } else {
+            "Catalog ready"
+        },
+        metrics.0,
+        if pt { "Abrir" } else { "Open" },
+        if pt { "Estoque" } else { "Stock" },
+        if pt {
+            "Itens disponíveis"
+        } else {
+            "Available items"
+        },
+        metrics.1,
+        if pt { "Abrir" } else { "Open" },
+        if pt { "Compras" } else { "Purchasing" },
+        if pt { "Listas abertas" } else { "Open lists" },
+        metrics.2,
+        if pt { "Abrir" } else { "Open" },
+        if pt { "Montagens" } else { "Builds" },
+        if pt { "Ordens ativas" } else { "Active orders" },
+        metrics.3,
+        if pt { "Abrir" } else { "Open" },
+    );
     Ok(Html(page(
         &state,
         if pt { "Painel" } else { "Dashboard" },
         &format!(
-            "<p>{}</p>
-             <div class=\"grid\">
-               <a class=\"card\" href=\"/parts\"><p class=\"eyebrow\">{}</p><h2>{}</h2><strong>{}</strong></a>
-               <a class=\"card\" href=\"/stock\"><p class=\"eyebrow\">{}</p><h2>{}</h2><strong>{}</strong></a>
-               <a class=\"card\" href=\"/boards\"><p class=\"eyebrow\">{}</p><h2>{}</h2><strong>{}</strong></a>
-               <a class=\"card\" href=\"/boards\"><p class=\"eyebrow\">{}</p><h2>{}</h2><strong>{}</strong></a>
-             </div>
+            "<p>{}</p>{}
              <div class=\"grid\">
              <section class=\"card\"><h2>{}</h2><p>{}</p>
                <a href=\"/parts\">{}</a> · <a href=\"/stock\">{}</a> · <a href=\"/boards\">{}</a>
@@ -845,18 +875,7 @@ async fn index(State(state): State<Arc<AppState>>) -> ResultHtml {
             } else {
                 "Local database and offline mode are active."
             },
-            if pt { "Catálogo" } else { "Catalog" },
-            if pt { "Componentes" } else { "Components" },
-            metrics.0,
-            if pt { "Disponibilidade" } else { "Availability" },
-            if pt { "Com estoque" } else { "In stock" },
-            metrics.1,
-            if pt { "Compras" } else { "Purchasing" },
-            if pt { "Listas abertas" } else { "Open lists" },
-            metrics.2,
-            if pt { "Montagens" } else { "Builds" },
-            if pt { "Ordens ativas" } else { "Active orders" },
-            metrics.3,
+            overview,
             if pt {
                 "Cadastros e operações"
             } else {
