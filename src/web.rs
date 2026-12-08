@@ -140,6 +140,11 @@ struct BomQuery {
 }
 
 #[derive(Debug, Deserialize)]
+struct PurchaseListQuery {
+    list_id: i64,
+}
+
+#[derive(Debug, Deserialize)]
 struct PurchaseReceiveForm {
     list_id: i64,
     part: String,
@@ -236,7 +241,10 @@ fn router(state: Arc<AppState>) -> Router {
         .route("/boards/add", post(add_board))
         .route("/bom/import", post(import_bom))
         .route("/bom/check", get(check_bom))
-        .route("/bom/purchase-list", post(purchase_list))
+        .route(
+            "/bom/purchase-list",
+            get(show_purchase_list).post(purchase_list),
+        )
         .route("/bom/receive", post(receive_purchase))
         .route("/build/plan", get(build_plan))
         .route("/build/reserve", post(build_reserve))
@@ -723,6 +731,11 @@ async fn boards(State(state): State<Arc<AppState>>) -> ResultHtml {
                <button type=\"submit\">{}</button>
              </form>
              <h2>{}</h2>
+             <form method=\"get\" action=\"/bom/purchase-list\">
+               <input name=\"list_id\" type=\"number\" min=\"1\" placeholder=\"{}\" required>
+               <button type=\"submit\">{}</button>
+             </form>
+             <h2>{}</h2>
              <form method=\"get\" action=\"/build/plan\">
                <input name=\"board\" placeholder=\"{}\" required>
                <input name=\"revision\" placeholder=\"{}\" required>
@@ -789,6 +802,9 @@ async fn boards(State(state): State<Arc<AppState>>) -> ResultHtml {
             if pt { "Lote (opcional)" } else { "Lot (optional)" },
             if pt { "Custo unitário (opcional)" } else { "Unit cost (optional)" },
             if pt { "Receber" } else { "Receive" },
+            if pt { "Consultar lista de compras" } else { "Show purchase list" },
+            if pt { "ID da lista" } else { "List ID" },
+            if pt { "Consultar" } else { "Show" },
             if pt { "Planejar montagem" } else { "Plan build" },
             if pt { "Placa" } else { "Board" },
             if pt { "Revisão" } else { "Revision" },
@@ -903,6 +919,32 @@ async fn purchase_list(
         "PartNest",
         &format!(
             "<p>{}</p><p><a href=\"/boards\">Back to boards</a></p>",
+            escape_html(&result)
+        ),
+    )))
+}
+
+async fn show_purchase_list(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<PurchaseListQuery>,
+) -> ResultHtml {
+    let connection = connection(&state)?;
+    let result = bom::show_purchase_list(&connection, query.list_id)?;
+    let pt = matches!(state.language, Language::PortugueseBrazil);
+    Ok(Html(page(
+        &state,
+        if pt {
+            "Lista de compras"
+        } else {
+            "Purchase list"
+        },
+        &format!(
+            "<p><a href=\"/boards\">{}</a></p><pre>{}</pre>",
+            if pt {
+                "Voltar para placas"
+            } else {
+                "Back to boards"
+            },
             escape_html(&result)
         ),
     )))

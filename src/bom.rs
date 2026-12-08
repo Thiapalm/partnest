@@ -341,6 +341,55 @@ pub(crate) fn create_purchase_list(
     ))
 }
 
+pub(crate) fn show_purchase_list(connection: &Connection, list_id: i64) -> Result<String> {
+    let mut statement = connection
+        .prepare(
+            "SELECT pl.identifier, pl.required_quantity, pl.available_quantity,
+                    pl.missing_quantity, pl.received_quantity,
+                    COALESCE(pl.reason, '')
+             FROM purchase_lines pl
+             WHERE pl.purchase_list_id = ?1
+             ORDER BY pl.id",
+        )
+        .map_err(operation_error)?;
+    let rows = statement
+        .query_map(params![list_id], |row| {
+            Ok(format!(
+                "{}\trequired={:.3}\tavailable={:.3}\tmissing={:.3}\treceived={:.3}\t{}",
+                row.get::<_, String>(0)?,
+                row.get::<_, f64>(1)?,
+                row.get::<_, f64>(2)?,
+                row.get::<_, f64>(3)?,
+                row.get::<_, f64>(4)?,
+                row.get::<_, String>(5)?
+            ))
+        })
+        .map_err(operation_error)?;
+    let mut output = String::new();
+    for row in rows {
+        output.push_str(&row.map_err(operation_error)?);
+        output.push('\n');
+    }
+    if output.is_empty() {
+        return Err(AppError::Operation(format!(
+            "purchase list not found or has no lines: {list_id}"
+        )));
+    }
+    let status: String = connection
+        .query_row(
+            "SELECT status FROM purchase_lists WHERE id = ?1",
+            params![list_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(operation_error)?
+        .ok_or_else(|| AppError::Operation(format!("purchase list not found: {list_id}")))?;
+    Ok(format!(
+        "list={list_id}\tstatus={status}\n{}",
+        output.trim_end()
+    ))
+}
+
 #[allow(clippy::too_many_lines)]
 pub(crate) fn receive_purchase(
     connection: &Connection,
@@ -608,7 +657,7 @@ mod tests {
     use super::{
         BoardInput, BomImportInput, PurchaseReceiptInput, apply_migration,
         apply_purchase_receiving_migration, check_bom, create_board, create_purchase_list,
-        import_bom, receive_purchase,
+        import_bom, receive_purchase, show_purchase_list,
     };
     use crate::{
         catalog::{PartInput, add_part, apply_migration as apply_catalog_migration},
@@ -770,6 +819,8 @@ mod tests {
         assert_eq!(status, "partial");
         let stock = crate::inventory::stock(&connection, None).expect("stock should be listed");
         assert!(stock.contains("1.000"));
+        let details = show_purchase_list(&connection, list_id).expect("list should be shown");
+        assert!(details.contains("received=1.000"));
         fs::remove_file(path).expect("fixture should be removed");
     }
 }

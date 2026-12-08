@@ -78,6 +78,7 @@ COMMANDS:
     bom import        Import a KiCad BOM
     bom check         Check BOM availability
     bom purchase-list Generate a purchase list
+    bom purchase-show Show purchase list lines
     bom receive       Receive a purchase list line into stock
     build plan        Check buildable quantity
     build reserve     Reserve stock for a build
@@ -124,6 +125,7 @@ COMANDOS:
     bom import        Importa uma BOM do KiCad
     bom check         Verifica a disponibilidade da BOM
     bom purchase-list Gera uma lista de compras
+    bom purchase-show Exibe linhas da lista de compras
     bom receive       Recebe uma linha da lista de compras no estoque
     build plan        Verifica a quantidade montável
     build reserve     Reserva estoque para uma montagem
@@ -226,6 +228,9 @@ enum Command {
         revision: String,
     },
     PurchaseReceive(bom::PurchaseReceiptInput),
+    PurchaseShow {
+        list_id: i64,
+    },
     BuildPlan {
         board: String,
         revision: String,
@@ -280,6 +285,9 @@ where
         }
         Command::PurchaseReceive(input) => {
             run_data_command(&options, Command::PurchaseReceive(input))
+        }
+        Command::PurchaseShow { list_id } => {
+            run_data_command(&options, Command::PurchaseShow { list_id })
         }
         Command::BuildPlan { board, revision } => {
             run_data_command(&options, Command::BuildPlan { board, revision })
@@ -1027,6 +1035,26 @@ fn parse_bom_command(arguments: &[String]) -> Result<(Command, usize)> {
                 arguments.len(),
             ))
         }
+        "purchase-show" => {
+            let mut list_id = None;
+            parse_pairs(&arguments[1..], |option, value| match option {
+                "--list" => {
+                    list_id = Some(value.parse::<i64>().map_err(|_| {
+                        AppError::InvalidArguments("error: --list must be an integer".to_owned())
+                    })?);
+                    Ok(())
+                }
+                _ => Err(AppError::InvalidArguments(format!(
+                    "error: unexpected bom purchase-show option '{option}'"
+                ))),
+            })?;
+            Ok((
+                Command::PurchaseShow {
+                    list_id: required_value(list_id, "--list")?,
+                },
+                arguments.len(),
+            ))
+        }
         _ => Err(AppError::InvalidArguments(format!(
             "error: unsupported bom subcommand '{subcommand}'"
         ))),
@@ -1294,6 +1322,7 @@ fn run_data_command(options: &Options, command: Command) -> Result<String> {
             bom::create_purchase_list(&connection, &board, &revision)
         }
         Command::PurchaseReceive(input) => bom::receive_purchase(&connection, &input),
+        Command::PurchaseShow { list_id } => bom::show_purchase_list(&connection, list_id),
         Command::BuildPlan { board, revision } => build::plan(&connection, &board, &revision),
         Command::BuildReserve(input) => build::reserve(&connection, &input),
         Command::BuildConsume(input) => build::consume(&connection, &input),
