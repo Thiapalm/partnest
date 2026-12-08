@@ -4,10 +4,12 @@ use axum::{
     Form, Router,
     extract::{Query, State},
     http::StatusCode,
-    response::{Html, IntoResponse, Response},
+    response::{Html, IntoResponse, Json, Response},
     routing::{get, post},
 };
-use serde::Deserialize;
+use rusqlite::params;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use tokio::runtime::Builder;
 
 use crate::{
@@ -70,6 +72,43 @@ struct StockMoveForm {
 #[derive(Debug, Deserialize)]
 struct StockQuery {
     search: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct ApiPart {
+    part_number: String,
+    company_part_number: String,
+    manufacturer: String,
+    manufacturer_part_number: String,
+    description: String,
+    category: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct ApiStockRow {
+    part_number: String,
+    location: String,
+    quantity_on_hand: f64,
+    quantity_reserved: f64,
+    quantity_available: f64,
+}
+
+#[derive(Debug, Serialize)]
+struct ApiStockReport {
+    rows: Vec<ApiStockReportRow>,
+    total_on_hand: f64,
+    total_reserved: f64,
+    total_available: f64,
+    total_value: f64,
+}
+
+#[derive(Debug, Serialize)]
+struct ApiStockReportRow {
+    part_number: String,
+    quantity_on_hand: f64,
+    quantity_reserved: f64,
+    quantity_available: f64,
+    estimated_value: f64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -230,6 +269,11 @@ fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/", get(index))
         .route("/health", get(health))
+        .route("/api/v1/health", get(api_health))
+        .route("/api/v1/openapi.json", get(openapi))
+        .route("/api/v1/parts", get(api_parts))
+        .route("/api/v1/stock", get(api_stock))
+        .route("/api/v1/reports/stock", get(api_stock_report))
         .route("/parts", get(parts))
         .route("/parts/add", post(add_part))
         .route("/export", post(export_data))
@@ -268,6 +312,174 @@ fn router(state: Arc<AppState>) -> Router {
 
 async fn health() -> &'static str {
     "ok"
+}
+
+async fn api_health() -> Json<Value> {
+    Json(json!({ "status": "ok", "service": "partnest", "api_version": "v1" }))
+}
+
+async fn openapi() -> Json<Value> {
+    Json(json!({
+        "openapi": "3.0.3",
+        "info": {
+            "title": "PartNest API",
+            "version": "1.0.0",
+            "description": "Local offline-first API for electronic component inventory"
+        },
+        "paths": {
+            "/api/v1/health": {
+                "get": {
+                    "responses": { "200": { "description": "Service health" } }
+                }
+            },
+            "/api/v1/parts": {
+                "get": {
+                    "parameters": [{
+                        "name": "search",
+                        "in": "query",
+                        "required": false,
+                        "schema": { "type": "string" }
+                    }],
+                    "responses": { "200": { "description": "Catalog components" } }
+                }
+            },
+            "/api/v1/stock": {
+                "get": {
+                    "parameters": [{
+                        "name": "search",
+                        "in": "query",
+                        "required": false,
+                        "schema": { "type": "string" }
+                    }],
+                    "responses": { "200": { "description": "Stock balances" } }
+                }
+            },
+            "/api/v1/reports/stock": {
+                "get": {
+                    "responses": { "200": { "description": "Stock valuation report" } }
+                }
+            }
+        }
+    }))
+}
+
+async fn api_parts(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<StockQuery>,
+) -> Result<Json<Vec<ApiPart>>> {
+    let connection = connection(&state)?;
+    let pattern = query.search.map(|value| format!("%{value}%"));
+    let mut statement = connection
+        .prepare(
+            "SELECT p.part_number, p.company_part_number, m.name,
+                    p.manufacturer_part_number, p.description, p.category
+             FROM parts p
+             JOIN manufacturers m ON m.id = p.manufacturer_id
+             WHERE (?1 IS NULL OR p.part_number LIKE ?1
+                    OR p.company_part_number LIKE ?1
+                    OR p.manufacturer_part_number LIKE ?1
+                    OR p.description LIKE ?1)
+             ORDER BY p.part_number",
+        )
+        .map_err(operation_error)?;
+    let rows = statement
+        .query_map(params![pattern], |row| {
+            Ok(ApiPart {
+                part_number: row.get(0)?,
+                company_part_number: row.get(1)?,
+                manufacturer: row.get(2)?,
+                manufacturer_part_number: row.get(3)?,
+                description: row.get(4)?,
+                category: row.get(5)?,
+            })
+        })
+        .map_err(operation_error)?;
+    rows.map(|row| row.map_err(operation_error))
+        .collect::<Result<Vec<_>>>()
+        .map(Json)
+}
+
+async fn api_stock(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<StockQuery>,
+) -> Result<Json<Vec<ApiStockRow>>> {
+    let connection = connection(&state)?;
+    let pattern = query.search.map(|value| format!("%{value}%"));
+    let mut statement = connection
+        .prepare(
+            "SELECT p.part_number, l.name, b.quantity_on_hand,
+                    b.quantity_reserved, b.quantity_available
+             FROM stock_balances b
+             JOIN parts p ON p.id = b.part_id
+             JOIN locations l ON l.id = b.location_id
+             WHERE (?1 IS NULL OR p.part_number LIKE ?1
+                    OR p.company_part_number LIKE ?1
+                    OR p.manufacturer_part_number LIKE ?1)
+             ORDER BY p.part_number, l.name",
+        )
+        .map_err(operation_error)?;
+    let rows = statement
+        .query_map(params![pattern], |row| {
+            Ok(ApiStockRow {
+                part_number: row.get(0)?,
+                location: row.get(1)?,
+                quantity_on_hand: row.get(2)?,
+                quantity_reserved: row.get(3)?,
+                quantity_available: row.get(4)?,
+            })
+        })
+        .map_err(operation_error)?;
+    rows.map(|row| row.map_err(operation_error))
+        .collect::<Result<Vec<_>>>()
+        .map(Json)
+}
+
+async fn api_stock_report(State(state): State<Arc<AppState>>) -> Result<Json<ApiStockReport>> {
+    let connection = connection(&state)?;
+    let mut statement = connection
+        .prepare(
+            "SELECT p.part_number,
+                    COALESCE(SUM(b.quantity_on_hand), 0),
+                    COALESCE(SUM(b.quantity_reserved), 0),
+                    COALESCE(SUM(b.quantity_available), 0),
+                    COALESCE((
+                        SELECT SUM(sl.quantity_on_hand * COALESCE(sl.unit_cost, 0))
+                        FROM stock_lots sl
+                        WHERE sl.part_id = p.id
+                    ), 0)
+             FROM parts p
+             LEFT JOIN stock_balances b ON b.part_id = p.id
+             GROUP BY p.id, p.part_number
+             HAVING COALESCE(SUM(b.quantity_on_hand), 0) > 0
+                 OR COALESCE(SUM(b.quantity_reserved), 0) > 0
+             ORDER BY p.part_number",
+        )
+        .map_err(operation_error)?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok(ApiStockReportRow {
+                part_number: row.get(0)?,
+                quantity_on_hand: row.get(1)?,
+                quantity_reserved: row.get(2)?,
+                quantity_available: row.get(3)?,
+                estimated_value: row.get(4)?,
+            })
+        })
+        .map_err(operation_error)?;
+    let rows = rows
+        .map(|row| row.map_err(operation_error))
+        .collect::<Result<Vec<_>>>()?;
+    let total_on_hand = rows.iter().map(|row| row.quantity_on_hand).sum();
+    let total_reserved = rows.iter().map(|row| row.quantity_reserved).sum();
+    let total_available = rows.iter().map(|row| row.quantity_available).sum();
+    let total_value = rows.iter().map(|row| row.estimated_value).sum();
+    Ok(Json(ApiStockReport {
+        rows,
+        total_on_hand,
+        total_reserved,
+        total_available,
+        total_value,
+    }))
 }
 
 async fn index(State(state): State<Arc<AppState>>) -> Html<String> {
@@ -1241,6 +1453,10 @@ async fn build_cancel(
 }
 
 type ResultHtml = Result<Html<String>>;
+
+fn operation_error(error: impl std::fmt::Display) -> AppError {
+    AppError::Operation(error.to_string())
+}
 
 fn connection(state: &AppState) -> Result<rusqlite::Connection> {
     let path = database_path(&state.data_dir);
