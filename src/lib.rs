@@ -79,6 +79,7 @@ COMMANDS:
     bom import        Import a KiCad BOM
     bom import-xml    Import a KiCad XML BOM
     bom check         Check BOM availability
+    bom report        Show estimated BOM cost
     bom purchase-list Generate a purchase list
     bom purchase-show Show purchase list lines
     bom substitute-add Add an approved BOM substitute
@@ -130,6 +131,7 @@ COMANDOS:
     bom import        Importa uma BOM do KiCad
     bom import-xml    Importa uma BOM XML do KiCad
     bom check         Verifica a disponibilidade da BOM
+    bom report        Exibe o custo estimado da BOM
     bom purchase-list Gera uma lista de compras
     bom purchase-show Exibe linhas da lista de compras
     bom substitute-add Adiciona um substituto aprovado à BOM
@@ -233,6 +235,10 @@ enum Command {
         board: String,
         revision: String,
     },
+    BomReport {
+        board: String,
+        revision: String,
+    },
     PurchaseList {
         board: String,
         revision: String,
@@ -292,6 +298,9 @@ where
         Command::ImportBomXml(input) => run_data_command(&options, Command::ImportBomXml(input)),
         Command::CheckBom { board, revision } => {
             run_data_command(&options, Command::CheckBom { board, revision })
+        }
+        Command::BomReport { board, revision } => {
+            run_data_command(&options, Command::BomReport { board, revision })
         }
         Command::PurchaseList { board, revision } => {
             run_data_command(&options, Command::PurchaseList { board, revision })
@@ -1014,7 +1023,7 @@ fn parse_bom_command(arguments: &[String]) -> Result<(Command, usize)> {
                 arguments.len(),
             ))
         }
-        "check" | "purchase-list" => {
+        "check" | "report" | "purchase-list" => {
             let mut board = None;
             let mut revision = None;
             parse_pairs(&arguments[1..], |option, value| match option {
@@ -1034,6 +1043,8 @@ fn parse_bom_command(arguments: &[String]) -> Result<(Command, usize)> {
             let revision = required_value(revision, "--revision")?;
             let command = if subcommand == "check" {
                 Command::CheckBom { board, revision }
+            } else if subcommand == "report" {
+                Command::BomReport { board, revision }
             } else {
                 Command::PurchaseList { board, revision }
             };
@@ -1407,6 +1418,7 @@ fn run_data_command(options: &Options, command: Command) -> Result<String> {
         Command::ImportBom(input) => bom::import_bom(&connection, &input),
         Command::ImportBomXml(input) => bom::import_bom_xml(&connection, &input),
         Command::CheckBom { board, revision } => bom::check_bom(&connection, &board, &revision),
+        Command::BomReport { board, revision } => bom::report(&connection, &board, &revision),
         Command::PurchaseList { board, revision } => {
             bom::create_purchase_list(&connection, &board, &revision)
         }

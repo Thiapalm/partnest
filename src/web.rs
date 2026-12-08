@@ -251,6 +251,7 @@ fn router(state: Arc<AppState>) -> Router {
         .route("/bom/import", post(import_bom))
         .route("/bom/import-xml", post(import_bom_xml))
         .route("/bom/check", get(check_bom))
+        .route("/reports/bom", get(bom_report))
         .route(
             "/bom/purchase-list",
             get(show_purchase_list).post(purchase_list),
@@ -1009,6 +1010,29 @@ async fn check_bom(
             } else {
                 "Create purchase list"
             },
+        ),
+    )))
+}
+
+async fn bom_report(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<BomQuery>,
+) -> ResultHtml {
+    let connection = connection(&state)?;
+    let result = bom::report(&connection, &query.board, &query.revision)?;
+    let pt = matches!(state.language, Language::PortugueseBrazil);
+    Ok(Html(page(
+        &state,
+        if pt {
+            "Relatório de custo da BOM"
+        } else {
+            "BOM cost report"
+        },
+        &format!(
+            "<p><a href=\"/\">{}</a> · <a href=\"/boards\">{}</a></p><pre>{}</pre>",
+            if pt { "Início" } else { "Home" },
+            if pt { "Placas" } else { "Boards" },
+            escape_html(&result)
         ),
     )))
 }

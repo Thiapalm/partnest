@@ -33,6 +33,7 @@ enum WizardKind {
     IssueStock,
     MoveStock,
     CheckBom,
+    BomReport,
     PlanBuild,
     ReserveBuild,
     ConsumeBuild,
@@ -108,7 +109,12 @@ impl Wizard {
                     ["Part", "Quantity", "From", "To"][self.step]
                 }
             }
-            Some(WizardKind::CheckBom | WizardKind::PlanBuild | WizardKind::PurchaseList) => {
+            Some(
+                WizardKind::CheckBom
+                | WizardKind::BomReport
+                | WizardKind::PlanBuild
+                | WizardKind::PurchaseList,
+            ) => {
                 if pt {
                     ["Placa", "Revisão"][self.step]
                 } else {
@@ -302,6 +308,7 @@ impl Wizard {
             ) => 4,
             Some(
                 WizardKind::CheckBom
+                | WizardKind::BomReport
                 | WizardKind::PlanBuild
                 | WizardKind::ConsumeBuild
                 | WizardKind::PurchaseList
@@ -485,6 +492,7 @@ impl App {
                     '2' => Some(WizardKind::IssueStock),
                     '3' => Some(WizardKind::MoveStock),
                     '4' => Some(WizardKind::CheckBom),
+                    'o' => Some(WizardKind::BomReport),
                     '5' => Some(WizardKind::PlanBuild),
                     '6' => Some(WizardKind::ReserveBuild),
                     '7' => Some(WizardKind::ConsumeBuild),
@@ -781,6 +789,7 @@ fn wizard_display(wizard: &Wizard, language: Language) -> String {
                 2  Retirar estoque\n\
                 3  Transferir estoque\n\
                 4  Verificar BOM\n\
+                o  Relatório de custo da BOM\n\
                 5  Planejar montagem\n\
                 6  Reservar montagem\n\
                 7  Consumir montagem\n\
@@ -811,6 +820,7 @@ fn wizard_display(wizard: &Wizard, language: Language) -> String {
                 2  Issue stock\n\
                 3  Move stock\n\
                 4  Check BOM\n\
+                o  BOM cost report\n\
                 5  Plan build\n\
                 6  Reserve build\n\
                 7  Consume build\n\
@@ -880,6 +890,13 @@ fn wizard_title(kind: WizardKind, language: Language) -> &'static str {
                 "Verificar BOM"
             } else {
                 "Check BOM"
+            }
+        }
+        WizardKind::BomReport => {
+            if pt {
+                "Relatório de custo da BOM"
+            } else {
+                "BOM cost report"
             }
         }
         WizardKind::PlanBuild => {
@@ -1074,6 +1091,14 @@ fn wizard_tokens(kind: WizardKind, values: &[String]) -> Vec<String> {
             values[2].clone(),
             "--reason".to_owned(),
             values[3].clone(),
+        ],
+        WizardKind::BomReport => vec![
+            "bom".to_owned(),
+            "report".to_owned(),
+            "--board".to_owned(),
+            values[0].clone(),
+            "--revision".to_owned(),
+            values[1].clone(),
         ],
         WizardKind::MoveStock => vec![
             "stock-move".to_owned(),

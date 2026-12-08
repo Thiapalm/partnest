@@ -471,6 +471,54 @@ pub(crate) fn check_bom(connection: &Connection, board: &str, revision: &str) ->
     Ok(output)
 }
 
+pub(crate) fn report(connection: &Connection, board: &str, revision: &str) -> Result<String> {
+    let revision_id = find_revision_id(connection, board, revision)?;
+    let mut statement = connection
+        .prepare(
+            "SELECT bl.identifier,
+                    SUM(CASE WHEN bl.dnp = 0
+                        THEN bl.quantity + bl.expected_loss ELSE 0 END),
+                    COALESCE((
+                        SELECT SUM(sl.quantity_on_hand * COALESCE(sl.unit_cost, 0))
+                               / NULLIF(SUM(sl.quantity_on_hand), 0)
+                        FROM stock_lots sl
+                        WHERE sl.part_id = bl.part_id
+                    ), 0)
+             FROM bom_lines bl
+             WHERE bl.revision_id = ?1
+             GROUP BY bl.identifier, bl.part_id
+             ORDER BY bl.identifier",
+        )
+        .map_err(operation_error)?;
+    let rows = statement
+        .query_map(params![revision_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, f64>(1)?,
+                row.get::<_, f64>(2)?,
+            ))
+        })
+        .map_err(operation_error)?;
+    let mut output = format!("board={board}\trevision={revision}\n");
+    output.push_str("identifier\trequired\testimated_cost\n");
+    let mut count = 0;
+    let mut total_cost = 0.0;
+    for row in rows {
+        let (identifier, required, unit_cost) = row.map_err(operation_error)?;
+        let cost = required * unit_cost;
+        count += 1;
+        total_cost += cost;
+        writeln!(output, "{identifier}\t{required:.3}\t{cost:.2}").map_err(operation_error)?;
+    }
+    if count == 0 {
+        return Err(AppError::Operation(format!(
+            "BOM has no lines: {board} {revision}"
+        )));
+    }
+    writeln!(output, "TOTAL\t-\t{total_cost:.2}").map_err(operation_error)?;
+    Ok(output.trim_end().to_owned())
+}
+
 pub(crate) fn create_purchase_list(
     connection: &Connection,
     board: &str,
@@ -894,7 +942,7 @@ mod tests {
     use super::{
         BoardInput, BomImportInput, BomXmlImportInput, PurchaseReceiptInput, SubstituteInput,
         add_substitute, apply_migration, apply_purchase_receiving_migration, check_bom,
-        create_board, create_purchase_list, import_bom, import_bom_xml, receive_purchase,
+        create_board, create_purchase_list, import_bom, import_bom_xml, receive_purchase, report,
         show_purchase_list,
     };
     use crate::{
@@ -1016,6 +1064,46 @@ mod tests {
         .expect("stock should be received");
         let result = check_bom(&connection, "controller", "A").expect("BOM should check");
         assert!(result.contains("missing=1.000"));
+        fs::remove_file(path).expect("fixture should be removed");
+    }
+
+    #[test]
+    fn reports_estimated_bom_cost() {
+        let connection = connection();
+        create_board(
+            &connection,
+            &BoardInput {
+                name: "controller".to_owned(),
+                description: None,
+            },
+        )
+        .expect("board should be created");
+        let path = fixture();
+        import_bom(
+            &connection,
+            &BomImportInput {
+                board: "controller".to_owned(),
+                revision: "A".to_owned(),
+                file: path.clone(),
+            },
+        )
+        .expect("BOM should import");
+        stock_in(
+            &connection,
+            &StockInInput {
+                part_identifier: "LM7805".to_owned(),
+                quantity: 10.0,
+                location: "Drawer A1".to_owned(),
+                lot: None,
+                unit_cost: Some(0.50),
+                source: "manual".to_owned(),
+            },
+        )
+        .expect("stock should be received");
+        let result = report(&connection, "controller", "A").expect("report should work");
+        assert!(result.contains("identifier\trequired\testimated_cost"));
+        assert!(result.contains("LM7805\t3.000\t1.50"));
+        assert!(result.contains("TOTAL\t-\t1.50"));
         fs::remove_file(path).expect("fixture should be removed");
     }
 
