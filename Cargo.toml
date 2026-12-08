@@ -6,6 +6,9 @@ description = "Offline-first inventory management for electronic components"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/thiago/partnest"
 
+[dependencies]
+rusqlite = { version = "0.32", features = ["bundled"] }
+
 [lints.rust]
 unsafe_code = "forbid"
 
