@@ -238,6 +238,7 @@ pub(crate) fn list_boards(connection: &Connection) -> Result<String> {
 pub(crate) fn import_bom(connection: &Connection, input: &BomImportInput) -> Result<String> {
     let board_id = find_board_id(connection, &input.board)?;
     let revision_id = ensure_revision(connection, board_id, &input.revision)?;
+    ensure_revision_editable(connection, revision_id)?;
     let file = File::open(&input.file).map_err(operation_error)?;
     let mut reader = ReaderBuilder::new().flexible(true).from_reader(file);
     let headers = reader.headers().map_err(operation_error)?.clone();
@@ -327,6 +328,7 @@ pub(crate) fn import_bom_xml(connection: &Connection, input: &BomXmlImportInput)
     let lines = parse_kicad_xml(&content)?;
     let board_id = find_board_id(connection, &input.board)?;
     let revision_id = ensure_revision(connection, board_id, &input.revision)?;
+    ensure_revision_editable(connection, revision_id)?;
     let transaction = connection
         .unchecked_transaction()
         .map_err(operation_error)?;
@@ -762,6 +764,43 @@ fn find_revision_id(connection: &Connection, board: &str, revision: &str) -> Res
         .ok_or_else(|| AppError::Operation(format!("revision not found: {board} {revision}")))
 }
 
+fn ensure_revision_editable(connection: &Connection, revision_id: i64) -> Result<()> {
+    let purchase_list_exists: bool = connection
+        .query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM purchase_lists WHERE revision_id = ?1
+            )",
+            params![revision_id],
+            |row| row.get(0),
+        )
+        .map_err(operation_error)?;
+    let build_order_exists = connection
+        .query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM sqlite_master
+                WHERE type = 'table' AND name = 'build_orders'
+            )",
+            [],
+            |row| row.get::<_, bool>(0),
+        )
+        .map_err(operation_error)?
+        && connection
+            .query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM build_orders WHERE revision_id = ?1
+                )",
+                params![revision_id],
+                |row| row.get(0),
+            )
+            .map_err(operation_error)?;
+    if purchase_list_exists || build_order_exists {
+        return Err(AppError::Operation(format!(
+            "revision {revision_id} is immutable after use"
+        )));
+    }
+    Ok(())
+}
+
 fn ensure_revision(connection: &Connection, board_id: i64, revision: &str) -> Result<i64> {
     connection
         .execute(
@@ -929,6 +968,16 @@ mod tests {
         let list = create_purchase_list(&connection, "controller", "A")
             .expect("purchase list should be created");
         assert!(list.contains("1 line"));
+        let error = import_bom(
+            &connection,
+            &BomImportInput {
+                board: "controller".to_owned(),
+                revision: "A".to_owned(),
+                file: path.clone(),
+            },
+        )
+        .expect_err("used revision should be immutable");
+        assert!(error.to_string().contains("immutable after use"));
         fs::remove_file(path).expect("fixture should be removed");
     }
 
