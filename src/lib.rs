@@ -1542,6 +1542,16 @@ fn apply_migrations(connection: &Connection) -> Result<()> {
             .map_err(operation_error)?;
     }
 
+    if !migration_applied(connection, 8)? {
+        inventory::apply_cost_migration(connection)?;
+        connection
+            .execute(
+                "INSERT INTO _partnest_migrations (version, name) VALUES (?1, ?2)",
+                params![8, "historical movement costs"],
+            )
+            .map_err(operation_error)?;
+    }
+
     Ok(())
 }
 
@@ -1663,7 +1673,7 @@ mod tests {
                 row.get(0)
             })
             .expect("migration count should be available");
-        assert_eq!(migration_count, 7);
+        assert_eq!(migration_count, 8);
 
         fs::remove_dir_all(data_dir).expect("temporary directory should be removed");
     }

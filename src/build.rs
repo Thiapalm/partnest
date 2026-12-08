@@ -186,13 +186,11 @@ pub(crate) fn report(connection: &Connection) -> Result<String> {
                     bo.quantity_planned, bo.quantity_consumed,
                     COALESCE(SUM(bc.quantity_installed), 0),
                     COALESCE(SUM(bc.quantity_lost), 0),
-                    COALESCE(SUM(
-                        (bc.quantity_installed + bc.quantity_lost) * COALESCE((
-                            SELECT SUM(sl.quantity_on_hand * COALESCE(sl.unit_cost, 0))
-                                   / NULLIF(SUM(sl.quantity_on_hand), 0)
-                            FROM stock_lots sl
-                            WHERE sl.part_id = bc.part_id
-                        ), 0)
+                    COALESCE((
+                        SELECT SUM(sm.quantity * COALESCE(sm.unit_cost, 0))
+                        FROM stock_movements sm
+                        WHERE sm.movement_type = 'build-consumption'
+                          AND sm.reason = 'build-order:' || bo.id
                     ), 0)
              FROM build_orders bo
              JOIN board_revisions br ON br.id = bo.revision_id
@@ -439,7 +437,7 @@ fn consume_reserved(
         if used <= f64::EPSILON {
             continue;
         }
-        inventory::consume_lots(connection, part_id, location_id, used)?;
+        let unit_cost = inventory::consume_lots(connection, part_id, location_id, used)?;
         connection
             .execute(
                 "UPDATE stock_balances
@@ -460,13 +458,14 @@ fn consume_reserved(
         connection
             .execute(
                 "INSERT INTO stock_movements
-                    (part_id, source_location_id, quantity, movement_type, reason)
-                 VALUES (?1, ?2, ?3, 'build-consumption', ?4)",
+                    (part_id, source_location_id, quantity, movement_type, reason, unit_cost)
+                 VALUES (?1, ?2, ?3, 'build-consumption', ?4, ?5)",
                 params![
                     part_id,
                     location_id,
                     used,
-                    format!("build-order:{order_id}")
+                    format!("build-order:{order_id}"),
+                    unit_cost
                 ],
             )
             .map_err(operation_error)?;
@@ -589,7 +588,7 @@ mod tests {
                 quantity: 3.0,
                 location: "Drawer".to_owned(),
                 lot: None,
-                unit_cost: None,
+                unit_cost: Some(0.50),
                 source: "test".to_owned(),
             },
         )
@@ -626,7 +625,7 @@ mod tests {
         let report = report(&connection).expect("build report should work");
         assert!(report.contains("order\tboard\trevision\tstatus"));
         assert!(report.contains("1\tcontroller\tA\tin_progress"));
-        assert!(report.contains("\t1.000\t0.000\t0.00"));
+        assert!(report.contains("\t1.000\t0.000\t0.50"));
         let stock = crate::inventory::stock(&connection, None).expect("stock should work");
         assert!(stock.contains("\t2.000\t1.000\t1.000"));
         cancel(&connection, 1).expect("cancel should work");

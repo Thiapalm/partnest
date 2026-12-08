@@ -14,6 +14,29 @@ pub(crate) struct StockInInput {
     pub(crate) source: String,
 }
 
+pub(crate) fn apply_cost_migration(connection: &Connection) -> Result<()> {
+    let has_unit_cost = connection
+        .query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM pragma_table_info('stock_movements')
+                WHERE name = 'unit_cost'
+            )",
+            [],
+            |row| row.get::<_, bool>(0),
+        )
+        .map_err(operation_error)?;
+    if !has_unit_cost {
+        connection
+            .execute(
+                "ALTER TABLE stock_movements ADD COLUMN unit_cost REAL
+                 CHECK (unit_cost IS NULL OR unit_cost >= 0)",
+                [],
+            )
+            .map_err(operation_error)?;
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct StockOutInput {
     pub(crate) part_identifier: String,
@@ -71,6 +94,7 @@ pub(crate) fn apply_migration(connection: &Connection) -> Result<()> {
                 movement_type TEXT NOT NULL,
                 reason TEXT,
                 source TEXT,
+                unit_cost REAL CHECK (unit_cost IS NULL OR unit_cost >= 0),
                 created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
             );
 
@@ -119,9 +143,15 @@ pub(crate) fn stock_in_transaction(
     transaction
         .execute(
             "INSERT INTO stock_movements
-                (part_id, destination_location_id, quantity, movement_type, source)
-             VALUES (?1, ?2, ?3, 'receipt', ?4)",
-            params![part_id, location_id, input.quantity, input.source],
+                (part_id, destination_location_id, quantity, movement_type, source, unit_cost)
+             VALUES (?1, ?2, ?3, 'receipt', ?4, ?5)",
+            params![
+                part_id,
+                location_id,
+                input.quantity,
+                input.source,
+                input.unit_cost
+            ],
         )
         .map_err(operation_error)?;
     Ok(format!(
@@ -138,14 +168,20 @@ pub(crate) fn stock_out(connection: &Connection, input: &StockOutInput) -> Resul
     let part_id = catalog::find_part_id(&transaction, &input.part_identifier)?;
     let location_id = find_location(&transaction, &input.location)?;
     ensure_available(&transaction, part_id, location_id, input.quantity)?;
-    consume_lots(&transaction, part_id, location_id, input.quantity)?;
+    let unit_cost = consume_lots(&transaction, part_id, location_id, input.quantity)?;
     upsert_balance(&transaction, part_id, location_id, -input.quantity)?;
     transaction
         .execute(
             "INSERT INTO stock_movements
-                (part_id, source_location_id, quantity, movement_type, reason)
-             VALUES (?1, ?2, ?3, 'issue', ?4)",
-            params![part_id, location_id, input.quantity, input.reason],
+                (part_id, source_location_id, quantity, movement_type, reason, unit_cost)
+             VALUES (?1, ?2, ?3, 'issue', ?4, ?5)",
+            params![
+                part_id,
+                location_id,
+                input.quantity,
+                input.reason,
+                unit_cost
+            ],
         )
         .map_err(operation_error)?;
     transaction.commit().map_err(operation_error)?;
@@ -450,27 +486,34 @@ pub(crate) fn consume_lots(
     part_id: i64,
     location_id: i64,
     mut quantity: f64,
-) -> Result<()> {
+) -> Result<f64> {
+    let requested = quantity;
+    let mut total_cost = 0.0;
     let mut statement = connection
         .prepare(
-            "SELECT id, quantity_on_hand FROM stock_lots
+            "SELECT id, quantity_on_hand, COALESCE(unit_cost, 0) FROM stock_lots
              WHERE part_id = ?1 AND location_id = ?2 AND quantity_on_hand > 0
              ORDER BY received_at, id",
         )
         .map_err(operation_error)?;
     let lots = statement
         .query_map(params![part_id, location_id], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, f64>(1)?))
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, f64>(1)?,
+                row.get::<_, f64>(2)?,
+            ))
         })
         .map_err(operation_error)?
         .collect::<rusqlite::Result<Vec<_>>>()
         .map_err(operation_error)?;
 
-    for (lot_id, lot_quantity) in lots {
+    for (lot_id, lot_quantity, unit_cost) in lots {
         if quantity <= f64::EPSILON {
             break;
         }
         let consumed = quantity.min(lot_quantity);
+        total_cost += consumed * unit_cost;
         connection
             .execute(
                 "UPDATE stock_lots SET quantity_on_hand = quantity_on_hand - ?1
@@ -485,7 +528,11 @@ pub(crate) fn consume_lots(
             "stock lots do not match the persisted balance".to_owned(),
         ));
     }
-    Ok(())
+    Ok(if requested > f64::EPSILON {
+        total_cost / requested
+    } else {
+        0.0
+    })
 }
 
 fn transfer_lots(
@@ -644,6 +691,14 @@ mod tests {
 
         let result = stock(&connection, Some("PART-0001")).expect("stock should be listed");
         assert!(result.contains("7.000"));
+        let issue_cost: f64 = connection
+            .query_row(
+                "SELECT unit_cost FROM stock_movements WHERE movement_type = 'issue'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("issue cost should be recorded");
+        assert!((issue_cost - 0.25).abs() < f64::EPSILON);
         assert!(
             history(&connection, "PART-0001")
                 .expect("history should be listed")
