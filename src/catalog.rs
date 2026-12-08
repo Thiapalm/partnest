@@ -1,0 +1,554 @@
+use rusqlite::{Connection, OptionalExtension, params};
+
+use crate::{AppError, Result};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PartInput {
+    pub(crate) part_number: String,
+    pub(crate) company_part_number: String,
+    pub(crate) manufacturer: String,
+    pub(crate) manufacturer_part_number: String,
+    pub(crate) description: String,
+    pub(crate) category: Option<String>,
+    pub(crate) value: Option<String>,
+    pub(crate) unit: Option<String>,
+    pub(crate) footprint: Option<String>,
+    pub(crate) symbol: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SearchField {
+    Text,
+    PartNumber,
+    CompanyPartNumber,
+    ManufacturerPartNumber,
+    Tag,
+    Parameter { name: String, value: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SearchQuery {
+    pub(crate) field: SearchField,
+    pub(crate) value: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ReferenceInput {
+    pub(crate) part_identifier: String,
+    pub(crate) reference_type: String,
+    pub(crate) title: String,
+    pub(crate) url: Option<String>,
+    pub(crate) local_path: Option<String>,
+    pub(crate) description: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AliasInput {
+    pub(crate) part_identifier: String,
+    pub(crate) value: String,
+    pub(crate) kind: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ParameterInput {
+    pub(crate) part_identifier: String,
+    pub(crate) name: String,
+    pub(crate) value: String,
+    pub(crate) unit: Option<String>,
+    pub(crate) tolerance: Option<String>,
+}
+
+pub(crate) fn apply_migration(connection: &Connection) -> Result<()> {
+    connection
+        .execute_batch(
+            "
+            CREATE TABLE IF NOT EXISTS manufacturers (
+                id INTEGER PRIMARY KEY,
+                name TEXT NOT NULL UNIQUE,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+
+            CREATE TABLE IF NOT EXISTS parts (
+                id INTEGER PRIMARY KEY,
+                part_number TEXT NOT NULL UNIQUE,
+                company_part_number TEXT NOT NULL UNIQUE,
+                manufacturer_id INTEGER NOT NULL REFERENCES manufacturers(id),
+                manufacturer_part_number TEXT NOT NULL,
+                description TEXT NOT NULL,
+                category TEXT,
+                value TEXT,
+                unit TEXT,
+                footprint TEXT,
+                symbol TEXT,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE (manufacturer_id, manufacturer_part_number)
+            );
+
+            CREATE TABLE IF NOT EXISTS part_aliases (
+                id INTEGER PRIMARY KEY,
+                part_id INTEGER NOT NULL REFERENCES parts(id) ON DELETE CASCADE,
+                value TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                UNIQUE (part_id, value, kind)
+            );
+
+            CREATE TABLE IF NOT EXISTS part_tags (
+                part_id INTEGER NOT NULL REFERENCES parts(id) ON DELETE CASCADE,
+                tag TEXT NOT NULL,
+                PRIMARY KEY (part_id, tag)
+            );
+
+            CREATE TABLE IF NOT EXISTS part_parameters (
+                id INTEGER PRIMARY KEY,
+                part_id INTEGER NOT NULL REFERENCES parts(id) ON DELETE CASCADE,
+                name TEXT NOT NULL,
+                value TEXT NOT NULL,
+                unit TEXT,
+                tolerance TEXT,
+                UNIQUE (part_id, name)
+            );
+
+            CREATE TABLE IF NOT EXISTS catalog_references (
+                id INTEGER PRIMARY KEY,
+                reference_type TEXT NOT NULL,
+                title TEXT NOT NULL,
+                url TEXT,
+                local_path TEXT,
+                description TEXT,
+                source TEXT,
+                accessed_at TEXT,
+                status TEXT NOT NULL DEFAULT 'available',
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                CHECK (url IS NOT NULL OR local_path IS NOT NULL)
+            );
+
+            CREATE TABLE IF NOT EXISTS part_references (
+                part_id INTEGER NOT NULL REFERENCES parts(id) ON DELETE CASCADE,
+                reference_id INTEGER NOT NULL REFERENCES catalog_references(id) ON DELETE CASCADE,
+                PRIMARY KEY (part_id, reference_id)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_parts_description ON parts(description);
+            CREATE INDEX IF NOT EXISTS idx_parts_mpn ON parts(manufacturer_part_number);
+            CREATE INDEX IF NOT EXISTS idx_part_aliases_value ON part_aliases(value);
+            CREATE INDEX IF NOT EXISTS idx_part_parameters_name_value
+                ON part_parameters(name, value);
+            ",
+        )
+        .map_err(operation_error)
+}
+
+pub(crate) fn add_part(connection: &Connection, input: &PartInput) -> Result<String> {
+    let transaction = connection
+        .unchecked_transaction()
+        .map_err(operation_error)?;
+    transaction
+        .execute(
+            "INSERT INTO manufacturers (name) VALUES (?1)
+             ON CONFLICT(name) DO NOTHING",
+            params![input.manufacturer],
+        )
+        .map_err(operation_error)?;
+    let manufacturer_id: i64 = transaction
+        .query_row(
+            "SELECT id FROM manufacturers WHERE name = ?1",
+            params![input.manufacturer],
+            |row| row.get(0),
+        )
+        .map_err(operation_error)?;
+
+    transaction
+        .execute(
+            "INSERT INTO parts (
+                part_number, company_part_number, manufacturer_id,
+                manufacturer_part_number, description, category, value, unit,
+                footprint, symbol
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                input.part_number,
+                input.company_part_number,
+                manufacturer_id,
+                input.manufacturer_part_number,
+                input.description,
+                input.category,
+                input.value,
+                input.unit,
+                input.footprint,
+                input.symbol
+            ],
+        )
+        .map_err(catalog_constraint_error)?;
+    transaction.commit().map_err(operation_error)?;
+
+    Ok(format!(
+        "Created part {} ({})",
+        input.part_number, input.company_part_number
+    ))
+}
+
+pub(crate) fn list_parts(connection: &Connection) -> Result<String> {
+    let mut statement = connection
+        .prepare(
+            "SELECT p.part_number, p.company_part_number, m.name,
+                    p.manufacturer_part_number, p.description
+             FROM parts p
+             JOIN manufacturers m ON m.id = p.manufacturer_id
+             ORDER BY p.part_number",
+        )
+        .map_err(operation_error)?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok(format!(
+                "{}\t{}\t{}\t{}\t{}",
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?
+            ))
+        })
+        .map_err(operation_error)?;
+
+    let mut output = String::new();
+    for row in rows {
+        let row = row.map_err(operation_error)?;
+        output.push_str(&row);
+        output.push('\n');
+    }
+
+    if output.is_empty() {
+        Ok("No parts found".to_owned())
+    } else {
+        Ok(output.trim_end().to_owned())
+    }
+}
+
+pub(crate) fn search_parts(connection: &Connection, query: &SearchQuery) -> Result<String> {
+    let (sql, value) = match &query.field {
+        SearchField::Text => (
+            "SELECT DISTINCT p.part_number, p.company_part_number, m.name,
+                    p.manufacturer_part_number, p.description
+             FROM parts p
+             JOIN manufacturers m ON m.id = p.manufacturer_id
+             LEFT JOIN part_aliases a ON a.part_id = p.id
+             WHERE p.part_number LIKE ?1 OR p.company_part_number LIKE ?1
+                OR p.manufacturer_part_number LIKE ?1 OR p.description LIKE ?1
+                OR a.value LIKE ?1
+             ORDER BY p.part_number",
+            format!("%{}%", query.value),
+        ),
+        SearchField::PartNumber => (
+            "SELECT p.part_number, p.company_part_number, m.name,
+                    p.manufacturer_part_number, p.description
+             FROM parts p JOIN manufacturers m ON m.id = p.manufacturer_id
+             WHERE p.part_number LIKE ?1 ORDER BY p.part_number",
+            format!("%{}%", query.value),
+        ),
+        SearchField::CompanyPartNumber => (
+            "SELECT p.part_number, p.company_part_number, m.name,
+                    p.manufacturer_part_number, p.description
+             FROM parts p JOIN manufacturers m ON m.id = p.manufacturer_id
+             WHERE p.company_part_number LIKE ?1 ORDER BY p.part_number",
+            format!("%{}%", query.value),
+        ),
+        SearchField::ManufacturerPartNumber => (
+            "SELECT p.part_number, p.company_part_number, m.name,
+                    p.manufacturer_part_number, p.description
+             FROM parts p JOIN manufacturers m ON m.id = p.manufacturer_id
+             WHERE p.manufacturer_part_number LIKE ?1 ORDER BY p.part_number",
+            format!("%{}%", query.value),
+        ),
+        SearchField::Tag => (
+            "SELECT p.part_number, p.company_part_number, m.name,
+                    p.manufacturer_part_number, p.description
+             FROM parts p
+             JOIN manufacturers m ON m.id = p.manufacturer_id
+             JOIN part_tags t ON t.part_id = p.id
+             WHERE t.tag LIKE ?1 ORDER BY p.part_number",
+            format!("%{}%", query.value),
+        ),
+        SearchField::Parameter { name, value } => (
+            "SELECT p.part_number, p.company_part_number, m.name,
+                    p.manufacturer_part_number, p.description
+             FROM parts p
+             JOIN manufacturers m ON m.id = p.manufacturer_id
+             JOIN part_parameters pp ON pp.part_id = p.id
+             WHERE pp.name = ?1 AND pp.value LIKE ?2 ORDER BY p.part_number",
+            format!("{name}\n{value}"),
+        ),
+    };
+
+    let mut statement = connection.prepare(sql).map_err(operation_error)?;
+    let rows = match &query.field {
+        SearchField::Parameter { .. } => {
+            let mut values = value.splitn(2, '\n');
+            let name = values.next().unwrap_or_default();
+            let parameter_value = values.next().unwrap_or_default();
+            statement
+                .query_map(params![name, format!("%{parameter_value}%")], row_to_line)
+                .map_err(operation_error)?
+        }
+        _ => statement
+            .query_map(params![value], row_to_line)
+            .map_err(operation_error)?,
+    };
+
+    let mut output = String::new();
+    for row in rows {
+        output.push_str(&row.map_err(operation_error)?);
+        output.push('\n');
+    }
+    if output.is_empty() {
+        Ok("No parts found".to_owned())
+    } else {
+        Ok(output.trim_end().to_owned())
+    }
+}
+
+pub(crate) fn add_reference(connection: &Connection, input: &ReferenceInput) -> Result<String> {
+    let transaction = connection
+        .unchecked_transaction()
+        .map_err(operation_error)?;
+    let part_id = find_part_id(&transaction, &input.part_identifier)?;
+    let reference_id = transaction
+        .query_row(
+            "INSERT INTO catalog_references
+                (reference_type, title, url, local_path, description)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             RETURNING id",
+            params![
+                input.reference_type,
+                input.title,
+                input.url,
+                input.local_path,
+                input.description
+            ],
+            |row| row.get::<_, i64>(0),
+        )
+        .map_err(operation_error)?;
+    transaction
+        .execute(
+            "INSERT INTO part_references (part_id, reference_id) VALUES (?1, ?2)",
+            params![part_id, reference_id],
+        )
+        .map_err(operation_error)?;
+    transaction.commit().map_err(operation_error)?;
+
+    Ok(format!("Added reference to {}", input.part_identifier))
+}
+
+pub(crate) fn add_alias(connection: &Connection, input: &AliasInput) -> Result<String> {
+    let part_id = find_part_id(connection, &input.part_identifier)?;
+    connection
+        .execute(
+            "INSERT INTO part_aliases (part_id, value, kind) VALUES (?1, ?2, ?3)",
+            params![part_id, input.value, input.kind],
+        )
+        .map_err(catalog_constraint_error)?;
+    Ok(format!("Added alias to {}", input.part_identifier))
+}
+
+pub(crate) fn add_parameter(connection: &Connection, input: &ParameterInput) -> Result<String> {
+    let part_id = find_part_id(connection, &input.part_identifier)?;
+    connection
+        .execute(
+            "INSERT INTO part_parameters (part_id, name, value, unit, tolerance)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                part_id,
+                input.name,
+                input.value,
+                input.unit,
+                input.tolerance
+            ],
+        )
+        .map_err(catalog_constraint_error)?;
+    Ok(format!("Added parameter to {}", input.part_identifier))
+}
+
+pub(crate) fn add_tag(connection: &Connection, part_identifier: &str, tag: &str) -> Result<String> {
+    let part_id = find_part_id(connection, part_identifier)?;
+    connection
+        .execute(
+            "INSERT INTO part_tags (part_id, tag) VALUES (?1, ?2)",
+            params![part_id, tag],
+        )
+        .map_err(catalog_constraint_error)?;
+    Ok(format!("Added tag to {part_identifier}"))
+}
+
+fn find_part_id(connection: &Connection, identifier: &str) -> Result<i64> {
+    connection
+        .query_row(
+            "SELECT id FROM parts
+             WHERE part_number = ?1
+                OR company_part_number = ?1
+                OR manufacturer_part_number = ?1
+             LIMIT 1",
+            params![identifier],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(operation_error)?
+        .ok_or_else(|| AppError::Operation(format!("part not found: {identifier}")))
+}
+
+fn row_to_line(row: &rusqlite::Row<'_>) -> rusqlite::Result<String> {
+    Ok(format!(
+        "{}\t{}\t{}\t{}\t{}",
+        row.get::<_, String>(0)?,
+        row.get::<_, String>(1)?,
+        row.get::<_, String>(2)?,
+        row.get::<_, String>(3)?,
+        row.get::<_, String>(4)?
+    ))
+}
+
+fn catalog_constraint_error(error: rusqlite::Error) -> AppError {
+    match error {
+        rusqlite::Error::SqliteFailure(_, Some(message)) => {
+            AppError::Operation(format!("catalog constraint failed: {message}"))
+        }
+        other => operation_error(other),
+    }
+}
+
+fn operation_error(error: impl std::fmt::Display) -> AppError {
+    AppError::Operation(error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use rusqlite::Connection;
+
+    use super::{
+        AliasInput, ParameterInput, PartInput, ReferenceInput, SearchField, SearchQuery, add_alias,
+        add_parameter, add_part, add_reference, add_tag, apply_migration, search_parts,
+    };
+
+    fn connection() -> Connection {
+        let connection = Connection::open_in_memory().expect("database should open");
+        apply_migration(&connection).expect("catalog schema should be created");
+        connection
+    }
+
+    fn part() -> PartInput {
+        PartInput {
+            part_number: "PART-0001".to_owned(),
+            company_part_number: "CMP-0001".to_owned(),
+            manufacturer: "Texas Instruments".to_owned(),
+            manufacturer_part_number: "LM7805".to_owned(),
+            description: "Regulador linear 5 V".to_owned(),
+            category: Some("regulator".to_owned()),
+            value: None,
+            unit: None,
+            footprint: Some("Package_TO_SOT_THT:TO-220-3".to_owned()),
+            symbol: Some("Regulator_Linear:L7805".to_owned()),
+        }
+    }
+
+    #[test]
+    fn creates_part_with_manufacturer() {
+        let connection = connection();
+
+        add_part(&connection, &part()).expect("part should be created");
+
+        let count: i64 = connection
+            .query_row("SELECT COUNT(*) FROM parts", [], |row| row.get(0))
+            .expect("part count should be available");
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn rejects_duplicate_company_part_number() {
+        let connection = connection();
+        add_part(&connection, &part()).expect("first part should be created");
+
+        let mut duplicate = part();
+        duplicate.part_number = "PART-0002".to_owned();
+        duplicate.manufacturer_part_number = "LM7805A".to_owned();
+        let error = add_part(&connection, &duplicate).expect_err("duplicate should fail");
+
+        assert!(error.to_string().contains("catalog constraint failed"));
+    }
+
+    #[test]
+    fn searches_identifiers_aliases_tags_and_parameters() {
+        let connection = connection();
+        add_part(&connection, &part()).expect("part should be created");
+        add_alias(
+            &connection,
+            &AliasInput {
+                part_identifier: "PART-0001".to_owned(),
+                value: "REG-5V".to_owned(),
+                kind: "legacy".to_owned(),
+            },
+        )
+        .expect("alias should be created");
+        add_tag(&connection, "CMP-0001", "through-hole").expect("tag should be created");
+        add_parameter(
+            &connection,
+            &ParameterInput {
+                part_identifier: "LM7805".to_owned(),
+                name: "output_voltage".to_owned(),
+                value: "5".to_owned(),
+                unit: Some("V".to_owned()),
+                tolerance: None,
+            },
+        )
+        .expect("parameter should be created");
+
+        for query in [
+            SearchQuery {
+                field: SearchField::ManufacturerPartNumber,
+                value: "LM7805".to_owned(),
+            },
+            SearchQuery {
+                field: SearchField::Text,
+                value: "REG-5V".to_owned(),
+            },
+            SearchQuery {
+                field: SearchField::Tag,
+                value: "through".to_owned(),
+            },
+            SearchQuery {
+                field: SearchField::Parameter {
+                    name: "output_voltage".to_owned(),
+                    value: "5".to_owned(),
+                },
+                value: "5".to_owned(),
+            },
+        ] {
+            assert!(
+                search_parts(&connection, &query)
+                    .expect("search should succeed")
+                    .contains("PART-0001")
+            );
+        }
+    }
+
+    #[test]
+    fn attaches_web_reference_to_part() {
+        let connection = connection();
+        add_part(&connection, &part()).expect("part should be created");
+
+        add_reference(
+            &connection,
+            &ReferenceInput {
+                part_identifier: "CMP-0001".to_owned(),
+                reference_type: "datasheet".to_owned(),
+                title: "LM7805 datasheet".to_owned(),
+                url: Some("https://example.com/lm7805.pdf".to_owned()),
+                local_path: None,
+                description: Some("Manufacturer documentation".to_owned()),
+            },
+        )
+        .expect("reference should be created");
+
+        let count: i64 = connection
+            .query_row("SELECT COUNT(*) FROM part_references", [], |row| row.get(0))
+            .expect("reference count should be available");
+        assert_eq!(count, 1);
+    }
+}

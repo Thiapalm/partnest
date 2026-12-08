@@ -9,6 +9,8 @@ use std::{
 
 use rusqlite::{Connection, OpenFlags, params};
 
+mod catalog;
+
 /// The application version reported by the command-line interface.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -51,6 +53,13 @@ OPTIONS:
 COMMANDS:
     init             Initialize the local database
     doctor           Check the local database
+    add-part         Add a component to the catalog
+    list-parts       List catalog components
+    search           Search catalog components
+    reference add    Add a document or web reference
+    alias add        Add an alternate identifier
+    parameter add    Add a technical parameter
+    tag add          Add a catalog tag
     version          Show the application version
 ";
 
@@ -69,6 +78,13 @@ OPÇÕES:
 COMANDOS:
     init             Inicializa o banco de dados local
     doctor           Verifica o banco de dados local
+    add-part         Adiciona um componente ao catálogo
+    list-parts       Lista os componentes do catálogo
+    search           Pesquisa componentes do catálogo
+    reference add    Adiciona um documento ou referência web
+    alias add        Adiciona um identificador alternativo
+    parameter add    Adiciona um parâmetro técnico
+    tag add          Adiciona uma tag ao catálogo
     version          Exibe a versão da aplicação
 ";
 
@@ -126,6 +142,16 @@ enum Command {
     Version,
     Init,
     Doctor,
+    AddPart(catalog::PartInput),
+    ListParts,
+    Search(catalog::SearchQuery),
+    AddReference(catalog::ReferenceInput),
+    AddAlias(catalog::AliasInput),
+    AddParameter(catalog::ParameterInput),
+    AddTag {
+        part_identifier: String,
+        tag: String,
+    },
 }
 
 /// Runs the command-line application with the provided arguments.
@@ -141,11 +167,12 @@ where
 {
     let options = parse_options(arguments)?;
 
-    match options.command {
+    match options.command.clone() {
         Command::Help => Ok(options.language.help().to_owned()),
         Command::Version => Ok(version_text()),
         Command::Init => initialize_database(&options),
         Command::Doctor => inspect_database(&options),
+        command => run_catalog_command(&options, command),
     }
 }
 
@@ -201,6 +228,40 @@ where
                 command = Some(Command::Doctor);
                 index += 1;
             }
+            "add-part" => {
+                command = Some(Command::AddPart(parse_part_input(&arguments[index + 1..])?));
+                break;
+            }
+            "list-parts" => {
+                command = Some(Command::ListParts);
+                index += 1;
+            }
+            "search" => {
+                command = Some(Command::Search(parse_search_query(
+                    &arguments[index + 1..],
+                )?));
+                break;
+            }
+            "reference" => {
+                let (subcommand, consumed) = parse_reference_command(&arguments[index + 1..])?;
+                command = Some(subcommand);
+                index += consumed + 1;
+            }
+            "alias" => {
+                let (subcommand, consumed) = parse_alias_command(&arguments[index + 1..])?;
+                command = Some(subcommand);
+                index += consumed + 1;
+            }
+            "parameter" => {
+                let (subcommand, consumed) = parse_parameter_command(&arguments[index + 1..])?;
+                command = Some(subcommand);
+                index += consumed + 1;
+            }
+            "tag" => {
+                let (subcommand, consumed) = parse_tag_command(&arguments[index + 1..])?;
+                command = Some(subcommand);
+                index += consumed + 1;
+            }
             argument => {
                 return Err(AppError::InvalidArguments(format!(
                     "error: unexpected argument '{argument}'\n\n{}",
@@ -214,6 +275,273 @@ where
         language,
         data_dir,
         command: command.unwrap_or(Command::Help),
+    })
+}
+
+fn parse_part_input(arguments: &[String]) -> Result<catalog::PartInput> {
+    let mut part_number = None;
+    let mut company_part_number = None;
+    let mut manufacturer = None;
+    let mut manufacturer_part_number = None;
+    let mut description = None;
+    let mut category = None;
+    let mut value = None;
+    let mut unit = None;
+    let mut footprint = None;
+    let mut symbol = None;
+    let mut index = 0;
+
+    while index < arguments.len() {
+        let (option, value_ref) = required_option_value(arguments, index)?;
+        match option {
+            "--part-number" => part_number = Some(value_ref),
+            "--company-part-number" => company_part_number = Some(value_ref),
+            "--manufacturer" => manufacturer = Some(value_ref),
+            "--manufacturer-part-number" | "--mpn" => manufacturer_part_number = Some(value_ref),
+            "--description" => description = Some(value_ref),
+            "--category" => category = Some(value_ref),
+            "--value" => value = Some(value_ref),
+            "--unit" => unit = Some(value_ref),
+            "--footprint" => footprint = Some(value_ref),
+            "--symbol" => symbol = Some(value_ref),
+            _ => {
+                return Err(AppError::InvalidArguments(format!(
+                    "error: unexpected add-part option '{option}'"
+                )));
+            }
+        }
+        index += 2;
+    }
+
+    Ok(catalog::PartInput {
+        part_number: required_value(part_number, "--part-number")?,
+        company_part_number: required_value(company_part_number, "--company-part-number")?,
+        manufacturer: required_value(manufacturer, "--manufacturer")?,
+        manufacturer_part_number: required_value(
+            manufacturer_part_number,
+            "--manufacturer-part-number",
+        )?,
+        description: required_value(description, "--description")?,
+        category,
+        value,
+        unit,
+        footprint,
+        symbol,
+    })
+}
+
+fn parse_search_query(arguments: &[String]) -> Result<catalog::SearchQuery> {
+    if arguments.len() != 2 && arguments.len() != 3 {
+        return Err(AppError::InvalidArguments(
+            "error: search requires one filter and one value".to_owned(),
+        ));
+    }
+    let field = match arguments.first().map(String::as_str) {
+        Some("--text") => catalog::SearchField::Text,
+        Some("--part-number") => catalog::SearchField::PartNumber,
+        Some("--company-part-number") => catalog::SearchField::CompanyPartNumber,
+        Some("--manufacturer-part-number" | "--mpn") => {
+            catalog::SearchField::ManufacturerPartNumber
+        }
+        Some("--tag") => catalog::SearchField::Tag,
+        Some("--parameter") => {
+            let value = arguments.get(1).ok_or_else(|| {
+                AppError::InvalidArguments("error: --parameter requires NAME=VALUE".to_owned())
+            })?;
+            let (name, parameter_value) = value.split_once('=').ok_or_else(|| {
+                AppError::InvalidArguments("error: --parameter requires NAME=VALUE".to_owned())
+            })?;
+            return Ok(catalog::SearchQuery {
+                field: catalog::SearchField::Parameter {
+                    name: name.to_owned(),
+                    value: parameter_value.to_owned(),
+                },
+                value: parameter_value.to_owned(),
+            });
+        }
+        Some(option) => {
+            return Err(AppError::InvalidArguments(format!(
+                "error: unexpected search option '{option}'"
+            )));
+        }
+        None => unreachable!("length was checked above"),
+    };
+
+    Ok(catalog::SearchQuery {
+        field,
+        value: arguments
+            .get(1)
+            .cloned()
+            .ok_or_else(|| AppError::InvalidArguments("error: search needs a value".to_owned()))?,
+    })
+}
+
+fn parse_reference_command(arguments: &[String]) -> Result<(Command, usize)> {
+    if arguments.first().map(String::as_str) != Some("add") {
+        return Err(AppError::InvalidArguments(
+            "error: reference supports only 'add'".to_owned(),
+        ));
+    }
+    let mut part_identifier = None;
+    let mut reference_type = None;
+    let mut title = None;
+    let mut url = None;
+    let mut local_path = None;
+    let mut description = None;
+    let mut index = 1;
+    while index < arguments.len() {
+        let (option, value) = required_option_value(arguments, index)?;
+        match option {
+            "--part" => part_identifier = Some(value),
+            "--type" => reference_type = Some(value),
+            "--title" => title = Some(value),
+            "--url" => url = Some(value),
+            "--local-path" => local_path = Some(value),
+            "--description" => description = Some(value),
+            _ => {
+                return Err(AppError::InvalidArguments(format!(
+                    "error: unexpected reference option '{option}'"
+                )));
+            }
+        }
+        index += 2;
+    }
+    if url.is_none() && local_path.is_none() {
+        return Err(AppError::InvalidArguments(
+            "error: reference requires --url or --local-path".to_owned(),
+        ));
+    }
+    Ok((
+        Command::AddReference(catalog::ReferenceInput {
+            part_identifier: required_value(part_identifier, "--part")?,
+            reference_type: required_value(reference_type, "--type")?,
+            title: required_value(title, "--title")?,
+            url,
+            local_path,
+            description,
+        }),
+        arguments.len(),
+    ))
+}
+
+fn parse_alias_command(arguments: &[String]) -> Result<(Command, usize)> {
+    if arguments.first().map(String::as_str) != Some("add") {
+        return Err(AppError::InvalidArguments(
+            "error: alias supports only 'add'".to_owned(),
+        ));
+    }
+    let mut part_identifier = None;
+    let mut value = None;
+    let mut kind = None;
+    let mut index = 1;
+    while index < arguments.len() {
+        let (option, option_value) = required_option_value(arguments, index)?;
+        match option {
+            "--part" => part_identifier = Some(option_value),
+            "--value" => value = Some(option_value),
+            "--kind" => kind = Some(option_value),
+            _ => {
+                return Err(AppError::InvalidArguments(format!(
+                    "error: unexpected alias option '{option}'"
+                )));
+            }
+        }
+        index += 2;
+    }
+    Ok((
+        Command::AddAlias(catalog::AliasInput {
+            part_identifier: required_value(part_identifier, "--part")?,
+            value: required_value(value, "--value")?,
+            kind: kind.unwrap_or_else(|| "other".to_owned()),
+        }),
+        arguments.len(),
+    ))
+}
+
+fn parse_parameter_command(arguments: &[String]) -> Result<(Command, usize)> {
+    if arguments.first().map(String::as_str) != Some("add") {
+        return Err(AppError::InvalidArguments(
+            "error: parameter supports only 'add'".to_owned(),
+        ));
+    }
+    let mut part_identifier = None;
+    let mut name = None;
+    let mut value = None;
+    let mut unit = None;
+    let mut tolerance = None;
+    let mut index = 1;
+    while index < arguments.len() {
+        let (option, option_value) = required_option_value(arguments, index)?;
+        match option {
+            "--part" => part_identifier = Some(option_value),
+            "--name" => name = Some(option_value),
+            "--value" => value = Some(option_value),
+            "--unit" => unit = Some(option_value),
+            "--tolerance" => tolerance = Some(option_value),
+            _ => {
+                return Err(AppError::InvalidArguments(format!(
+                    "error: unexpected parameter option '{option}'"
+                )));
+            }
+        }
+        index += 2;
+    }
+    Ok((
+        Command::AddParameter(catalog::ParameterInput {
+            part_identifier: required_value(part_identifier, "--part")?,
+            name: required_value(name, "--name")?,
+            value: required_value(value, "--value")?,
+            unit,
+            tolerance,
+        }),
+        arguments.len(),
+    ))
+}
+
+fn parse_tag_command(arguments: &[String]) -> Result<(Command, usize)> {
+    if arguments.first().map(String::as_str) != Some("add") {
+        return Err(AppError::InvalidArguments(
+            "error: tag supports only 'add'".to_owned(),
+        ));
+    }
+    let mut part_identifier = None;
+    let mut tag = None;
+    let mut index = 1;
+    while index < arguments.len() {
+        let (option, option_value) = required_option_value(arguments, index)?;
+        match option {
+            "--part" => part_identifier = Some(option_value),
+            "--tag" => tag = Some(option_value),
+            _ => {
+                return Err(AppError::InvalidArguments(format!(
+                    "error: unexpected tag option '{option}'"
+                )));
+            }
+        }
+        index += 2;
+    }
+    Ok((
+        Command::AddTag {
+            part_identifier: required_value(part_identifier, "--part")?,
+            tag: required_value(tag, "--tag")?,
+        },
+        arguments.len(),
+    ))
+}
+
+fn required_option_value(arguments: &[String], index: usize) -> Result<(&str, String)> {
+    let option = arguments
+        .get(index)
+        .ok_or_else(|| AppError::InvalidArguments("error: missing option".to_owned()))?;
+    let value = arguments.get(index + 1).ok_or_else(|| {
+        AppError::InvalidArguments(format!("error: option '{option}' needs a value"))
+    })?;
+    Ok((option, value.clone()))
+}
+
+fn required_value(value: Option<String>, option: &str) -> Result<String> {
+    value.ok_or_else(|| {
+        AppError::InvalidArguments(format!("error: missing required option {option}"))
     })
 }
 
@@ -267,6 +595,34 @@ fn inspect_database(options: &Options) -> Result<String> {
     })
 }
 
+fn run_catalog_command(options: &Options, command: Command) -> Result<String> {
+    let database_path = database_path(&options.data_dir);
+    if !database_path.exists() {
+        return Err(AppError::Operation(format!(
+            "database not found at {}",
+            database_path.display()
+        )));
+    }
+    let connection = open_database(&database_path)?;
+    apply_migrations(&connection)?;
+
+    match command {
+        Command::AddPart(input) => catalog::add_part(&connection, &input),
+        Command::ListParts => catalog::list_parts(&connection),
+        Command::Search(query) => catalog::search_parts(&connection, &query),
+        Command::AddReference(input) => catalog::add_reference(&connection, &input),
+        Command::AddAlias(input) => catalog::add_alias(&connection, &input),
+        Command::AddParameter(input) => catalog::add_parameter(&connection, &input),
+        Command::AddTag {
+            part_identifier,
+            tag,
+        } => catalog::add_tag(&connection, &part_identifier, &tag),
+        _ => Err(AppError::InvalidArguments(
+            "unsupported catalog command".to_owned(),
+        )),
+    }
+}
+
 fn database_path(data_dir: &Path) -> PathBuf {
     data_dir.join("partnest.db")
 }
@@ -302,14 +658,8 @@ fn apply_migrations(connection: &Connection) -> Result<()> {
         )
         .map_err(operation_error)?;
 
-    let applied = connection
-        .query_row(
-            "SELECT COUNT(*) FROM _partnest_migrations WHERE version = 1",
-            [],
-            |row| row.get::<_, i64>(0),
-        )
-        .map_err(operation_error)?;
-    if applied == 0 {
+    let bootstrap_applied = migration_applied(connection, 1)?;
+    if !bootstrap_applied {
         connection
             .execute(
                 "INSERT INTO _partnest_migrations (version, name) VALUES (?1, ?2)",
@@ -318,7 +668,27 @@ fn apply_migrations(connection: &Connection) -> Result<()> {
             .map_err(operation_error)?;
     }
 
+    if !migration_applied(connection, 2)? {
+        catalog::apply_migration(connection)?;
+        connection
+            .execute(
+                "INSERT INTO _partnest_migrations (version, name) VALUES (?1, ?2)",
+                params![2, "catalog"],
+            )
+            .map_err(operation_error)?;
+    }
+
     Ok(())
+}
+
+fn migration_applied(connection: &Connection, version: i64) -> Result<bool> {
+    connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM _partnest_migrations WHERE version = ?1)",
+            params![version],
+            |row| row.get(0),
+        )
+        .map_err(operation_error)
 }
 
 fn operation_error(error: impl Display) -> AppError {
@@ -429,7 +799,7 @@ mod tests {
                 row.get(0)
             })
             .expect("migration count should be available");
-        assert_eq!(migration_count, 1);
+        assert_eq!(migration_count, 2);
 
         fs::remove_dir_all(data_dir).expect("temporary directory should be removed");
     }
@@ -444,6 +814,35 @@ mod tests {
         assert!(
             matches!(error, AppError::Operation(message) if message.contains("database not found"))
         );
+
+        fs::remove_dir_all(data_dir).expect("temporary directory should be removed");
+    }
+
+    #[test]
+    fn runs_catalog_flow_through_cli() {
+        let data_dir = temporary_data_dir();
+        let argument = data_dir.to_string_lossy().into_owned();
+
+        run(["init", "--data-dir", &argument]).expect("database should initialize");
+        run([
+            "--data-dir",
+            &argument,
+            "add-part",
+            "--part-number",
+            "PART-0001",
+            "--company-part-number",
+            "CMP-0001",
+            "--manufacturer",
+            "Texas Instruments",
+            "--manufacturer-part-number",
+            "LM7805",
+            "--description",
+            "Regulador linear 5 V",
+        ])
+        .expect("part should be created through the cli");
+        let result = run(["--data-dir", &argument, "search", "--mpn", "LM7805"])
+            .expect("part should be searchable through the cli");
+        assert!(result.contains("PART-0001"));
 
         fs::remove_dir_all(data_dir).expect("temporary directory should be removed");
     }
