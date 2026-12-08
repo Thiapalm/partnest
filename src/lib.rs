@@ -9,6 +9,7 @@ use std::{
 
 use rusqlite::{Connection, OpenFlags, params};
 
+mod bom;
 mod catalog;
 mod inventory;
 mod tui;
@@ -70,6 +71,10 @@ COMMANDS:
     stock-history    Show stock movements for a component
     serve            Start the local web interface
     tui              Start the terminal interface
+    board create      Create a board
+    bom import        Import a KiCad BOM
+    bom check         Check BOM availability
+    bom purchase-list Generate a purchase list
     version          Show the application version
 ";
 
@@ -102,6 +107,10 @@ COMANDOS:
     stock-history    Exibe o histórico de um componente
     serve            Inicia a interface web local
     tui              Inicia a interface de terminal
+    board create      Cria uma placa
+    bom import        Importa uma BOM do KiCad
+    bom check         Verifica a disponibilidade da BOM
+    bom purchase-list Gera uma lista de compras
     version          Exibe a versão da aplicação
 ";
 
@@ -183,6 +192,16 @@ enum Command {
         port: u16,
     },
     Tui,
+    CreateBoard(bom::BoardInput),
+    ImportBom(bom::BomImportInput),
+    CheckBom {
+        board: String,
+        revision: String,
+    },
+    PurchaseList {
+        board: String,
+        revision: String,
+    },
 }
 
 /// Runs the command-line application with the provided arguments.
@@ -207,6 +226,14 @@ where
             web::serve(options.data_dir, options.language, &bind, port)
         }
         Command::Tui => tui::run(options.data_dir),
+        Command::CreateBoard(input) => run_data_command(&options, Command::CreateBoard(input)),
+        Command::ImportBom(input) => run_data_command(&options, Command::ImportBom(input)),
+        Command::CheckBom { board, revision } => {
+            run_data_command(&options, Command::CheckBom { board, revision })
+        }
+        Command::PurchaseList { board, revision } => {
+            run_data_command(&options, Command::PurchaseList { board, revision })
+        }
         command => run_data_command(&options, command),
     }
 }
@@ -337,6 +364,16 @@ where
                 }
                 command = Some(Command::Tui);
                 break;
+            }
+            "board" => {
+                let (subcommand, consumed) = parse_board_command(&arguments[index + 1..])?;
+                command = Some(subcommand);
+                index += consumed + 1;
+            }
+            "bom" => {
+                let (subcommand, consumed) = parse_bom_command(&arguments[index + 1..])?;
+                command = Some(subcommand);
+                index += consumed + 1;
             }
             argument => {
                 return Err(AppError::InvalidArguments(format!(
@@ -752,6 +789,103 @@ fn parse_serve_options(arguments: &[String]) -> Result<(String, u16)> {
     Ok((bind, port))
 }
 
+fn parse_board_command(arguments: &[String]) -> Result<(Command, usize)> {
+    if arguments.first().map(String::as_str) != Some("create") {
+        return Err(AppError::InvalidArguments(
+            "error: board supports only 'create'".to_owned(),
+        ));
+    }
+    let mut name = None;
+    let mut description = None;
+    parse_pairs(&arguments[1..], |option, value| match option {
+        "--name" => {
+            name = Some(value);
+            Ok(())
+        }
+        "--description" => {
+            description = Some(value);
+            Ok(())
+        }
+        _ => Err(AppError::InvalidArguments(format!(
+            "error: unexpected board option '{option}'"
+        ))),
+    })?;
+    Ok((
+        Command::CreateBoard(bom::BoardInput {
+            name: required_value(name, "--name")?,
+            description,
+        }),
+        arguments.len(),
+    ))
+}
+
+fn parse_bom_command(arguments: &[String]) -> Result<(Command, usize)> {
+    let subcommand = arguments
+        .first()
+        .map(String::as_str)
+        .ok_or_else(|| AppError::InvalidArguments("error: bom requires a subcommand".to_owned()))?;
+    match subcommand {
+        "import" => {
+            let mut board = None;
+            let mut revision = None;
+            let mut file = None;
+            parse_pairs(&arguments[1..], |option, value| match option {
+                "--board" => {
+                    board = Some(value);
+                    Ok(())
+                }
+                "--revision" => {
+                    revision = Some(value);
+                    Ok(())
+                }
+                "--file" => {
+                    file = Some(PathBuf::from(value));
+                    Ok(())
+                }
+                _ => Err(AppError::InvalidArguments(format!(
+                    "error: unexpected bom import option '{option}'"
+                ))),
+            })?;
+            Ok((
+                Command::ImportBom(bom::BomImportInput {
+                    board: required_value(board, "--board")?,
+                    revision: required_value(revision, "--revision")?,
+                    file: required_value(file, "--file")?,
+                }),
+                arguments.len(),
+            ))
+        }
+        "check" | "purchase-list" => {
+            let mut board = None;
+            let mut revision = None;
+            parse_pairs(&arguments[1..], |option, value| match option {
+                "--board" => {
+                    board = Some(value);
+                    Ok(())
+                }
+                "--revision" => {
+                    revision = Some(value);
+                    Ok(())
+                }
+                _ => Err(AppError::InvalidArguments(format!(
+                    "error: unexpected bom option '{option}'"
+                ))),
+            })?;
+            let board = required_value(board, "--board")?;
+            let revision = required_value(revision, "--revision")?;
+            let command = if subcommand == "check" {
+                Command::CheckBom { board, revision }
+            } else {
+                Command::PurchaseList { board, revision }
+            };
+            Ok((command, arguments.len()))
+        }
+        _ => Err(AppError::InvalidArguments(format!(
+            "error: unsupported bom subcommand '{subcommand}'"
+        ))),
+    }
+}
+
 fn parse_single_identifier(arguments: &[String], option: &str) -> Result<String> {
     if arguments.len() == 2 && arguments[0] == option {
         return Ok(arguments[1].clone());
@@ -879,6 +1013,12 @@ fn run_data_command(options: &Options, command: Command) -> Result<String> {
         Command::StockHistory { part_identifier } => {
             inventory::history(&connection, &part_identifier)
         }
+        Command::CreateBoard(input) => bom::create_board(&connection, &input),
+        Command::ImportBom(input) => bom::import_bom(&connection, &input),
+        Command::CheckBom { board, revision } => bom::check_bom(&connection, &board, &revision),
+        Command::PurchaseList { board, revision } => {
+            bom::create_purchase_list(&connection, &board, &revision)
+        }
         _ => Err(AppError::InvalidArguments(
             "unsupported catalog command".to_owned(),
         )),
@@ -946,6 +1086,16 @@ fn apply_migrations(connection: &Connection) -> Result<()> {
             .execute(
                 "INSERT INTO _partnest_migrations (version, name) VALUES (?1, ?2)",
                 params![3, "inventory"],
+            )
+            .map_err(operation_error)?;
+    }
+
+    if !migration_applied(connection, 4)? {
+        bom::apply_migration(connection)?;
+        connection
+            .execute(
+                "INSERT INTO _partnest_migrations (version, name) VALUES (?1, ?2)",
+                params![4, "bom"],
             )
             .map_err(operation_error)?;
     }
@@ -1071,7 +1221,7 @@ mod tests {
                 row.get(0)
             })
             .expect("migration count should be available");
-        assert_eq!(migration_count, 3);
+        assert_eq!(migration_count, 4);
 
         fs::remove_dir_all(data_dir).expect("temporary directory should be removed");
     }

@@ -379,19 +379,28 @@ pub(crate) fn add_tag(connection: &Connection, part_identifier: &str, tag: &str)
 }
 
 pub(crate) fn find_part_id(connection: &Connection, identifier: &str) -> Result<i64> {
+    find_part_id_optional(connection, identifier)?
+        .ok_or_else(|| AppError::Operation(format!("part not found: {identifier}")))
+}
+
+pub(crate) fn find_part_id_optional(
+    connection: &Connection,
+    identifier: &str,
+) -> Result<Option<i64>> {
     connection
         .query_row(
             "SELECT id FROM parts
              WHERE part_number = ?1
                 OR company_part_number = ?1
                 OR manufacturer_part_number = ?1
+             UNION
+             SELECT part_id FROM part_aliases WHERE value = ?1
              LIMIT 1",
             params![identifier],
             |row| row.get(0),
         )
         .optional()
-        .map_err(operation_error)?
-        .ok_or_else(|| AppError::Operation(format!("part not found: {identifier}")))
+        .map_err(operation_error)
 }
 
 fn row_to_line(row: &rusqlite::Row<'_>) -> rusqlite::Result<String> {

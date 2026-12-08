@@ -1,0 +1,537 @@
+use std::{collections::HashMap, fmt::Write as _, fs::File, path::PathBuf};
+
+use csv::{ReaderBuilder, StringRecord};
+use rusqlite::{Connection, OptionalExtension, params};
+
+use crate::{AppError, Result, catalog};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BoardInput {
+    pub(crate) name: String,
+    pub(crate) description: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BomImportInput {
+    pub(crate) board: String,
+    pub(crate) revision: String,
+    pub(crate) file: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct BomRequirement {
+    identifier: String,
+    part_id: Option<i64>,
+    quantity: f64,
+    expected_loss: f64,
+    dnp: bool,
+    available: f64,
+}
+
+pub(crate) fn apply_migration(connection: &Connection) -> Result<()> {
+    connection
+        .execute_batch(
+            "
+            CREATE TABLE IF NOT EXISTS boards (
+                id INTEGER PRIMARY KEY,
+                name TEXT NOT NULL UNIQUE,
+                description TEXT,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+
+            CREATE TABLE IF NOT EXISTS board_revisions (
+                id INTEGER PRIMARY KEY,
+                board_id INTEGER NOT NULL REFERENCES boards(id) ON DELETE CASCADE,
+                name TEXT NOT NULL,
+                source_file TEXT,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE(board_id, name)
+            );
+
+            CREATE TABLE IF NOT EXISTS bom_lines (
+                id INTEGER PRIMARY KEY,
+                revision_id INTEGER NOT NULL REFERENCES board_revisions(id) ON DELETE CASCADE,
+                reference TEXT NOT NULL,
+                part_id INTEGER REFERENCES parts(id),
+                identifier TEXT NOT NULL,
+                description TEXT,
+                quantity REAL NOT NULL CHECK(quantity > 0),
+                dnp INTEGER NOT NULL DEFAULT 0 CHECK(dnp IN (0, 1)),
+                expected_loss REAL NOT NULL DEFAULT 0 CHECK(expected_loss >= 0),
+                UNIQUE(revision_id, reference)
+            );
+
+            CREATE TABLE IF NOT EXISTS purchase_lists (
+                id INTEGER PRIMARY KEY,
+                revision_id INTEGER NOT NULL REFERENCES board_revisions(id),
+                status TEXT NOT NULL DEFAULT 'open',
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+
+            CREATE TABLE IF NOT EXISTS purchase_lines (
+                id INTEGER PRIMARY KEY,
+                purchase_list_id INTEGER NOT NULL REFERENCES purchase_lists(id) ON DELETE CASCADE,
+                part_id INTEGER REFERENCES parts(id),
+                identifier TEXT NOT NULL,
+                required_quantity REAL NOT NULL,
+                available_quantity REAL NOT NULL,
+                missing_quantity REAL NOT NULL,
+                reason TEXT
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_bom_lines_revision ON bom_lines(revision_id);
+            CREATE INDEX IF NOT EXISTS idx_purchase_lines_list ON purchase_lines(purchase_list_id);
+            ",
+        )
+        .map_err(operation_error)
+}
+
+pub(crate) fn create_board(connection: &Connection, input: &BoardInput) -> Result<String> {
+    connection
+        .execute(
+            "INSERT INTO boards (name, description) VALUES (?1, ?2)",
+            params![input.name, input.description],
+        )
+        .map_err(operation_error)?;
+    Ok(format!("Created board {}", input.name))
+}
+
+pub(crate) fn import_bom(connection: &Connection, input: &BomImportInput) -> Result<String> {
+    let board_id = find_board_id(connection, &input.board)?;
+    let revision_id = ensure_revision(connection, board_id, &input.revision)?;
+    let file = File::open(&input.file).map_err(operation_error)?;
+    let mut reader = ReaderBuilder::new().flexible(true).from_reader(file);
+    let headers = reader.headers().map_err(operation_error)?.clone();
+    let header_map = HeaderMap::new(&headers);
+    let transaction = connection
+        .unchecked_transaction()
+        .map_err(operation_error)?;
+    transaction
+        .execute(
+            "DELETE FROM bom_lines WHERE revision_id = ?1",
+            params![revision_id],
+        )
+        .map_err(operation_error)?;
+
+    let mut imported = 0_u64;
+    for record in reader.records() {
+        let record = record.map_err(operation_error)?;
+        let references = header_map.value(&record, &["reference", "references"]);
+        let references = references
+            .map(split_references)
+            .filter(|items| !items.is_empty())
+            .ok_or_else(|| AppError::Operation("BOM row is missing Reference".to_owned()))?;
+        let quantity = header_map
+            .value(&record, &["quantity", "qty"])
+            .and_then(|value| value.parse::<f64>().ok())
+            .unwrap_or_else(|| usize_to_f64(references.len()));
+        if !quantity.is_finite() || quantity <= 0.0 {
+            return Err(AppError::Operation(
+                "BOM quantity must be greater than zero".to_owned(),
+            ));
+        }
+        let dnp = header_map
+            .value(&record, &["dnp", "donotpopulate", "do_not_populate"])
+            .is_some_and(is_true);
+        let identifier = header_map
+            .value(
+                &record,
+                &[
+                    "mpn",
+                    "manufacturerpartnumber",
+                    "companypartnumber",
+                    "partnumber",
+                    "value",
+                ],
+            )
+            .unwrap_or("unknown")
+            .to_owned();
+        let description = header_map.value(&record, &["description", "comment"]);
+        let part_id = catalog::find_part_id_optional(&transaction, &identifier)?;
+        for reference in references {
+            transaction
+                .execute(
+                    "INSERT INTO bom_lines
+                        (revision_id, reference, part_id, identifier, description, quantity, dnp)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![
+                        revision_id,
+                        reference,
+                        part_id,
+                        identifier,
+                        description,
+                        quantity / references_count(&record, &header_map),
+                        i64::from(dnp)
+                    ],
+                )
+                .map_err(operation_error)?;
+            imported += 1;
+        }
+    }
+    transaction
+        .execute(
+            "UPDATE board_revisions SET source_file = ?1 WHERE id = ?2",
+            params![input.file.to_string_lossy(), revision_id],
+        )
+        .map_err(operation_error)?;
+    transaction.commit().map_err(operation_error)?;
+
+    Ok(format!(
+        "Imported {imported} BOM line(s) into {} revision {}",
+        input.board, input.revision
+    ))
+}
+
+pub(crate) fn check_bom(connection: &Connection, board: &str, revision: &str) -> Result<String> {
+    let requirements = requirements(connection, board, revision)?;
+    let mut output = String::new();
+    let mut buildable = f64::INFINITY;
+    for requirement in requirements {
+        if requirement.dnp {
+            continue;
+        }
+        let required = requirement.quantity + requirement.expected_loss;
+        let missing = (required - requirement.available).max(0.0);
+        let possible = if required > 0.0 {
+            (requirement.available / required).floor()
+        } else {
+            f64::INFINITY
+        };
+        buildable = buildable.min(possible);
+        if missing > 0.0 || requirement.part_id.is_none() {
+            let _ = writeln!(
+                output,
+                "{}\trequired={required:.3}\tavailable={:.3}\tmissing={missing:.3}",
+                requirement.identifier, requirement.available
+            );
+        }
+    }
+    if buildable.is_infinite() {
+        buildable = 0.0;
+    }
+    let _ = write!(output, "buildable={buildable:.0}");
+    Ok(output)
+}
+
+pub(crate) fn create_purchase_list(
+    connection: &Connection,
+    board: &str,
+    revision: &str,
+) -> Result<String> {
+    let revision_id = find_revision_id(connection, board, revision)?;
+    let requirements = requirements(connection, board, revision)?;
+    let transaction = connection
+        .unchecked_transaction()
+        .map_err(operation_error)?;
+    let list_id = transaction
+        .query_row(
+            "INSERT INTO purchase_lists (revision_id) VALUES (?1) RETURNING id",
+            params![revision_id],
+            |row| row.get::<_, i64>(0),
+        )
+        .map_err(operation_error)?;
+    let mut lines = 0_u64;
+    for requirement in requirements {
+        if requirement.dnp {
+            continue;
+        }
+        let required = requirement.quantity + requirement.expected_loss;
+        let missing = (required - requirement.available).max(0.0);
+        if missing <= 0.0 {
+            continue;
+        }
+        transaction
+            .execute(
+                "INSERT INTO purchase_lines
+                    (purchase_list_id, part_id, identifier, required_quantity,
+                     available_quantity, missing_quantity, reason)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    list_id,
+                    requirement.part_id,
+                    requirement.identifier,
+                    required,
+                    requirement.available,
+                    missing,
+                    "shortage"
+                ],
+            )
+            .map_err(operation_error)?;
+        lines += 1;
+    }
+    transaction.commit().map_err(operation_error)?;
+
+    Ok(format!(
+        "Created purchase list {list_id} with {lines} line(s)"
+    ))
+}
+
+fn requirements(
+    connection: &Connection,
+    board: &str,
+    revision: &str,
+) -> Result<Vec<BomRequirement>> {
+    let revision_id = find_revision_id(connection, board, revision)?;
+    let mut statement = connection
+        .prepare(
+            "SELECT MIN(bl.id), bl.identifier, bl.part_id,
+                    SUM(CASE WHEN bl.dnp = 0 THEN bl.quantity ELSE 0 END),
+                    SUM(CASE WHEN bl.dnp = 0 THEN bl.expected_loss ELSE 0 END),
+                    MIN(bl.dnp),
+                    COALESCE(stock.available, 0)
+             FROM bom_lines bl
+             LEFT JOIN (
+                 SELECT part_id, SUM(quantity_available) AS available
+                 FROM stock_balances
+                 GROUP BY part_id
+             ) stock ON stock.part_id = bl.part_id
+             WHERE bl.revision_id = ?1
+             GROUP BY bl.identifier, bl.part_id
+             ORDER BY bl.identifier",
+        )
+        .map_err(operation_error)?;
+    let rows = statement
+        .query_map(params![revision_id], |row| {
+            Ok(BomRequirement {
+                identifier: row.get(1)?,
+                part_id: row.get(2)?,
+                quantity: row.get(3)?,
+                expected_loss: row.get(4)?,
+                dnp: row.get::<_, i64>(5)? != 0,
+                available: row.get(6)?,
+            })
+        })
+        .map_err(operation_error)?;
+    rows.map(|row| row.map_err(operation_error))
+        .collect::<Result<Vec<_>>>()
+}
+
+fn find_board_id(connection: &Connection, name: &str) -> Result<i64> {
+    connection
+        .query_row(
+            "SELECT id FROM boards WHERE name = ?1",
+            params![name],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(operation_error)?
+        .ok_or_else(|| AppError::Operation(format!("board not found: {name}")))
+}
+
+fn find_revision_id(connection: &Connection, board: &str, revision: &str) -> Result<i64> {
+    let board_id = find_board_id(connection, board)?;
+    connection
+        .query_row(
+            "SELECT id FROM board_revisions WHERE board_id = ?1 AND name = ?2",
+            params![board_id, revision],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(operation_error)?
+        .ok_or_else(|| AppError::Operation(format!("revision not found: {board} {revision}")))
+}
+
+fn ensure_revision(connection: &Connection, board_id: i64, revision: &str) -> Result<i64> {
+    connection
+        .execute(
+            "INSERT INTO board_revisions (board_id, name) VALUES (?1, ?2)
+             ON CONFLICT(board_id, name) DO NOTHING",
+            params![board_id, revision],
+        )
+        .map_err(operation_error)?;
+    connection
+        .query_row(
+            "SELECT id FROM board_revisions WHERE board_id = ?1 AND name = ?2",
+            params![board_id, revision],
+            |row| row.get(0),
+        )
+        .map_err(operation_error)
+}
+
+struct HeaderMap {
+    columns: HashMap<String, usize>,
+}
+
+impl HeaderMap {
+    fn new(headers: &StringRecord) -> Self {
+        let columns = headers
+            .iter()
+            .enumerate()
+            .map(|(index, value)| (normalize_header(value), index))
+            .collect();
+        Self { columns }
+    }
+
+    fn value<'a>(&self, record: &'a StringRecord, names: &[&str]) -> Option<&'a str> {
+        names
+            .iter()
+            .map(|name| normalize_header(name))
+            .find_map(|name| self.columns.get(&name).and_then(|index| record.get(*index)))
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+    }
+}
+
+fn normalize_header(value: &str) -> String {
+    value
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn split_references(value: &str) -> Vec<String> {
+    value
+        .split([',', ';', ' ', '\n'])
+        .map(str::trim)
+        .filter(|reference| !reference.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+fn references_count(record: &StringRecord, headers: &HeaderMap) -> f64 {
+    headers
+        .value(record, &["reference", "references"])
+        .map(split_references)
+        .map_or(1.0, |references| usize_to_f64(references.len()))
+}
+
+fn usize_to_f64(value: usize) -> f64 {
+    f64::from(u32::try_from(value).unwrap_or(u32::MAX))
+}
+
+fn is_true(value: &str) -> bool {
+    matches!(
+        value.to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "y" | "dnp"
+    )
+}
+
+fn operation_error(error: impl std::fmt::Display) -> AppError {
+    AppError::Operation(error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        fs,
+        path::PathBuf,
+        time::{SystemTime, UNIX_EPOCH},
+    };
+
+    use rusqlite::Connection;
+
+    use super::{
+        BoardInput, BomImportInput, apply_migration, check_bom, create_board, create_purchase_list,
+        import_bom,
+    };
+    use crate::{
+        catalog::{PartInput, add_part, apply_migration as apply_catalog_migration},
+        inventory::{StockInInput, apply_migration as apply_inventory_migration, stock_in},
+    };
+
+    fn connection() -> Connection {
+        let connection = Connection::open_in_memory().expect("database should open");
+        apply_catalog_migration(&connection).expect("catalog schema should exist");
+        apply_inventory_migration(&connection).expect("inventory schema should exist");
+        apply_migration(&connection).expect("BOM schema should exist");
+        add_part(
+            &connection,
+            &PartInput {
+                part_number: "PART-0001".to_owned(),
+                company_part_number: "CMP-0001".to_owned(),
+                manufacturer: "Texas Instruments".to_owned(),
+                manufacturer_part_number: "LM7805".to_owned(),
+                description: "Regulator".to_owned(),
+                category: None,
+                value: None,
+                unit: None,
+                footprint: None,
+                symbol: None,
+            },
+        )
+        .expect("part should exist");
+        connection
+    }
+
+    fn fixture() -> PathBuf {
+        let suffix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock should work")
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("partnest-bom-{suffix}.csv"));
+        fs::write(
+            &path,
+            "Reference,Quantity,MPN,Description\nU1,1,LM7805,Regulator\nC1;C2,2,LM7805,Regulator\n",
+        )
+        .expect("fixture should be written");
+        path
+    }
+
+    #[test]
+    fn imports_bom_and_calculates_shortage() {
+        let connection = connection();
+        create_board(
+            &connection,
+            &BoardInput {
+                name: "controller".to_owned(),
+                description: None,
+            },
+        )
+        .expect("board should be created");
+        let path = fixture();
+        import_bom(
+            &connection,
+            &BomImportInput {
+                board: "controller".to_owned(),
+                revision: "A".to_owned(),
+                file: path.clone(),
+            },
+        )
+        .expect("BOM should import");
+        let result = check_bom(&connection, "controller", "A").expect("BOM should check");
+        assert!(result.contains("missing=3.000"));
+        let list = create_purchase_list(&connection, "controller", "A")
+            .expect("purchase list should be created");
+        assert!(list.contains("1 line"));
+        fs::remove_file(path).expect("fixture should be removed");
+    }
+
+    #[test]
+    fn available_stock_reduces_bom_shortage() {
+        let connection = connection();
+        create_board(
+            &connection,
+            &BoardInput {
+                name: "controller".to_owned(),
+                description: None,
+            },
+        )
+        .expect("board should be created");
+        let path = fixture();
+        import_bom(
+            &connection,
+            &BomImportInput {
+                board: "controller".to_owned(),
+                revision: "A".to_owned(),
+                file: path.clone(),
+            },
+        )
+        .expect("BOM should import");
+        stock_in(
+            &connection,
+            &StockInInput {
+                part_identifier: "LM7805".to_owned(),
+                quantity: 2.0,
+                location: "Drawer A1".to_owned(),
+                lot: None,
+                unit_cost: None,
+                source: "manual".to_owned(),
+            },
+        )
+        .expect("stock should be received");
+        let result = check_bom(&connection, "controller", "A").expect("BOM should check");
+        assert!(result.contains("missing=1.000"));
+        fs::remove_file(path).expect("fixture should be removed");
+    }
+}
