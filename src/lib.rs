@@ -10,6 +10,7 @@ use std::{
 use rusqlite::{Connection, OpenFlags, params};
 
 mod catalog;
+mod inventory;
 
 /// The application version reported by the command-line interface.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -60,6 +61,11 @@ COMMANDS:
     alias add        Add an alternate identifier
     parameter add    Add a technical parameter
     tag add          Add a catalog tag
+    stock-in         Receive stock manually or from a purchase
+    stock-out        Issue stock
+    stock-move       Transfer stock between locations
+    stock            Show persisted stock balances
+    stock-history    Show stock movements for a component
     version          Show the application version
 ";
 
@@ -85,6 +91,11 @@ COMANDOS:
     alias add        Adiciona um identificador alternativo
     parameter add    Adiciona um parâmetro técnico
     tag add          Adiciona uma tag ao catálogo
+    stock-in         Recebe estoque manualmente ou por compra
+    stock-out        Retira estoque
+    stock-move       Transfere estoque entre locais
+    stock            Exibe os saldos persistidos
+    stock-history    Exibe o histórico de um componente
     version          Exibe a versão da aplicação
 ";
 
@@ -129,14 +140,14 @@ impl Language {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 struct Options {
     language: Language,
     data_dir: PathBuf,
     command: Command,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 enum Command {
     Help,
     Version,
@@ -151,6 +162,15 @@ enum Command {
     AddTag {
         part_identifier: String,
         tag: String,
+    },
+    StockIn(inventory::StockInInput),
+    StockOut(inventory::StockOutInput),
+    StockMove(inventory::StockMoveInput),
+    Stock {
+        search: Option<String>,
+    },
+    StockHistory {
+        part_identifier: String,
     },
 }
 
@@ -172,10 +192,11 @@ where
         Command::Version => Ok(version_text()),
         Command::Init => initialize_database(&options),
         Command::Doctor => inspect_database(&options),
-        command => run_catalog_command(&options, command),
+        command => run_data_command(&options, command),
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn parse_options<I, T>(arguments: I) -> Result<Options>
 where
     I: IntoIterator<Item = T>,
@@ -261,6 +282,32 @@ where
                 let (subcommand, consumed) = parse_tag_command(&arguments[index + 1..])?;
                 command = Some(subcommand);
                 index += consumed + 1;
+            }
+            "stock-in" => {
+                command = Some(Command::StockIn(parse_stock_in(&arguments[index + 1..])?));
+                break;
+            }
+            "stock-out" => {
+                command = Some(Command::StockOut(parse_stock_out(&arguments[index + 1..])?));
+                break;
+            }
+            "stock-move" => {
+                command = Some(Command::StockMove(parse_stock_move(
+                    &arguments[index + 1..],
+                )?));
+                break;
+            }
+            "stock" => {
+                command = Some(Command::Stock {
+                    search: parse_optional_search(&arguments[index + 1..])?,
+                });
+                break;
+            }
+            "stock-history" => {
+                command = Some(Command::StockHistory {
+                    part_identifier: parse_single_identifier(&arguments[index + 1..], "--part")?,
+                });
+                break;
             }
             argument => {
                 return Err(AppError::InvalidArguments(format!(
@@ -529,6 +576,164 @@ fn parse_tag_command(arguments: &[String]) -> Result<(Command, usize)> {
     ))
 }
 
+fn parse_stock_in(arguments: &[String]) -> Result<inventory::StockInInput> {
+    let mut part_identifier = None;
+    let mut quantity = None;
+    let mut location = None;
+    let mut lot = None;
+    let mut unit_cost = None;
+    let mut source = "manual".to_owned();
+    parse_pairs(arguments, |option, value| match option {
+        "--part" | "--mpn" => {
+            part_identifier = Some(value);
+            Ok(())
+        }
+        "--quantity" => {
+            quantity = Some(parse_number(&value, option)?);
+            Ok(())
+        }
+        "--location" => {
+            location = Some(value);
+            Ok(())
+        }
+        "--lot" => {
+            lot = Some(value);
+            Ok(())
+        }
+        "--unit-cost" => {
+            unit_cost = Some(parse_number(&value, option)?);
+            Ok(())
+        }
+        "--source" => {
+            source = value;
+            Ok(())
+        }
+        _ => Err(AppError::InvalidArguments(format!(
+            "error: unexpected stock-in option '{option}'"
+        ))),
+    })?;
+    Ok(inventory::StockInInput {
+        part_identifier: required_value(part_identifier, "--part")?,
+        quantity: required_value(quantity, "--quantity")?,
+        location: required_value(location, "--location")?,
+        lot,
+        unit_cost,
+        source,
+    })
+}
+
+fn parse_stock_out(arguments: &[String]) -> Result<inventory::StockOutInput> {
+    let mut part_identifier = None;
+    let mut quantity = None;
+    let mut location = None;
+    let mut reason = "manual".to_owned();
+    parse_pairs(arguments, |option, value| match option {
+        "--part" | "--mpn" => {
+            part_identifier = Some(value);
+            Ok(())
+        }
+        "--quantity" => {
+            quantity = Some(parse_number(&value, option)?);
+            Ok(())
+        }
+        "--location" => {
+            location = Some(value);
+            Ok(())
+        }
+        "--reason" => {
+            reason = value;
+            Ok(())
+        }
+        _ => Err(AppError::InvalidArguments(format!(
+            "error: unexpected stock-out option '{option}'"
+        ))),
+    })?;
+    Ok(inventory::StockOutInput {
+        part_identifier: required_value(part_identifier, "--part")?,
+        quantity: required_value(quantity, "--quantity")?,
+        location: required_value(location, "--location")?,
+        reason,
+    })
+}
+
+fn parse_stock_move(arguments: &[String]) -> Result<inventory::StockMoveInput> {
+    let mut part_identifier = None;
+    let mut quantity = None;
+    let mut from = None;
+    let mut to = None;
+    parse_pairs(arguments, |option, value| match option {
+        "--part" | "--mpn" => {
+            part_identifier = Some(value);
+            Ok(())
+        }
+        "--quantity" => {
+            quantity = Some(parse_number(&value, option)?);
+            Ok(())
+        }
+        "--from" => {
+            from = Some(value);
+            Ok(())
+        }
+        "--to" => {
+            to = Some(value);
+            Ok(())
+        }
+        _ => Err(AppError::InvalidArguments(format!(
+            "error: unexpected stock-move option '{option}'"
+        ))),
+    })?;
+    Ok(inventory::StockMoveInput {
+        part_identifier: required_value(part_identifier, "--part")?,
+        quantity: required_value(quantity, "--quantity")?,
+        from: required_value(from, "--from")?,
+        to: required_value(to, "--to")?,
+    })
+}
+
+fn parse_optional_search(arguments: &[String]) -> Result<Option<String>> {
+    if arguments.is_empty() {
+        return Ok(None);
+    }
+    if arguments.len() == 2 && arguments[0] == "--search" {
+        return Ok(Some(arguments[1].clone()));
+    }
+    Err(AppError::InvalidArguments(
+        "error: stock accepts only --search VALUE".to_owned(),
+    ))
+}
+
+fn parse_single_identifier(arguments: &[String], option: &str) -> Result<String> {
+    if arguments.len() == 2 && arguments[0] == option {
+        return Ok(arguments[1].clone());
+    }
+    Err(AppError::InvalidArguments(format!(
+        "error: command requires {option} VALUE"
+    )))
+}
+
+fn parse_pairs<F>(arguments: &[String], mut callback: F) -> Result<()>
+where
+    F: FnMut(&str, String) -> Result<()>,
+{
+    if !arguments.len().is_multiple_of(2) {
+        return Err(AppError::InvalidArguments(
+            "error: every option requires a value".to_owned(),
+        ));
+    }
+    let mut index = 0;
+    while index < arguments.len() {
+        callback(&arguments[index], arguments[index + 1].clone())?;
+        index += 2;
+    }
+    Ok(())
+}
+
+fn parse_number(value: &str, option: &str) -> Result<f64> {
+    value
+        .parse::<f64>()
+        .map_err(|_| AppError::InvalidArguments(format!("error: {option} requires a number")))
+}
+
 fn required_option_value(arguments: &[String], index: usize) -> Result<(&str, String)> {
     let option = arguments
         .get(index)
@@ -539,7 +744,7 @@ fn required_option_value(arguments: &[String], index: usize) -> Result<(&str, St
     Ok((option, value.clone()))
 }
 
-fn required_value(value: Option<String>, option: &str) -> Result<String> {
+fn required_value<T>(value: Option<T>, option: &str) -> Result<T> {
     value.ok_or_else(|| {
         AppError::InvalidArguments(format!("error: missing required option {option}"))
     })
@@ -595,7 +800,7 @@ fn inspect_database(options: &Options) -> Result<String> {
     })
 }
 
-fn run_catalog_command(options: &Options, command: Command) -> Result<String> {
+fn run_data_command(options: &Options, command: Command) -> Result<String> {
     let database_path = database_path(&options.data_dir);
     if !database_path.exists() {
         return Err(AppError::Operation(format!(
@@ -617,6 +822,13 @@ fn run_catalog_command(options: &Options, command: Command) -> Result<String> {
             part_identifier,
             tag,
         } => catalog::add_tag(&connection, &part_identifier, &tag),
+        Command::StockIn(input) => inventory::stock_in(&connection, &input),
+        Command::StockOut(input) => inventory::stock_out(&connection, &input),
+        Command::StockMove(input) => inventory::stock_move(&connection, &input),
+        Command::Stock { search } => inventory::stock(&connection, search.as_deref()),
+        Command::StockHistory { part_identifier } => {
+            inventory::history(&connection, &part_identifier)
+        }
         _ => Err(AppError::InvalidArguments(
             "unsupported catalog command".to_owned(),
         )),
@@ -674,6 +886,16 @@ fn apply_migrations(connection: &Connection) -> Result<()> {
             .execute(
                 "INSERT INTO _partnest_migrations (version, name) VALUES (?1, ?2)",
                 params![2, "catalog"],
+            )
+            .map_err(operation_error)?;
+    }
+
+    if !migration_applied(connection, 3)? {
+        inventory::apply_migration(connection)?;
+        connection
+            .execute(
+                "INSERT INTO _partnest_migrations (version, name) VALUES (?1, ?2)",
+                params![3, "inventory"],
             )
             .map_err(operation_error)?;
     }
@@ -799,7 +1021,7 @@ mod tests {
                 row.get(0)
             })
             .expect("migration count should be available");
-        assert_eq!(migration_count, 2);
+        assert_eq!(migration_count, 3);
 
         fs::remove_dir_all(data_dir).expect("temporary directory should be removed");
     }
@@ -843,6 +1065,73 @@ mod tests {
         let result = run(["--data-dir", &argument, "search", "--mpn", "LM7805"])
             .expect("part should be searchable through the cli");
         assert!(result.contains("PART-0001"));
+
+        fs::remove_dir_all(data_dir).expect("temporary directory should be removed");
+    }
+
+    #[test]
+    fn runs_inventory_flow_through_cli() {
+        let data_dir = temporary_data_dir();
+        let argument = data_dir.to_string_lossy().into_owned();
+
+        run(["init", "--data-dir", &argument]).expect("database should initialize");
+        run([
+            "--data-dir",
+            &argument,
+            "add-part",
+            "--part-number",
+            "PART-0002",
+            "--company-part-number",
+            "CMP-0002",
+            "--manufacturer",
+            "Texas Instruments",
+            "--manufacturer-part-number",
+            "LM1117",
+            "--description",
+            "Regulador linear",
+        ])
+        .expect("part should be created");
+        run([
+            "--data-dir",
+            &argument,
+            "stock-in",
+            "--part",
+            "PART-0002",
+            "--quantity",
+            "10",
+            "--location",
+            "Drawer A1",
+        ])
+        .expect("stock should be received");
+        run([
+            "--data-dir",
+            &argument,
+            "stock-move",
+            "--part",
+            "PART-0002",
+            "--quantity",
+            "2",
+            "--from",
+            "Drawer A1",
+            "--to",
+            "Bench",
+        ])
+        .expect("stock should be moved");
+        run([
+            "--data-dir",
+            &argument,
+            "stock-out",
+            "--part",
+            "PART-0002",
+            "--quantity",
+            "1",
+            "--location",
+            "Bench",
+        ])
+        .expect("stock should be issued");
+        let result = run(["--data-dir", &argument, "stock", "--search", "PART-0002"])
+            .expect("stock should be searchable");
+        assert!(result.contains("Bench\t1.000"));
 
         fs::remove_dir_all(data_dir).expect("temporary directory should be removed");
     }

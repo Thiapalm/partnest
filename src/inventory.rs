@@ -1,0 +1,596 @@
+use rusqlite::{Connection, OptionalExtension, params};
+
+use crate::{AppError, Result, catalog};
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct StockInInput {
+    pub(crate) part_identifier: String,
+    pub(crate) quantity: f64,
+    pub(crate) location: String,
+    pub(crate) lot: Option<String>,
+    pub(crate) unit_cost: Option<f64>,
+    pub(crate) source: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct StockOutInput {
+    pub(crate) part_identifier: String,
+    pub(crate) quantity: f64,
+    pub(crate) location: String,
+    pub(crate) reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct StockMoveInput {
+    pub(crate) part_identifier: String,
+    pub(crate) quantity: f64,
+    pub(crate) from: String,
+    pub(crate) to: String,
+}
+
+pub(crate) fn apply_migration(connection: &Connection) -> Result<()> {
+    connection
+        .execute_batch(
+            "
+            CREATE TABLE IF NOT EXISTS locations (
+                id INTEGER PRIMARY KEY,
+                name TEXT NOT NULL UNIQUE,
+                description TEXT,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+
+            CREATE TABLE IF NOT EXISTS stock_lots (
+                id INTEGER PRIMARY KEY,
+                part_id INTEGER NOT NULL REFERENCES parts(id),
+                location_id INTEGER NOT NULL REFERENCES locations(id),
+                lot_code TEXT,
+                quantity_on_hand REAL NOT NULL CHECK (quantity_on_hand >= 0),
+                unit_cost REAL CHECK (unit_cost IS NULL OR unit_cost >= 0),
+                received_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+
+            CREATE TABLE IF NOT EXISTS stock_balances (
+                part_id INTEGER NOT NULL REFERENCES parts(id),
+                location_id INTEGER NOT NULL REFERENCES locations(id),
+                quantity_on_hand REAL NOT NULL DEFAULT 0 CHECK (quantity_on_hand >= 0),
+                quantity_reserved REAL NOT NULL DEFAULT 0 CHECK (quantity_reserved >= 0),
+                quantity_available REAL NOT NULL DEFAULT 0 CHECK (quantity_available >= 0),
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (part_id, location_id),
+                CHECK (quantity_available = quantity_on_hand - quantity_reserved)
+            );
+
+            CREATE TABLE IF NOT EXISTS stock_movements (
+                id INTEGER PRIMARY KEY,
+                part_id INTEGER NOT NULL REFERENCES parts(id),
+                source_location_id INTEGER REFERENCES locations(id),
+                destination_location_id INTEGER REFERENCES locations(id),
+                quantity REAL NOT NULL CHECK (quantity > 0),
+                movement_type TEXT NOT NULL,
+                reason TEXT,
+                source TEXT,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_stock_lots_part_location
+                ON stock_lots(part_id, location_id, received_at);
+            CREATE INDEX IF NOT EXISTS idx_stock_movements_part_created
+                ON stock_movements(part_id, created_at);
+            ",
+        )
+        .map_err(operation_error)
+}
+
+pub(crate) fn stock_in(connection: &Connection, input: &StockInInput) -> Result<String> {
+    validate_quantity(input.quantity)?;
+    let transaction = connection
+        .unchecked_transaction()
+        .map_err(operation_error)?;
+    let part_id = catalog::find_part_id(&transaction, &input.part_identifier)?;
+    let location_id = find_or_create_location(&transaction, &input.location)?;
+
+    transaction
+        .execute(
+            "INSERT INTO stock_lots
+                (part_id, location_id, lot_code, quantity_on_hand, unit_cost)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                part_id,
+                location_id,
+                input.lot,
+                input.quantity,
+                input.unit_cost
+            ],
+        )
+        .map_err(operation_error)?;
+    upsert_balance(&transaction, part_id, location_id, input.quantity)?;
+    transaction
+        .execute(
+            "INSERT INTO stock_movements
+                (part_id, destination_location_id, quantity, movement_type, source)
+             VALUES (?1, ?2, ?3, 'receipt', ?4)",
+            params![part_id, location_id, input.quantity, input.source],
+        )
+        .map_err(operation_error)?;
+    transaction.commit().map_err(operation_error)?;
+
+    Ok(format!(
+        "Added {:.3} units of {} to {}",
+        input.quantity, input.part_identifier, input.location
+    ))
+}
+
+pub(crate) fn stock_out(connection: &Connection, input: &StockOutInput) -> Result<String> {
+    validate_quantity(input.quantity)?;
+    let transaction = connection
+        .unchecked_transaction()
+        .map_err(operation_error)?;
+    let part_id = catalog::find_part_id(&transaction, &input.part_identifier)?;
+    let location_id = find_location(&transaction, &input.location)?;
+    ensure_available(&transaction, part_id, location_id, input.quantity)?;
+    consume_lots(&transaction, part_id, location_id, input.quantity)?;
+    upsert_balance(&transaction, part_id, location_id, -input.quantity)?;
+    transaction
+        .execute(
+            "INSERT INTO stock_movements
+                (part_id, source_location_id, quantity, movement_type, reason)
+             VALUES (?1, ?2, ?3, 'issue', ?4)",
+            params![part_id, location_id, input.quantity, input.reason],
+        )
+        .map_err(operation_error)?;
+    transaction.commit().map_err(operation_error)?;
+
+    Ok(format!(
+        "Removed {:.3} units of {} from {}",
+        input.quantity, input.part_identifier, input.location
+    ))
+}
+
+pub(crate) fn stock_move(connection: &Connection, input: &StockMoveInput) -> Result<String> {
+    validate_quantity(input.quantity)?;
+    if input.from == input.to {
+        return Err(AppError::Operation(
+            "source and destination locations must differ".to_owned(),
+        ));
+    }
+
+    let transaction = connection
+        .unchecked_transaction()
+        .map_err(operation_error)?;
+    let part_id = catalog::find_part_id(&transaction, &input.part_identifier)?;
+    let source_id = find_location(&transaction, &input.from)?;
+    let destination_id = find_or_create_location(&transaction, &input.to)?;
+    ensure_available(&transaction, part_id, source_id, input.quantity)?;
+    transfer_lots(
+        &transaction,
+        part_id,
+        source_id,
+        destination_id,
+        input.quantity,
+    )?;
+    upsert_balance(&transaction, part_id, source_id, -input.quantity)?;
+    upsert_balance(&transaction, part_id, destination_id, input.quantity)?;
+    transaction
+        .execute(
+            "INSERT INTO stock_movements
+                (part_id, source_location_id, destination_location_id,
+                 quantity, movement_type)
+             VALUES (?1, ?2, ?3, ?4, 'transfer')",
+            params![part_id, source_id, destination_id, input.quantity],
+        )
+        .map_err(operation_error)?;
+    transaction.commit().map_err(operation_error)?;
+
+    Ok(format!(
+        "Moved {:.3} units of {} from {} to {}",
+        input.quantity, input.part_identifier, input.from, input.to
+    ))
+}
+
+pub(crate) fn stock(connection: &Connection, search: Option<&str>) -> Result<String> {
+    let pattern = search.map(|value| format!("%{value}%"));
+    let mut statement = connection
+        .prepare(
+            "SELECT p.part_number, l.name, b.quantity_on_hand,
+                    b.quantity_reserved, b.quantity_available
+             FROM stock_balances b
+             JOIN parts p ON p.id = b.part_id
+             JOIN locations l ON l.id = b.location_id
+             WHERE (?1 IS NULL OR p.part_number LIKE ?1
+                    OR p.company_part_number LIKE ?1
+                    OR p.manufacturer_part_number LIKE ?1)
+             ORDER BY p.part_number, l.name",
+        )
+        .map_err(operation_error)?;
+    let rows = statement
+        .query_map(params![pattern], |row| {
+            Ok(format!(
+                "{}\t{}\t{:.3}\t{:.3}\t{:.3}",
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, f64>(2)?,
+                row.get::<_, f64>(3)?,
+                row.get::<_, f64>(4)?
+            ))
+        })
+        .map_err(operation_error)?;
+
+    let mut output = String::new();
+    for row in rows {
+        output.push_str(&row.map_err(operation_error)?);
+        output.push('\n');
+    }
+    if output.is_empty() {
+        Ok("No stock found".to_owned())
+    } else {
+        Ok(output.trim_end().to_owned())
+    }
+}
+
+pub(crate) fn history(connection: &Connection, part_identifier: &str) -> Result<String> {
+    let part_id = catalog::find_part_id(connection, part_identifier)?;
+    let mut statement = connection
+        .prepare(
+            "SELECT sm.movement_type, sm.quantity,
+                    COALESCE(source.name, '-'), COALESCE(destination.name, '-'),
+                    COALESCE(sm.reason, ''), sm.created_at
+             FROM stock_movements sm
+             LEFT JOIN locations source ON source.id = sm.source_location_id
+             LEFT JOIN locations destination ON destination.id = sm.destination_location_id
+             WHERE sm.part_id = ?1
+             ORDER BY sm.id",
+        )
+        .map_err(operation_error)?;
+    let rows = statement
+        .query_map(params![part_id], |row| {
+            Ok(format!(
+                "{}\t{:.3}\t{}\t{}\t{}\t{}",
+                row.get::<_, String>(0)?,
+                row.get::<_, f64>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?
+            ))
+        })
+        .map_err(operation_error)?;
+
+    let mut output = String::new();
+    for row in rows {
+        output.push_str(&row.map_err(operation_error)?);
+        output.push('\n');
+    }
+    if output.is_empty() {
+        Ok("No stock movements found".to_owned())
+    } else {
+        Ok(output.trim_end().to_owned())
+    }
+}
+
+fn validate_quantity(quantity: f64) -> Result<()> {
+    if quantity.is_finite() && quantity > 0.0 {
+        Ok(())
+    } else {
+        Err(AppError::Operation(
+            "quantity must be a finite number greater than zero".to_owned(),
+        ))
+    }
+}
+
+fn find_location(connection: &Connection, name: &str) -> Result<i64> {
+    connection
+        .query_row(
+            "SELECT id FROM locations WHERE name = ?1",
+            params![name],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(operation_error)?
+        .ok_or_else(|| AppError::Operation(format!("location not found: {name}")))
+}
+
+fn find_or_create_location(connection: &Connection, name: &str) -> Result<i64> {
+    connection
+        .execute(
+            "INSERT INTO locations (name) VALUES (?1) ON CONFLICT(name) DO NOTHING",
+            params![name],
+        )
+        .map_err(operation_error)?;
+    find_location(connection, name)
+}
+
+fn ensure_available(
+    connection: &Connection,
+    part_id: i64,
+    location_id: i64,
+    quantity: f64,
+) -> Result<()> {
+    let available: f64 = connection
+        .query_row(
+            "SELECT quantity_available FROM stock_balances
+             WHERE part_id = ?1 AND location_id = ?2",
+            params![part_id, location_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(operation_error)?
+        .unwrap_or(0.0);
+    if available + f64::EPSILON < quantity {
+        return Err(AppError::Operation(format!(
+            "insufficient stock: requested {quantity:.3}, available {available:.3}"
+        )));
+    }
+    Ok(())
+}
+
+fn consume_lots(
+    connection: &Connection,
+    part_id: i64,
+    location_id: i64,
+    mut quantity: f64,
+) -> Result<()> {
+    let mut statement = connection
+        .prepare(
+            "SELECT id, quantity_on_hand FROM stock_lots
+             WHERE part_id = ?1 AND location_id = ?2 AND quantity_on_hand > 0
+             ORDER BY received_at, id",
+        )
+        .map_err(operation_error)?;
+    let lots = statement
+        .query_map(params![part_id, location_id], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, f64>(1)?))
+        })
+        .map_err(operation_error)?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(operation_error)?;
+
+    for (lot_id, lot_quantity) in lots {
+        if quantity <= f64::EPSILON {
+            break;
+        }
+        let consumed = quantity.min(lot_quantity);
+        connection
+            .execute(
+                "UPDATE stock_lots SET quantity_on_hand = quantity_on_hand - ?1
+                 WHERE id = ?2",
+                params![consumed, lot_id],
+            )
+            .map_err(operation_error)?;
+        quantity -= consumed;
+    }
+    if quantity > f64::EPSILON {
+        return Err(AppError::Operation(
+            "stock lots do not match the persisted balance".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn transfer_lots(
+    connection: &Connection,
+    part_id: i64,
+    source_id: i64,
+    destination_id: i64,
+    mut quantity: f64,
+) -> Result<()> {
+    let mut statement = connection
+        .prepare(
+            "SELECT id, lot_code, quantity_on_hand, unit_cost FROM stock_lots
+             WHERE part_id = ?1 AND location_id = ?2 AND quantity_on_hand > 0
+             ORDER BY received_at, id",
+        )
+        .map_err(operation_error)?;
+    let lots = statement
+        .query_map(params![part_id, source_id], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, f64>(2)?,
+                row.get::<_, Option<f64>>(3)?,
+            ))
+        })
+        .map_err(operation_error)?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(operation_error)?;
+
+    for (lot_id, lot_code, lot_quantity, unit_cost) in lots {
+        if quantity <= f64::EPSILON {
+            break;
+        }
+        let moved = quantity.min(lot_quantity);
+        connection
+            .execute(
+                "UPDATE stock_lots SET quantity_on_hand = quantity_on_hand - ?1
+                 WHERE id = ?2",
+                params![moved, lot_id],
+            )
+            .map_err(operation_error)?;
+        connection
+            .execute(
+                "INSERT INTO stock_lots
+                    (part_id, location_id, lot_code, quantity_on_hand, unit_cost)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![part_id, destination_id, lot_code, moved, unit_cost],
+            )
+            .map_err(operation_error)?;
+        quantity -= moved;
+    }
+    if quantity > f64::EPSILON {
+        return Err(AppError::Operation(
+            "stock lots do not match the persisted balance".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn upsert_balance(
+    connection: &Connection,
+    part_id: i64,
+    location_id: i64,
+    quantity_delta: f64,
+) -> Result<()> {
+    let updated = connection
+        .execute(
+            "UPDATE stock_balances
+             SET quantity_on_hand = quantity_on_hand + ?1,
+                 quantity_available = quantity_available + ?1,
+                 updated_at = CURRENT_TIMESTAMP
+             WHERE part_id = ?2 AND location_id = ?3",
+            params![quantity_delta, part_id, location_id],
+        )
+        .map_err(operation_error)?;
+    if updated == 0 {
+        if quantity_delta < 0.0 {
+            return Err(AppError::Operation(
+                "cannot decrease a missing stock balance".to_owned(),
+            ));
+        }
+        connection
+            .execute(
+                "INSERT INTO stock_balances
+                    (part_id, location_id, quantity_on_hand, quantity_available)
+                 VALUES (?1, ?2, ?3, ?3)",
+                params![part_id, location_id, quantity_delta],
+            )
+            .map_err(operation_error)?;
+    }
+    Ok(())
+}
+
+fn operation_error(error: impl std::fmt::Display) -> AppError {
+    AppError::Operation(error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use rusqlite::Connection;
+
+    use super::{
+        StockInInput, StockMoveInput, StockOutInput, apply_migration, history, stock, stock_in,
+        stock_move, stock_out,
+    };
+    use crate::catalog::{PartInput, add_part, apply_migration as apply_catalog_migration};
+
+    fn connection() -> Connection {
+        let connection = Connection::open_in_memory().expect("database should open");
+        apply_catalog_migration(&connection).expect("catalog schema should be created");
+        apply_migration(&connection).expect("inventory schema should be created");
+        add_part(
+            &connection,
+            &PartInput {
+                part_number: "PART-0001".to_owned(),
+                company_part_number: "CMP-0001".to_owned(),
+                manufacturer: "Texas Instruments".to_owned(),
+                manufacturer_part_number: "LM7805".to_owned(),
+                description: "Regulador linear 5 V".to_owned(),
+                category: None,
+                value: None,
+                unit: None,
+                footprint: None,
+                symbol: None,
+            },
+        )
+        .expect("part should be created");
+        connection
+    }
+
+    #[test]
+    fn receives_and_issues_stock() {
+        let connection = connection();
+        stock_in(
+            &connection,
+            &StockInInput {
+                part_identifier: "LM7805".to_owned(),
+                quantity: 10.0,
+                location: "Drawer A1".to_owned(),
+                lot: Some("LOT-1".to_owned()),
+                unit_cost: Some(0.25),
+                source: "manual".to_owned(),
+            },
+        )
+        .expect("stock should be received");
+        stock_out(
+            &connection,
+            &StockOutInput {
+                part_identifier: "CMP-0001".to_owned(),
+                quantity: 3.0,
+                location: "Drawer A1".to_owned(),
+                reason: "assembly".to_owned(),
+            },
+        )
+        .expect("stock should be issued");
+
+        let result = stock(&connection, Some("PART-0001")).expect("stock should be listed");
+        assert!(result.contains("7.000"));
+        assert!(
+            history(&connection, "PART-0001")
+                .expect("history should be listed")
+                .contains("issue")
+        );
+    }
+
+    #[test]
+    fn rejects_issue_above_available_quantity_atomically() {
+        let connection = connection();
+        stock_in(
+            &connection,
+            &StockInInput {
+                part_identifier: "PART-0001".to_owned(),
+                quantity: 2.0,
+                location: "Drawer A1".to_owned(),
+                lot: None,
+                unit_cost: None,
+                source: "manual".to_owned(),
+            },
+        )
+        .expect("stock should be received");
+
+        let error = stock_out(
+            &connection,
+            &StockOutInput {
+                part_identifier: "PART-0001".to_owned(),
+                quantity: 3.0,
+                location: "Drawer A1".to_owned(),
+                reason: "assembly".to_owned(),
+            },
+        )
+        .expect_err("insufficient stock should fail");
+        assert!(error.to_string().contains("insufficient stock"));
+        assert!(
+            stock(&connection, None)
+                .expect("stock should be listed")
+                .contains("2.000")
+        );
+    }
+
+    #[test]
+    fn transfers_stock_and_preserves_total_quantity() {
+        let connection = connection();
+        stock_in(
+            &connection,
+            &StockInInput {
+                part_identifier: "PART-0001".to_owned(),
+                quantity: 5.0,
+                location: "Drawer A1".to_owned(),
+                lot: Some("LOT-1".to_owned()),
+                unit_cost: None,
+                source: "manual".to_owned(),
+            },
+        )
+        .expect("stock should be received");
+        stock_move(
+            &connection,
+            &StockMoveInput {
+                part_identifier: "PART-0001".to_owned(),
+                quantity: 2.0,
+                from: "Drawer A1".to_owned(),
+                to: "Bench".to_owned(),
+            },
+        )
+        .expect("stock should be transferred");
+
+        let result = stock(&connection, None).expect("stock should be listed");
+        assert!(result.contains("Drawer A1\t3.000"));
+        assert!(result.contains("Bench\t2.000"));
+    }
+}

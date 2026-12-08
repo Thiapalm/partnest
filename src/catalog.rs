@@ -378,7 +378,7 @@ pub(crate) fn add_tag(connection: &Connection, part_identifier: &str, tag: &str)
     Ok(format!("Added tag to {part_identifier}"))
 }
 
-fn find_part_id(connection: &Connection, identifier: &str) -> Result<i64> {
+pub(crate) fn find_part_id(connection: &Connection, identifier: &str) -> Result<i64> {
     connection
         .query_row(
             "SELECT id FROM parts
