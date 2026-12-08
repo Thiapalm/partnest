@@ -112,6 +112,32 @@ struct ApiStockReportRow {
 }
 
 #[derive(Debug, Deserialize)]
+struct ApiStockInRequest {
+    part: String,
+    quantity: f64,
+    location: String,
+    lot: Option<String>,
+    unit_cost: Option<f64>,
+    source: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ApiStockOutRequest {
+    part: String,
+    quantity: f64,
+    location: String,
+    reason: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ApiStockMoveRequest {
+    part: String,
+    quantity: f64,
+    from: String,
+    to: String,
+}
+
+#[derive(Debug, Deserialize)]
 struct ReferenceForm {
     part: String,
     reference_type: String,
@@ -273,6 +299,9 @@ fn router(state: Arc<AppState>) -> Router {
         .route("/api/v1/openapi.json", get(openapi))
         .route("/api/v1/parts", get(api_parts))
         .route("/api/v1/stock", get(api_stock))
+        .route("/api/v1/stock/in", post(api_stock_in))
+        .route("/api/v1/stock/out", post(api_stock_out))
+        .route("/api/v1/stock/move", post(api_stock_move))
         .route("/api/v1/reports/stock", get(api_stock_report))
         .route("/parts", get(parts))
         .route("/parts/add", post(add_part))
@@ -354,6 +383,24 @@ async fn openapi() -> Json<Value> {
                     "responses": { "200": { "description": "Stock balances" } }
                 }
             },
+            "/api/v1/stock/in": {
+                "post": {
+                    "requestBody": { "required": true },
+                    "responses": { "200": { "description": "Stock received" } }
+                }
+            },
+            "/api/v1/stock/out": {
+                "post": {
+                    "requestBody": { "required": true },
+                    "responses": { "200": { "description": "Stock issued" } }
+                }
+            },
+            "/api/v1/stock/move": {
+                "post": {
+                    "requestBody": { "required": true },
+                    "responses": { "200": { "description": "Stock transferred" } }
+                }
+            },
             "/api/v1/reports/stock": {
                 "get": {
                     "responses": { "200": { "description": "Stock valuation report" } }
@@ -432,6 +479,59 @@ async fn api_stock(
     rows.map(|row| row.map_err(operation_error))
         .collect::<Result<Vec<_>>>()
         .map(Json)
+}
+
+async fn api_stock_in(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<ApiStockInRequest>,
+) -> Result<Json<Value>> {
+    let connection = connection(&state)?;
+    let message = inventory::stock_in(
+        &connection,
+        &inventory::StockInInput {
+            part_identifier: request.part,
+            quantity: request.quantity,
+            location: request.location,
+            lot: request.lot,
+            unit_cost: request.unit_cost,
+            source: request.source.unwrap_or_else(|| "api".to_owned()),
+        },
+    )?;
+    Ok(Json(json!({ "message": message })))
+}
+
+async fn api_stock_out(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<ApiStockOutRequest>,
+) -> Result<Json<Value>> {
+    let connection = connection(&state)?;
+    let message = inventory::stock_out(
+        &connection,
+        &inventory::StockOutInput {
+            part_identifier: request.part,
+            quantity: request.quantity,
+            location: request.location,
+            reason: request.reason.unwrap_or_else(|| "api".to_owned()),
+        },
+    )?;
+    Ok(Json(json!({ "message": message })))
+}
+
+async fn api_stock_move(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<ApiStockMoveRequest>,
+) -> Result<Json<Value>> {
+    let connection = connection(&state)?;
+    let message = inventory::stock_move(
+        &connection,
+        &inventory::StockMoveInput {
+            part_identifier: request.part,
+            quantity: request.quantity,
+            from: request.from,
+            to: request.to,
+        },
+    )?;
+    Ok(Json(json!({ "message": message })))
 }
 
 async fn api_stock_report(State(state): State<Arc<AppState>>) -> Result<Json<ApiStockReport>> {
