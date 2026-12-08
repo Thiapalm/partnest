@@ -748,14 +748,52 @@ async fn api_build_cancel(
     Ok(Json(json!({ "message": message })))
 }
 
+fn dashboard_metrics(connection: &rusqlite::Connection) -> Result<(i64, i64, i64, i64)> {
+    let parts = connection
+        .query_row("SELECT COUNT(*) FROM parts", [], |row| row.get(0))
+        .map_err(operation_error)?;
+    let stock = connection
+        .query_row(
+            "SELECT COUNT(DISTINCT part_id) FROM stock_balances
+             WHERE quantity_available > 0",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(operation_error)?;
+    let purchases = connection
+        .query_row(
+            "SELECT COUNT(*) FROM purchase_lists WHERE status = 'open'",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(operation_error)?;
+    let builds = connection
+        .query_row(
+            "SELECT COUNT(*) FROM build_orders
+             WHERE status IN ('planned', 'reserved', 'in_progress')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(operation_error)?;
+    Ok((parts, stock, purchases, builds))
+}
+
 #[allow(clippy::too_many_lines)]
-async fn index(State(state): State<Arc<AppState>>) -> Html<String> {
+async fn index(State(state): State<Arc<AppState>>) -> ResultHtml {
     let pt = matches!(state.language, Language::PortugueseBrazil);
-    Html(page(
+    let connection = connection(&state)?;
+    let metrics = dashboard_metrics(&connection)?;
+    Ok(Html(page(
         &state,
         if pt { "Painel" } else { "Dashboard" },
         &format!(
             "<p>{}</p>
+             <div class=\"grid\">
+               <a class=\"card\" href=\"/parts\"><p class=\"eyebrow\">{}</p><h2>{}</h2><strong>{}</strong></a>
+               <a class=\"card\" href=\"/stock\"><p class=\"eyebrow\">{}</p><h2>{}</h2><strong>{}</strong></a>
+               <a class=\"card\" href=\"/boards\"><p class=\"eyebrow\">{}</p><h2>{}</h2><strong>{}</strong></a>
+               <a class=\"card\" href=\"/boards\"><p class=\"eyebrow\">{}</p><h2>{}</h2><strong>{}</strong></a>
+             </div>
              <div class=\"grid\">
              <section class=\"card\"><h2>{}</h2><p>{}</p>
                <a href=\"/parts\">{}</a> · <a href=\"/stock\">{}</a> · <a href=\"/boards\">{}</a>
@@ -787,6 +825,18 @@ async fn index(State(state): State<Arc<AppState>>) -> Html<String> {
             } else {
                 "Local database and offline mode are active."
             },
+            if pt { "Catálogo" } else { "Catalog" },
+            if pt { "Componentes" } else { "Components" },
+            metrics.0,
+            if pt { "Disponibilidade" } else { "Availability" },
+            if pt { "Com estoque" } else { "In stock" },
+            metrics.1,
+            if pt { "Compras" } else { "Purchasing" },
+            if pt { "Listas abertas" } else { "Open lists" },
+            metrics.2,
+            if pt { "Montagens" } else { "Builds" },
+            if pt { "Ordens ativas" } else { "Active orders" },
+            metrics.3,
             if pt {
                 "Cadastros e operações"
             } else {
@@ -854,7 +904,7 @@ async fn index(State(state): State<Arc<AppState>>) -> Html<String> {
             },
             if pt { "Restaurar" } else { "Restore" },
         ),
-    ))
+    )))
 }
 
 #[allow(clippy::too_many_lines)]
@@ -2049,7 +2099,7 @@ fn page(state: &AppState, title: &str, body: &str) -> String {
           * {{ box-sizing: border-box; }}
           body {{ margin: 0; min-height: 100vh; background: var(--bg); color: var(--text);
                   font: 15px/1.55 Inter, ui-sans-serif, system-ui, -apple-system, sans-serif; }}
-          .shell {{ max-width: 1240px; margin: 0 auto; padding: 24px; }}
+          .shell {{ max-width: 1440px; margin: 0 auto; padding: 22px; }}
           .topbar {{ display: flex; justify-content: space-between; gap: 20px; align-items: center;
                      margin-bottom: 22px; }}
           .brand {{ display: flex; align-items: center; gap: 12px; color: var(--text); text-decoration: none; }}
@@ -2063,12 +2113,17 @@ fn page(state: &AppState, title: &str, body: &str) -> String {
           .theme-tab {{ border: 0; background: transparent; color: var(--muted); padding: 7px 11px;
                         border-radius: 8px; cursor: pointer; }}
           .theme-tab.active {{ color: var(--text); background: var(--surface-alt); font-weight: 700; }}
-          .nav {{ display: flex; flex-wrap: wrap; gap: 7px; padding: 8px; margin-bottom: 24px;
-                  border: 1px solid var(--border); border-radius: 14px; background: var(--surface);
-                  box-shadow: var(--shadow); }}
-          .nav a {{ padding: 8px 13px; border-radius: 9px; color: var(--muted); text-decoration: none; }}
-          .nav a:hover, .nav a.active {{ color: var(--primary-strong); background: var(--surface-alt); }}
-          main {{ padding: 28px; border: 1px solid var(--border); border-radius: 20px;
+          .app-layout {{ display: grid; grid-template-columns: 220px minmax(0, 1fr); gap: 18px; }}
+          .sidebar {{ align-self: start; position: sticky; top: 22px; padding: 12px; border: 1px solid var(--border);
+                      border-radius: 16px; background: var(--surface); box-shadow: var(--shadow); }}
+          .sidebar-section {{ margin: 12px 8px 6px; color: var(--muted); font-size: .7rem;
+                              font-weight: 800; letter-spacing: .12em; text-transform: uppercase; }}
+          .sidebar a {{ display: flex; gap: 10px; align-items: center; padding: 10px 11px; margin: 3px 0;
+                        border-radius: 10px; color: var(--muted); text-decoration: none; font-weight: 650; }}
+          .sidebar a:hover, .sidebar a.active {{ color: var(--primary-strong); background: var(--surface-alt); }}
+          .sidebar .status {{ margin-top: 20px; padding: 11px; border: 1px solid var(--border);
+                              border-radius: 11px; color: var(--muted); font-size: .78rem; }}
+          main {{ min-width: 0; padding: 30px; border: 1px solid var(--border); border-radius: 20px;
                   background: var(--surface); box-shadow: var(--shadow); }}
           h1 {{ margin: 0 0 7px; font-size: clamp(1.7rem, 3vw, 2.35rem); letter-spacing: -.04em; }}
           h2 {{ margin: 28px 0 12px; font-size: 1.15rem; letter-spacing: -.02em; }}
@@ -2077,7 +2132,7 @@ fn page(state: &AppState, title: &str, body: &str) -> String {
           .eyebrow {{ margin: 0 0 4px; color: var(--primary-strong); font-size: .78rem;
                       font-weight: 800; letter-spacing: .1em; text-transform: uppercase; }}
           .grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(270px, 1fr)); gap: 16px; }}
-          .card {{ padding: 18px; border: 1px solid var(--border); border-radius: 15px;
+          .card {{ padding: 18px; border: 1px solid var(--border); border-radius: 14px;
                    background: var(--surface); }}
           .card h2 {{ margin-top: 0; }}
           form {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
@@ -2093,11 +2148,26 @@ fn page(state: &AppState, title: &str, body: &str) -> String {
                     border-color: var(--primary); cursor: pointer; font-weight: 750; }}
           button:hover {{ background: var(--primary-strong); }}
           .muted {{ color: var(--muted); }}
-          pre {{ overflow: auto; padding: 16px; border: 1px solid var(--border); border-radius: 13px;
+          pre {{ overflow: auto; max-height: 480px; padding: 16px; border: 1px solid var(--border); border-radius: 13px;
                  color: var(--text); background: var(--surface-alt); white-space: pre-wrap; }}
+          .table-wrap {{ overflow-x: auto; border: 1px solid var(--border); border-radius: 12px; }}
+          table {{ width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }}
+          th, td {{ padding: 11px 13px; border-bottom: 1px solid var(--border); text-align: left; white-space: nowrap; }}
+          th {{ color: var(--muted); background: var(--surface-alt); font-size: .76rem; letter-spacing: .06em; text-transform: uppercase; }}
+          tr:last-child td {{ border-bottom: 0; }}
+          tr:hover td {{ background: color-mix(in srgb, var(--primary) 5%, transparent); }}
+          .badge {{ display: inline-flex; align-items: center; padding: 3px 8px; border-radius: 999px;
+                    background: color-mix(in srgb, var(--accent) 15%, transparent); color: var(--accent);
+                    font-size: .75rem; font-weight: 800; }}
+          .empty {{ padding: 28px; border: 1px dashed var(--border); border-radius: 13px; color: var(--muted);
+                    text-align: center; }}
           .toolbar {{ display: flex; justify-content: space-between; flex-wrap: wrap; gap: 12px;
                       align-items: center; margin-bottom: 18px; }}
           .toolbar p {{ margin: 0; }}
+          @media (max-width: 800px) {{ .app-layout {{ grid-template-columns: 1fr; }}
+                                       .sidebar {{ position: static; display: flex; flex-wrap: wrap; gap: 4px; }}
+                                       .sidebar-section, .sidebar .status {{ width: 100%; }}
+                                       .sidebar a {{ flex: 1 1 140px; }} }}
           @media (max-width: 650px) {{ .shell {{ padding: 13px; }} main {{ padding: 18px; }}
                                        .topbar {{ align-items: flex-start; flex-direction: column; }} }}
           </style></head><body>
@@ -2109,11 +2179,22 @@ fn page(state: &AppState, title: &str, body: &str) -> String {
                 <button class=\"theme-tab\" type=\"button\" data-theme-tab=\"dark\">☾ {}</button>
               </div>
             </header>
-            <nav class=\"nav\">
-              <a href=\"/\">{}</a><a href=\"/parts\">{}</a><a href=\"/stock\">{}</a>
-              <a href=\"/boards\">{}</a><a href=\"/reports/stock\">{}</a><a href=\"/reports/build\">{}</a>
-            </nav>
-            <main><p class=\"eyebrow\">{}</p><h1>{}</h1>{}</main>
+            <div class=\"app-layout\">
+              <aside class=\"sidebar\">
+                <div class=\"sidebar-section\">{}</div>
+                <a href=\"/\">⌂ <span>{}</span></a>
+                <div class=\"sidebar-section\">{}</div>
+                <a href=\"/parts\">◈ <span>{}</span></a>
+                <a href=\"/stock\">▣ <span>{}</span></a>
+                <div class=\"sidebar-section\">{}</div>
+                <a href=\"/boards\">▤ <span>{}</span></a>
+                <div class=\"sidebar-section\">{}</div>
+                <a href=\"/reports/stock\">◒ <span>{}</span></a>
+                <a href=\"/reports/build\">◴ <span>{}</span></a>
+                <div class=\"status\">● {}</div>
+              </aside>
+              <main><p class=\"eyebrow\">{}</p><h1>{}</h1>{}</main>
+            </div>
           </div>
           <script>
             (() => {{
@@ -2126,6 +2207,9 @@ fn page(state: &AppState, title: &str, body: &str) -> String {
               }};
               tabs.forEach(tab => tab.addEventListener('click', () => apply(tab.dataset.themeTab)));
               apply(localStorage.getItem('partnest-theme') || 'light');
+              document.querySelectorAll('.sidebar a').forEach(link => {{
+                link.classList.toggle('active', link.pathname === window.location.pathname);
+              }});
             }})();
           </script></body></html>",
         if pt { "pt-BR" } else { "en" },
@@ -2133,12 +2217,17 @@ fn page(state: &AppState, title: &str, body: &str) -> String {
          if pt { "offline · banco local" } else { "offline · local database" },
          if pt { "Claro" } else { "Light" },
          if pt { "Escuro" } else { "Dark" },
+         if pt { "Navegação" } else { "Navigation" },
          if pt { "Painel" } else { "Dashboard" },
+         if pt { "Inventário" } else { "Inventory" },
          if pt { "Componentes" } else { "Parts" },
          if pt { "Estoque" } else { "Stock" },
+         if pt { "Engenharia" } else { "Engineering" },
          if pt { "Placas e BOMs" } else { "Boards and BOMs" },
-         if pt { "Relatório de estoque" } else { "Stock report" },
-         if pt { "Relatório de montagem" } else { "Build report" },
+         if pt { "Relatórios" } else { "Reports" },
+         if pt { "Estoque" } else { "Stock" },
+         if pt { "Montagens" } else { "Builds" },
+         if pt { "Offline · banco local" } else { "Offline · local database" },
          "PartNest workspace",
          escape_html(title),
         body
