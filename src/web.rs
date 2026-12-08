@@ -145,6 +145,13 @@ struct PurchaseListQuery {
 }
 
 #[derive(Debug, Deserialize)]
+struct SubstituteForm {
+    line_id: i64,
+    part: String,
+    note: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
 struct PurchaseReceiveForm {
     list_id: i64,
     part: String,
@@ -245,6 +252,7 @@ fn router(state: Arc<AppState>) -> Router {
             "/bom/purchase-list",
             get(show_purchase_list).post(purchase_list),
         )
+        .route("/bom/substitute", post(add_substitute))
         .route("/bom/receive", post(receive_purchase))
         .route("/build/plan", get(build_plan))
         .route("/build/reserve", post(build_reserve))
@@ -736,6 +744,13 @@ async fn boards(State(state): State<Arc<AppState>>) -> ResultHtml {
                <button type=\"submit\">{}</button>
              </form>
              <h2>{}</h2>
+             <form method=\"post\" action=\"/bom/substitute\">
+               <input name=\"line_id\" type=\"number\" min=\"1\" placeholder=\"{}\" required>
+               <input name=\"part\" placeholder=\"{}\" required>
+               <input name=\"note\" placeholder=\"{}\">
+               <button type=\"submit\">{}</button>
+             </form>
+             <h2>{}</h2>
              <form method=\"get\" action=\"/build/plan\">
                <input name=\"board\" placeholder=\"{}\" required>
                <input name=\"revision\" placeholder=\"{}\" required>
@@ -805,6 +820,11 @@ async fn boards(State(state): State<Arc<AppState>>) -> ResultHtml {
             if pt { "Consultar lista de compras" } else { "Show purchase list" },
             if pt { "ID da lista" } else { "List ID" },
             if pt { "Consultar" } else { "Show" },
+            if pt { "Adicionar substituto aprovado" } else { "Add approved substitute" },
+            if pt { "ID da linha da BOM" } else { "BOM line ID" },
+            if pt { "Componente substituto" } else { "Substitute part" },
+            if pt { "Observação (opcional)" } else { "Note (optional)" },
+            if pt { "Adicionar" } else { "Add" },
             if pt { "Planejar montagem" } else { "Plan build" },
             if pt { "Placa" } else { "Board" },
             if pt { "Revisão" } else { "Revision" },
@@ -946,6 +966,34 @@ async fn show_purchase_list(
                 "Back to boards"
             },
             escape_html(&result)
+        ),
+    )))
+}
+
+async fn add_substitute(
+    State(state): State<Arc<AppState>>,
+    Form(form): Form<SubstituteForm>,
+) -> ResultHtml {
+    let connection = connection(&state)?;
+    let result = bom::add_substitute(
+        &connection,
+        &bom::SubstituteInput {
+            bom_line_id: form.line_id,
+            substitute_identifier: form.part,
+            note: form.note,
+        },
+    )?;
+    Ok(Html(page(
+        &state,
+        "PartNest",
+        &format!(
+            "<p>{}</p><p><a href=\"/boards\">{}</a></p>",
+            escape_html(&result),
+            if matches!(state.language, Language::PortugueseBrazil) {
+                "Voltar para placas"
+            } else {
+                "Back to boards"
+            }
         ),
     )))
 }

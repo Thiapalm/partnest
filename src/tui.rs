@@ -43,6 +43,7 @@ enum WizardKind {
     PurchaseList,
     PurchaseShow,
     PurchaseReceive,
+    AddSubstitute,
     AddReference,
     AddAlias,
     AddParameter,
@@ -137,6 +138,17 @@ impl Wizard {
                     "ID da lista"
                 } else {
                     "List ID"
+                }
+            }
+            Some(WizardKind::AddSubstitute) => {
+                if pt {
+                    [
+                        "ID da linha da BOM",
+                        "Componente substituto",
+                        "Observação (opcional)",
+                    ][self.step]
+                } else {
+                    ["BOM line ID", "Substitute part", "Note (optional)"][self.step]
                 }
             }
             Some(WizardKind::ReserveBuild) => {
@@ -284,7 +296,12 @@ impl Wizard {
                 | WizardKind::AddTag,
             ) => 2,
             Some(WizardKind::PurchaseReceive | WizardKind::AddPart | WizardKind::AddReference) => 6,
-            Some(WizardKind::ReserveBuild | WizardKind::ImportBom | WizardKind::AddAlias) => 3,
+            Some(
+                WizardKind::AddSubstitute
+                | WizardKind::ReserveBuild
+                | WizardKind::ImportBom
+                | WizardKind::AddAlias,
+            ) => 3,
             Some(WizardKind::AddParameter) => 5,
             Some(
                 WizardKind::PurchaseShow
@@ -461,6 +478,7 @@ impl App {
                     'l' => Some(WizardKind::PurchaseList),
                     'n' => Some(WizardKind::PurchaseReceive),
                     'v' => Some(WizardKind::PurchaseShow),
+                    'u' => Some(WizardKind::AddSubstitute),
                     'r' => Some(WizardKind::AddReference),
                     'y' => Some(WizardKind::AddAlias),
                     't' => Some(WizardKind::AddParameter),
@@ -748,6 +766,7 @@ fn wizard_display(wizard: &Wizard, language: Language) -> String {
                 l  Gerar lista de compras\n\n\
                 n  Receber compra\n\n\
                 v  Consultar lista de compras\n\n\
+                u  Adicionar substituto aprovado\n\n\
                 h  Conferir saldos\n\n\
                 r  Adicionar referência\n\
                 y  Adicionar alias\n\
@@ -774,6 +793,7 @@ fn wizard_display(wizard: &Wizard, language: Language) -> String {
                 l  Generate purchase list\n\n\
                 n  Receive purchase\n\n\
                 v  Show purchase list\n\n\
+                u  Add approved substitute\n\n\
                 h  Reconcile balances\n\n\
                 r  Add reference\n\
                 y  Add alias\n\
@@ -899,6 +919,13 @@ fn wizard_title(kind: WizardKind, language: Language) -> &'static str {
                 "Receber compra"
             } else {
                 "Receive purchase"
+            }
+        }
+        WizardKind::AddSubstitute => {
+            if pt {
+                "Adicionar substituto aprovado"
+            } else {
+                "Add approved substitute"
             }
         }
         WizardKind::AddReference => {
@@ -1129,6 +1156,20 @@ fn wizard_tokens(kind: WizardKind, values: &[String]) -> Vec<String> {
             "--list".to_owned(),
             values[0].clone(),
         ],
+        WizardKind::AddSubstitute => {
+            let mut tokens = vec![
+                "bom".to_owned(),
+                "substitute-add".to_owned(),
+                "--line".to_owned(),
+                values[0].clone(),
+                "--part".to_owned(),
+                values[1].clone(),
+            ];
+            if !values[2].is_empty() {
+                tokens.extend(["--note".to_owned(), values[2].clone()]);
+            }
+            tokens
+        }
         WizardKind::AddReference => {
             let mut tokens = vec![
                 "reference".to_owned(),

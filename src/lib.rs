@@ -79,6 +79,7 @@ COMMANDS:
     bom check         Check BOM availability
     bom purchase-list Generate a purchase list
     bom purchase-show Show purchase list lines
+    bom substitute-add Add an approved BOM substitute
     bom receive       Receive a purchase list line into stock
     build plan        Check buildable quantity
     build reserve     Reserve stock for a build
@@ -126,6 +127,7 @@ COMANDOS:
     bom check         Verifica a disponibilidade da BOM
     bom purchase-list Gera uma lista de compras
     bom purchase-show Exibe linhas da lista de compras
+    bom substitute-add Adiciona um substituto aprovado à BOM
     bom receive       Recebe uma linha da lista de compras no estoque
     build plan        Verifica a quantidade montável
     build reserve     Reserva estoque para uma montagem
@@ -231,6 +233,7 @@ enum Command {
     PurchaseShow {
         list_id: i64,
     },
+    AddSubstitute(bom::SubstituteInput),
     BuildPlan {
         board: String,
         revision: String,
@@ -289,6 +292,7 @@ where
         Command::PurchaseShow { list_id } => {
             run_data_command(&options, Command::PurchaseShow { list_id })
         }
+        Command::AddSubstitute(input) => run_data_command(&options, Command::AddSubstitute(input)),
         Command::BuildPlan { board, revision } => {
             run_data_command(&options, Command::BuildPlan { board, revision })
         }
@@ -1055,6 +1059,38 @@ fn parse_bom_command(arguments: &[String]) -> Result<(Command, usize)> {
                 arguments.len(),
             ))
         }
+        "substitute-add" => {
+            let mut line_id = None;
+            let mut part = None;
+            let mut note = None;
+            parse_pairs(&arguments[1..], |option, value| match option {
+                "--line" => {
+                    line_id = Some(value.parse::<i64>().map_err(|_| {
+                        AppError::InvalidArguments("error: --line must be an integer".to_owned())
+                    })?);
+                    Ok(())
+                }
+                "--part" | "--mpn" => {
+                    part = Some(value);
+                    Ok(())
+                }
+                "--note" => {
+                    note = Some(value);
+                    Ok(())
+                }
+                _ => Err(AppError::InvalidArguments(format!(
+                    "error: unexpected bom substitute-add option '{option}'"
+                ))),
+            })?;
+            Ok((
+                Command::AddSubstitute(bom::SubstituteInput {
+                    bom_line_id: required_value(line_id, "--line")?,
+                    substitute_identifier: required_value(part, "--part")?,
+                    note,
+                }),
+                arguments.len(),
+            ))
+        }
         _ => Err(AppError::InvalidArguments(format!(
             "error: unsupported bom subcommand '{subcommand}'"
         ))),
@@ -1323,6 +1359,7 @@ fn run_data_command(options: &Options, command: Command) -> Result<String> {
         }
         Command::PurchaseReceive(input) => bom::receive_purchase(&connection, &input),
         Command::PurchaseShow { list_id } => bom::show_purchase_list(&connection, list_id),
+        Command::AddSubstitute(input) => bom::add_substitute(&connection, &input),
         Command::BuildPlan { board, revision } => build::plan(&connection, &board, &revision),
         Command::BuildReserve(input) => build::reserve(&connection, &input),
         Command::BuildConsume(input) => build::consume(&connection, &input),
@@ -1425,6 +1462,16 @@ fn apply_migrations(connection: &Connection) -> Result<()> {
             .execute(
                 "INSERT INTO _partnest_migrations (version, name) VALUES (?1, ?2)",
                 params![6, "purchase receiving"],
+            )
+            .map_err(operation_error)?;
+    }
+
+    if !migration_applied(connection, 7)? {
+        bom::apply_substitute_migration(connection)?;
+        connection
+            .execute(
+                "INSERT INTO _partnest_migrations (version, name) VALUES (?1, ?2)",
+                params![7, "BOM substitutes"],
             )
             .map_err(operation_error)?;
     }
@@ -1550,7 +1597,7 @@ mod tests {
                 row.get(0)
             })
             .expect("migration count should be available");
-        assert_eq!(migration_count, 6);
+        assert_eq!(migration_count, 7);
 
         fs::remove_dir_all(data_dir).expect("temporary directory should be removed");
     }

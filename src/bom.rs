@@ -12,14 +12,55 @@ pub(crate) struct BoardInput {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SubstituteInput {
+    pub(crate) bom_line_id: i64,
+    pub(crate) substitute_identifier: String,
+    pub(crate) note: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct BomImportInput {
     pub(crate) board: String,
     pub(crate) revision: String,
     pub(crate) file: PathBuf,
 }
 
+pub(crate) fn apply_substitute_migration(connection: &Connection) -> Result<()> {
+    connection
+        .execute_batch(
+            "CREATE TABLE IF NOT EXISTS bom_substitutes (
+                id INTEGER PRIMARY KEY,
+                bom_line_id INTEGER NOT NULL REFERENCES bom_lines(id) ON DELETE CASCADE,
+                substitute_part_id INTEGER NOT NULL REFERENCES parts(id),
+                note TEXT,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE(bom_line_id, substitute_part_id)
+            );",
+        )
+        .map_err(operation_error)
+}
+
+pub(crate) fn add_substitute(connection: &Connection, input: &SubstituteInput) -> Result<String> {
+    let part_id = catalog::find_part_id(connection, &input.substitute_identifier)?;
+    let inserted = connection
+        .execute(
+            "INSERT INTO bom_substitutes (bom_line_id, substitute_part_id, note)
+             VALUES (?1, ?2, ?3)",
+            params![input.bom_line_id, part_id, input.note],
+        )
+        .map_err(operation_error)?;
+    if inserted == 0 {
+        return Err(AppError::Operation("substitute was not added".to_owned()));
+    }
+    Ok(format!(
+        "Added substitute {} to BOM line {}",
+        input.substitute_identifier, input.bom_line_id
+    ))
+}
+
 #[derive(Debug, Clone, PartialEq)]
 struct BomRequirement {
+    line_id: i64,
     identifier: String,
     part_id: Option<i64>,
     quantity: f64,
@@ -92,6 +133,14 @@ pub(crate) fn apply_migration(connection: &Connection) -> Result<()> {
 
             CREATE INDEX IF NOT EXISTS idx_bom_lines_revision ON bom_lines(revision_id);
             CREATE INDEX IF NOT EXISTS idx_purchase_lines_list ON purchase_lines(purchase_list_id);
+            CREATE TABLE IF NOT EXISTS bom_substitutes (
+                id INTEGER PRIMARY KEY,
+                bom_line_id INTEGER NOT NULL REFERENCES bom_lines(id) ON DELETE CASCADE,
+                substitute_part_id INTEGER NOT NULL REFERENCES parts(id),
+                note TEXT,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE(bom_line_id, substitute_part_id)
+            );
             ",
         )
         .map_err(operation_error)
@@ -526,6 +575,7 @@ fn requirements(
     let rows = statement
         .query_map(params![revision_id], |row| {
             Ok(BomRequirement {
+                line_id: row.get(0)?,
                 identifier: row.get(1)?,
                 part_id: row.get(2)?,
                 quantity: row.get(3)?,
@@ -535,8 +585,23 @@ fn requirements(
             })
         })
         .map_err(operation_error)?;
-    rows.map(|row| row.map_err(operation_error))
-        .collect::<Result<Vec<_>>>()
+    let mut requirements = rows
+        .map(|row| row.map_err(operation_error))
+        .collect::<Result<Vec<_>>>()?;
+    for requirement in &mut requirements {
+        let substitutes: f64 = connection
+            .query_row(
+                "SELECT COALESCE(SUM(sb.quantity_available), 0)
+                 FROM bom_substitutes bs
+                 JOIN stock_balances sb ON sb.part_id = bs.substitute_part_id
+                 WHERE bs.bom_line_id = ?1",
+                params![requirement.line_id],
+                |row| row.get(0),
+            )
+            .map_err(operation_error)?;
+        requirement.available += substitutes;
+    }
+    Ok(requirements)
 }
 
 fn find_board_id(connection: &Connection, name: &str) -> Result<i64> {
@@ -655,9 +720,9 @@ mod tests {
     use rusqlite::Connection;
 
     use super::{
-        BoardInput, BomImportInput, PurchaseReceiptInput, apply_migration,
-        apply_purchase_receiving_migration, check_bom, create_board, create_purchase_list,
-        import_bom, receive_purchase, show_purchase_list,
+        BoardInput, BomImportInput, PurchaseReceiptInput, SubstituteInput, add_substitute,
+        apply_migration, apply_purchase_receiving_migration, check_bom, create_board,
+        create_purchase_list, import_bom, receive_purchase, show_purchase_list,
     };
     use crate::{
         catalog::{PartInput, add_part, apply_migration as apply_catalog_migration},
@@ -821,6 +886,74 @@ mod tests {
         assert!(stock.contains("1.000"));
         let details = show_purchase_list(&connection, list_id).expect("list should be shown");
         assert!(details.contains("received=1.000"));
+        fs::remove_file(path).expect("fixture should be removed");
+    }
+
+    #[test]
+    fn approved_substitute_contributes_to_bom_availability() {
+        let connection = connection();
+        add_part(
+            &connection,
+            &PartInput {
+                part_number: "PART-ALT".to_owned(),
+                company_part_number: "CMP-ALT".to_owned(),
+                manufacturer: "Texas Instruments".to_owned(),
+                manufacturer_part_number: "LM7805-ALT".to_owned(),
+                description: "Approved alternate".to_owned(),
+                category: None,
+                value: None,
+                unit: None,
+                footprint: None,
+                symbol: None,
+            },
+        )
+        .expect("alternate part should exist");
+        create_board(
+            &connection,
+            &BoardInput {
+                name: "controller".to_owned(),
+                description: None,
+            },
+        )
+        .expect("board should be created");
+        let path = fixture();
+        import_bom(
+            &connection,
+            &BomImportInput {
+                board: "controller".to_owned(),
+                revision: "A".to_owned(),
+                file: path.clone(),
+            },
+        )
+        .expect("BOM should import");
+        let line_id: i64 = connection
+            .query_row("SELECT id FROM bom_lines ORDER BY id LIMIT 1", [], |row| {
+                row.get(0)
+            })
+            .expect("BOM line should exist");
+        add_substitute(
+            &connection,
+            &SubstituteInput {
+                bom_line_id: line_id,
+                substitute_identifier: "LM7805-ALT".to_owned(),
+                note: Some("Approved alternate".to_owned()),
+            },
+        )
+        .expect("substitute should be added");
+        stock_in(
+            &connection,
+            &StockInInput {
+                part_identifier: "LM7805-ALT".to_owned(),
+                quantity: 3.0,
+                location: "Drawer A1".to_owned(),
+                lot: None,
+                unit_cost: None,
+                source: "manual".to_owned(),
+            },
+        )
+        .expect("alternate stock should be received");
+        let result = check_bom(&connection, "controller", "A").expect("BOM should check");
+        assert!(result.contains("buildable=1"));
         fs::remove_file(path).expect("fixture should be removed");
     }
 }
