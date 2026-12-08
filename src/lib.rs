@@ -11,6 +11,7 @@ use rusqlite::{Connection, OpenFlags, params};
 
 mod catalog;
 mod inventory;
+mod tui;
 mod web;
 
 /// The application version reported by the command-line interface.
@@ -68,6 +69,7 @@ COMMANDS:
     stock            Show persisted stock balances
     stock-history    Show stock movements for a component
     serve            Start the local web interface
+    tui              Start the terminal interface
     version          Show the application version
 ";
 
@@ -99,6 +101,7 @@ COMANDOS:
     stock            Exibe os saldos persistidos
     stock-history    Exibe o histórico de um componente
     serve            Inicia a interface web local
+    tui              Inicia a interface de terminal
     version          Exibe a versão da aplicação
 ";
 
@@ -179,6 +182,7 @@ enum Command {
         bind: String,
         port: u16,
     },
+    Tui,
 }
 
 /// Runs the command-line application with the provided arguments.
@@ -202,6 +206,7 @@ where
         Command::Serve { bind, port } => {
             web::serve(options.data_dir, options.language, &bind, port)
         }
+        Command::Tui => tui::run(options.data_dir),
         command => run_data_command(&options, command),
     }
 }
@@ -322,6 +327,15 @@ where
             "serve" => {
                 let (bind, port) = parse_serve_options(&arguments[index + 1..])?;
                 command = Some(Command::Serve { bind, port });
+                break;
+            }
+            "tui" => {
+                if index + 1 != arguments.len() {
+                    return Err(AppError::InvalidArguments(
+                        "error: tui does not accept command options yet".to_owned(),
+                    ));
+                }
+                command = Some(Command::Tui);
                 break;
             }
             argument => {
