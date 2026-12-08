@@ -46,6 +46,8 @@ enum WizardKind {
     AddParameter,
     AddTag,
     Export,
+    Backup,
+    Restore,
 }
 
 #[derive(Debug)]
@@ -120,6 +122,8 @@ impl Wizard {
             ][self.step],
             Some(WizardKind::AddTag) => ["Componente", "Tag"][self.step],
             Some(WizardKind::Export) => ["Arquivo JSON de saída"][self.step],
+            Some(WizardKind::Backup) => ["Arquivo de backup de saída"][self.step],
+            Some(WizardKind::Restore) => ["Arquivo de backup de entrada"][self.step],
             None => "",
         }
     }
@@ -143,7 +147,7 @@ impl Wizard {
             Some(WizardKind::ReserveBuild | WizardKind::ImportBom | WizardKind::AddAlias) => 3,
             Some(WizardKind::AddPart | WizardKind::AddReference) => 6,
             Some(WizardKind::AddParameter) => 5,
-            Some(WizardKind::Export) => 1,
+            Some(WizardKind::Export | WizardKind::Backup | WizardKind::Restore) => 1,
             None => 0,
         }
     }
@@ -210,7 +214,7 @@ impl App {
             }
             KeyCode::Char('a') => {
                 self.wizard = Some(Wizard::menu());
-                "Ações: 1 receber, 2 retirar, 3 transferir, 4 BOM, 5 planejar, 6 reservar, 7 consumir, 8 perda, 9 componente, 0 placa, i importar, l compras, r referência, y alias, t parâmetro, g tag, e exportar."
+                "Ações: 1 receber, 2 retirar, 3 transferir, 4 BOM, 5 planejar, 6 reservar, 7 consumir, 8 perda, 9 componente, 0 placa, i importar, l compras, r referência, y alias, t parâmetro, g tag, e exportar, k backup, z restaurar."
                     .clone_into(&mut self.status);
                 false
             }
@@ -269,6 +273,8 @@ impl App {
                     't' => Some(WizardKind::AddParameter),
                     'g' => Some(WizardKind::AddTag),
                     'e' => Some(WizardKind::Export),
+                    'k' => Some(WizardKind::Backup),
+                    'z' => Some(WizardKind::Restore),
                     _ => None,
                 };
                 if let Some(kind) = kind {
@@ -488,6 +494,8 @@ fn wizard_display(wizard: &Wizard) -> String {
                 t  Adicionar parâmetro\n\
                 g  Adicionar tag\n\n\
                 e  Exportar JSON\n\n\
+                k  Criar backup\n\
+                z  Restaurar backup\n\n\
                 Escolha uma opção ou pressione Esc."
             .to_owned();
     }
@@ -520,6 +528,8 @@ fn wizard_title(kind: WizardKind) -> &'static str {
         WizardKind::AddParameter => "Adicionar parâmetro",
         WizardKind::AddTag => "Adicionar tag",
         WizardKind::Export => "Exportar JSON",
+        WizardKind::Backup => "Criar backup",
+        WizardKind::Restore => "Restaurar backup",
     }
 }
 
@@ -722,6 +732,16 @@ fn wizard_tokens(kind: WizardKind, values: &[String]) -> Vec<String> {
             "--format".to_owned(),
             "json".to_owned(),
             "--output".to_owned(),
+            values[0].clone(),
+        ],
+        WizardKind::Backup => vec![
+            "backup".to_owned(),
+            "--output".to_owned(),
+            values[0].clone(),
+        ],
+        WizardKind::Restore => vec![
+            "restore".to_owned(),
+            "--input".to_owned(),
             values[0].clone(),
         ],
     }

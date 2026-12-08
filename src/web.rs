@@ -111,6 +111,16 @@ struct ExportForm {
 }
 
 #[derive(Debug, Deserialize)]
+struct BackupForm {
+    output: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct RestoreForm {
+    input: String,
+}
+
+#[derive(Debug, Deserialize)]
 struct BoardForm {
     name: String,
     description: Option<String>,
@@ -196,6 +206,8 @@ fn router(state: Arc<AppState>) -> Router {
         .route("/parts", get(parts))
         .route("/parts/add", post(add_part))
         .route("/export", post(export_data))
+        .route("/backup", post(backup_data))
+        .route("/restore", post(restore_data))
         .route("/references/add", post(add_reference))
         .route("/aliases/add", post(add_alias))
         .route("/parameters/add", post(add_parameter))
@@ -243,6 +255,16 @@ async fn index(State(state): State<Arc<AppState>>) -> Html<String> {
                <input type=\"hidden\" name=\"format\" value=\"json\">
                <input name=\"output\" placeholder=\"{}\" required>
                <button type=\"submit\">{}</button>
+             </form>
+             <h2>{}</h2>
+             <form method=\"post\" action=\"/backup\">
+               <input name=\"output\" placeholder=\"{}\" required>
+               <button type=\"submit\">{}</button>
+             </form>
+             <h2>{}</h2>
+             <form method=\"post\" action=\"/restore\">
+               <input name=\"input\" placeholder=\"{}\" required>
+               <button type=\"submit\">{}</button>
              </form>",
             if pt {
                 "Banco de dados local e modo offline ativo."
@@ -261,6 +283,20 @@ async fn index(State(state): State<Arc<AppState>>) -> Html<String> {
                 "JSON output path"
             },
             if pt { "Exportar" } else { "Export" },
+            if pt { "Criar backup" } else { "Create backup" },
+            if pt {
+                "Caminho do arquivo de backup"
+            } else {
+                "Backup output path"
+            },
+            "Backup",
+            if pt { "Restaurar backup" } else { "Restore backup" },
+            if pt {
+                "Caminho do backup de entrada"
+            } else {
+                "Backup input path"
+            },
+            if pt { "Restaurar" } else { "Restore" },
         ),
     ))
 }
@@ -372,6 +408,36 @@ async fn export_data(
     }
     let output = std::path::PathBuf::from(form.output);
     let result = crate::transfer::export_json(&state.data_dir, &output)?;
+    Ok(Html(page(
+        &state,
+        "PartNest",
+        &format!(
+            "<p>{}</p><p><a href=\"/\">Back to dashboard</a></p>",
+            escape_html(&result)
+        ),
+    )))
+}
+
+async fn backup_data(
+    State(state): State<Arc<AppState>>,
+    Form(form): Form<BackupForm>,
+) -> ResultHtml {
+    let result = crate::transfer::backup(&state.data_dir, &PathBuf::from(form.output))?;
+    Ok(Html(page(
+        &state,
+        "PartNest",
+        &format!(
+            "<p>{}</p><p><a href=\"/\">Back to dashboard</a></p>",
+            escape_html(&result)
+        ),
+    )))
+}
+
+async fn restore_data(
+    State(state): State<Arc<AppState>>,
+    Form(form): Form<RestoreForm>,
+) -> ResultHtml {
+    let result = crate::transfer::restore(&state.data_dir, &PathBuf::from(form.input))?;
     Ok(Html(page(
         &state,
         "PartNest",
