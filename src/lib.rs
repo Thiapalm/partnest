@@ -11,6 +11,7 @@ use rusqlite::{Connection, OpenFlags, params};
 
 mod catalog;
 mod inventory;
+mod web;
 
 /// The application version reported by the command-line interface.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -66,6 +67,7 @@ COMMANDS:
     stock-move       Transfer stock between locations
     stock            Show persisted stock balances
     stock-history    Show stock movements for a component
+    serve            Start the local web interface
     version          Show the application version
 ";
 
@@ -96,6 +98,7 @@ COMANDOS:
     stock-move       Transfere estoque entre locais
     stock            Exibe os saldos persistidos
     stock-history    Exibe o histórico de um componente
+    serve            Inicia a interface web local
     version          Exibe a versão da aplicação
 ";
 
@@ -172,6 +175,10 @@ enum Command {
     StockHistory {
         part_identifier: String,
     },
+    Serve {
+        bind: String,
+        port: u16,
+    },
 }
 
 /// Runs the command-line application with the provided arguments.
@@ -192,6 +199,9 @@ where
         Command::Version => Ok(version_text()),
         Command::Init => initialize_database(&options),
         Command::Doctor => inspect_database(&options),
+        Command::Serve { bind, port } => {
+            web::serve(options.data_dir, options.language, &bind, port)
+        }
         command => run_data_command(&options, command),
     }
 }
@@ -307,6 +317,11 @@ where
                 command = Some(Command::StockHistory {
                     part_identifier: parse_single_identifier(&arguments[index + 1..], "--part")?,
                 });
+                break;
+            }
+            "serve" => {
+                let (bind, port) = parse_serve_options(&arguments[index + 1..])?;
+                command = Some(Command::Serve { bind, port });
                 break;
             }
             argument => {
@@ -700,6 +715,27 @@ fn parse_optional_search(arguments: &[String]) -> Result<Option<String>> {
     Err(AppError::InvalidArguments(
         "error: stock accepts only --search VALUE".to_owned(),
     ))
+}
+
+fn parse_serve_options(arguments: &[String]) -> Result<(String, u16)> {
+    let mut bind = "127.0.0.1".to_owned();
+    let mut port = 8080;
+    parse_pairs(arguments, |option, value| match option {
+        "--bind" => {
+            bind = value;
+            Ok(())
+        }
+        "--port" => {
+            port = value.parse::<u16>().map_err(|_| {
+                AppError::InvalidArguments("error: --port requires a number".to_owned())
+            })?;
+            Ok(())
+        }
+        _ => Err(AppError::InvalidArguments(format!(
+            "error: unexpected serve option '{option}'"
+        ))),
+    })?;
+    Ok((bind, port))
 }
 
 fn parse_single_identifier(arguments: &[String], option: &str) -> Result<String> {
