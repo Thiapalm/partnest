@@ -105,6 +105,12 @@ struct TagForm {
 }
 
 #[derive(Debug, Deserialize)]
+struct ExportForm {
+    format: String,
+    output: String,
+}
+
+#[derive(Debug, Deserialize)]
 struct BoardForm {
     name: String,
     description: Option<String>,
@@ -189,6 +195,7 @@ fn router(state: Arc<AppState>) -> Router {
         .route("/health", get(health))
         .route("/parts", get(parts))
         .route("/parts/add", post(add_part))
+        .route("/export", post(export_data))
         .route("/references/add", post(add_reference))
         .route("/aliases/add", post(add_alias))
         .route("/parameters/add", post(add_parameter))
@@ -230,6 +237,12 @@ async fn index(State(state): State<Arc<AppState>>) -> Html<String> {
                <label>Description <input name=\"description\" required></label>
                <label>Category <input name=\"category\"></label>
                <button type=\"submit\">{}</button>
+             </form>
+             <h2>{}</h2>
+             <form method=\"post\" action=\"/export\">
+               <input type=\"hidden\" name=\"format\" value=\"json\">
+               <input name=\"output\" placeholder=\"{}\" required>
+               <button type=\"submit\">{}</button>
              </form>",
             if pt {
                 "Banco de dados local e modo offline ativo."
@@ -240,7 +253,14 @@ async fn index(State(state): State<Arc<AppState>>) -> Html<String> {
             if pt { "Estoque" } else { "Stock" },
             if pt { "Placas e BOMs" } else { "Boards and BOMs" },
             if pt { "Adicionar componente" } else { "Add component" },
-            if pt { "Salvar" } else { "Save" }
+            if pt { "Salvar" } else { "Save" },
+            if pt { "Exportar dados" } else { "Export data" },
+            if pt {
+                "Caminho do arquivo JSON"
+            } else {
+                "JSON output path"
+            },
+            if pt { "Exportar" } else { "Export" },
         ),
     ))
 }
@@ -338,6 +358,27 @@ async fn add_part(State(state): State<Arc<AppState>>, Form(form): Form<PartForm>
         &state,
         "PartNest",
         "<p>Component saved.</p><p><a href=\"/parts\">Back to parts</a></p>",
+    )))
+}
+
+async fn export_data(
+    State(state): State<Arc<AppState>>,
+    Form(form): Form<ExportForm>,
+) -> ResultHtml {
+    if form.format != "json" {
+        return Err(AppError::InvalidArguments(
+            "only JSON export is currently supported".to_owned(),
+        ));
+    }
+    let output = std::path::PathBuf::from(form.output);
+    let result = crate::transfer::export_json(&state.data_dir, &output)?;
+    Ok(Html(page(
+        &state,
+        "PartNest",
+        &format!(
+            "<p>{}</p><p><a href=\"/\">Back to dashboard</a></p>",
+            escape_html(&result)
+        ),
     )))
 }
 

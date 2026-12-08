@@ -45,6 +45,7 @@ enum WizardKind {
     AddAlias,
     AddParameter,
     AddTag,
+    Export,
 }
 
 #[derive(Debug)]
@@ -118,6 +119,7 @@ impl Wizard {
                 "Tolerância (opcional)",
             ][self.step],
             Some(WizardKind::AddTag) => ["Componente", "Tag"][self.step],
+            Some(WizardKind::Export) => ["Arquivo JSON de saída"][self.step],
             None => "",
         }
     }
@@ -141,6 +143,7 @@ impl Wizard {
             Some(WizardKind::ReserveBuild | WizardKind::ImportBom | WizardKind::AddAlias) => 3,
             Some(WizardKind::AddPart | WizardKind::AddReference) => 6,
             Some(WizardKind::AddParameter) => 5,
+            Some(WizardKind::Export) => 1,
             None => 0,
         }
     }
@@ -207,7 +210,7 @@ impl App {
             }
             KeyCode::Char('a') => {
                 self.wizard = Some(Wizard::menu());
-                "Ações: 1 receber, 2 retirar, 3 transferir, 4 BOM, 5 planejar, 6 reservar, 7 consumir, 8 perda, 9 componente, 0 placa, i importar, l compras, r referência, y alias, t parâmetro, g tag."
+                "Ações: 1 receber, 2 retirar, 3 transferir, 4 BOM, 5 planejar, 6 reservar, 7 consumir, 8 perda, 9 componente, 0 placa, i importar, l compras, r referência, y alias, t parâmetro, g tag, e exportar."
                     .clone_into(&mut self.status);
                 false
             }
@@ -265,6 +268,7 @@ impl App {
                     'y' => Some(WizardKind::AddAlias),
                     't' => Some(WizardKind::AddParameter),
                     'g' => Some(WizardKind::AddTag),
+                    'e' => Some(WizardKind::Export),
                     _ => None,
                 };
                 if let Some(kind) = kind {
@@ -483,6 +487,7 @@ fn wizard_display(wizard: &Wizard) -> String {
                 y  Adicionar alias\n\
                 t  Adicionar parâmetro\n\
                 g  Adicionar tag\n\n\
+                e  Exportar JSON\n\n\
                 Escolha uma opção ou pressione Esc."
             .to_owned();
     }
@@ -514,6 +519,7 @@ fn wizard_title(kind: WizardKind) -> &'static str {
         WizardKind::AddAlias => "Adicionar alias",
         WizardKind::AddParameter => "Adicionar parâmetro",
         WizardKind::AddTag => "Adicionar tag",
+        WizardKind::Export => "Exportar JSON",
     }
 }
 
@@ -711,6 +717,13 @@ fn wizard_tokens(kind: WizardKind, values: &[String]) -> Vec<String> {
             "--tag".to_owned(),
             values[1].clone(),
         ],
+        WizardKind::Export => vec![
+            "export".to_owned(),
+            "--format".to_owned(),
+            "json".to_owned(),
+            "--output".to_owned(),
+            values[0].clone(),
+        ],
     }
 }
 
@@ -819,6 +832,13 @@ mod tests {
             .into_iter()
             .map(String::from)
             .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            super::wizard_tokens(super::WizardKind::Export, &["data.json".to_owned()]),
+            vec!["export", "--format", "json", "--output", "data.json"]
+                .into_iter()
+                .map(String::from)
+                .collect::<Vec<_>>()
         );
     }
 
