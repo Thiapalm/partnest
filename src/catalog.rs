@@ -2,6 +2,15 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::{AppError, Result};
 
+type ReferenceBundle = (
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
+type ParameterBundle = (String, String, Option<String>, Option<String>);
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PartInput {
     pub(crate) part_number: String,
@@ -14,6 +23,15 @@ pub(crate) struct PartInput {
     pub(crate) unit: Option<String>,
     pub(crate) footprint: Option<String>,
     pub(crate) symbol: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PartBundleInput {
+    pub(crate) part: PartInput,
+    pub(crate) alias: Option<(String, String)>,
+    pub(crate) reference: Option<ReferenceBundle>,
+    pub(crate) parameter: Option<ParameterBundle>,
+    pub(crate) tag: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -140,6 +158,19 @@ pub(crate) fn apply_migration(connection: &Connection) -> Result<()> {
 }
 
 pub(crate) fn add_part(connection: &Connection, input: &PartInput) -> Result<String> {
+    add_part_bundle(
+        connection,
+        &PartBundleInput {
+            part: input.clone(),
+            alias: None,
+            reference: None,
+            parameter: None,
+            tag: None,
+        },
+    )
+}
+
+pub(crate) fn add_part_bundle(connection: &Connection, input: &PartBundleInput) -> Result<String> {
     let transaction = connection
         .unchecked_transaction()
         .map_err(operation_error)?;
@@ -147,13 +178,13 @@ pub(crate) fn add_part(connection: &Connection, input: &PartInput) -> Result<Str
         .execute(
             "INSERT INTO manufacturers (name) VALUES (?1)
              ON CONFLICT(name) DO NOTHING",
-            params![input.manufacturer],
+            params![input.part.manufacturer],
         )
         .map_err(operation_error)?;
     let manufacturer_id: i64 = transaction
         .query_row(
             "SELECT id FROM manufacturers WHERE name = ?1",
-            params![input.manufacturer],
+            params![input.part.manufacturer],
             |row| row.get(0),
         )
         .map_err(operation_error)?;
@@ -166,24 +197,68 @@ pub(crate) fn add_part(connection: &Connection, input: &PartInput) -> Result<Str
                 footprint, symbol
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
-                input.part_number,
-                input.company_part_number,
+                input.part.part_number,
+                input.part.company_part_number,
                 manufacturer_id,
-                input.manufacturer_part_number,
-                input.description,
-                input.category,
-                input.value,
-                input.unit,
-                input.footprint,
-                input.symbol
+                input.part.manufacturer_part_number,
+                input.part.description,
+                input.part.category,
+                input.part.value,
+                input.part.unit,
+                input.part.footprint,
+                input.part.symbol
             ],
         )
         .map_err(catalog_constraint_error)?;
+    let part_id = transaction.last_insert_rowid();
+    if let Some((value, kind)) = &input.alias {
+        transaction
+            .execute(
+                "INSERT INTO part_aliases (part_id, value, kind) VALUES (?1, ?2, ?3)",
+                params![part_id, value, kind],
+            )
+            .map_err(catalog_constraint_error)?;
+    }
+    if let Some((reference_type, title, url, local_path, description)) = &input.reference {
+        let reference_id = transaction
+            .query_row(
+                "INSERT INTO catalog_references
+                    (reference_type, title, url, local_path, description)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 RETURNING id",
+                params![reference_type, title, url, local_path, description],
+                |row| row.get::<_, i64>(0),
+            )
+            .map_err(operation_error)?;
+        transaction
+            .execute(
+                "INSERT INTO part_references (part_id, reference_id) VALUES (?1, ?2)",
+                params![part_id, reference_id],
+            )
+            .map_err(operation_error)?;
+    }
+    if let Some((name, value, unit, tolerance)) = &input.parameter {
+        transaction
+            .execute(
+                "INSERT INTO part_parameters (part_id, name, value, unit, tolerance)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![part_id, name, value, unit, tolerance],
+            )
+            .map_err(catalog_constraint_error)?;
+    }
+    if let Some(tag) = &input.tag {
+        transaction
+            .execute(
+                "INSERT INTO part_tags (part_id, tag) VALUES (?1, ?2)",
+                params![part_id, tag],
+            )
+            .map_err(catalog_constraint_error)?;
+    }
     transaction.commit().map_err(operation_error)?;
 
     Ok(format!(
         "Created part {} ({})",
-        input.part_number, input.company_part_number
+        input.part.part_number, input.part.company_part_number
     ))
 }
 

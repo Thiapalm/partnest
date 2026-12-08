@@ -44,6 +44,18 @@ struct PartForm {
     manufacturer_part_number: String,
     description: String,
     category: Option<String>,
+    alias_value: Option<String>,
+    alias_kind: Option<String>,
+    reference_type: Option<String>,
+    reference_title: Option<String>,
+    reference_url: Option<String>,
+    reference_local_path: Option<String>,
+    reference_description: Option<String>,
+    parameter_name: Option<String>,
+    parameter_value: Option<String>,
+    parameter_unit: Option<String>,
+    parameter_tolerance: Option<String>,
+    tag: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -72,6 +84,57 @@ struct StockMoveForm {
 #[derive(Debug, Deserialize)]
 struct StockQuery {
     search: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PartViewQuery {
+    part: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct PartUpdateForm {
+    part: String,
+    company_part_number: String,
+    manufacturer: String,
+    manufacturer_part_number: String,
+    description: String,
+    category: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AliasUpdateForm {
+    id: i64,
+    part: String,
+    value: String,
+    kind: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ParameterUpdateForm {
+    id: i64,
+    part: String,
+    name: String,
+    value: String,
+    unit: Option<String>,
+    tolerance: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct TagUpdateForm {
+    part: String,
+    old_tag: String,
+    tag: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ReferenceUpdateForm {
+    id: i64,
+    part: String,
+    reference_type: String,
+    title: String,
+    url: Option<String>,
+    local_path: Option<String>,
+    description: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -343,7 +406,13 @@ fn router(state: Arc<AppState>) -> Router {
         .route("/api/v1/builds/loss", post(api_build_loss))
         .route("/api/v1/builds/cancel", post(api_build_cancel))
         .route("/parts", get(parts))
+        .route("/parts/view", get(part_view))
         .route("/parts/add", post(add_part))
+        .route("/parts/update", post(update_part))
+        .route("/parts/alias/update", post(update_alias))
+        .route("/parts/parameter/update", post(update_parameter))
+        .route("/parts/tag/update", post(update_tag))
+        .route("/parts/reference/update", post(update_reference))
         .route("/export", post(export_data))
         .route("/backup", post(backup_data))
         .route("/restore", post(restore_data))
@@ -808,6 +877,78 @@ fn text_table(raw: &str, headers: &[&str], empty_message: &str) -> String {
     html
 }
 
+fn parts_table(connection: &rusqlite::Connection, pt: bool) -> Result<String> {
+    let mut statement = connection
+        .prepare(
+            "SELECT p.part_number, p.company_part_number, m.name,
+                    p.manufacturer_part_number, p.description
+             FROM parts p
+             JOIN manufacturers m ON m.id = p.manufacturer_id
+             ORDER BY p.part_number",
+        )
+        .map_err(operation_error)?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+            ))
+        })
+        .map_err(operation_error)?;
+    let mut html = String::from("<div class=\"table-wrap\"><table><thead><tr>");
+    for header in [
+        if pt { "Componente" } else { "Part number" },
+        if pt {
+            "Código empresa"
+        } else {
+            "Company code"
+        },
+        if pt { "Fabricante" } else { "Manufacturer" },
+        if pt {
+            "Código fabricante"
+        } else {
+            "Manufacturer code"
+        },
+        if pt { "Descrição" } else { "Description" },
+        if pt { "Ações" } else { "Actions" },
+    ] {
+        let _ = write!(html, "<th>{header}</th>");
+    }
+    html.push_str("</tr></thead><tbody>");
+    let mut count = 0;
+    for row in rows {
+        let (part, company, manufacturer, mpn, description) = row.map_err(operation_error)?;
+        count += 1;
+        let _ = write!(
+            html,
+            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td>\
+             <td><a class=\"button secondary\" href=\"/parts/view?part={}\">{}</a></td></tr>",
+            escape_html(&part),
+            escape_html(&company),
+            escape_html(&manufacturer),
+            escape_html(&mpn),
+            escape_html(&description),
+            escape_html(&part),
+            if pt { "Abrir" } else { "Open" }
+        );
+    }
+    if count == 0 {
+        return Ok(format!(
+            "<div class=\"empty\">{}</div>",
+            if pt {
+                "Nenhum componente cadastrado."
+            } else {
+                "No components found."
+            }
+        ));
+    }
+    html.push_str("</tbody></table></div>");
+    Ok(html)
+}
+
 fn report_table(raw: &str, headers: &[&str], empty_message: &str) -> String {
     let body = raw.lines().skip(1).collect::<Vec<_>>().join("\n");
     text_table(&body, headers, empty_message)
@@ -964,24 +1105,9 @@ async fn index(State(state): State<Arc<AppState>>) -> ResultHtml {
 #[allow(clippy::too_many_lines)]
 async fn parts(State(state): State<Arc<AppState>>) -> ResultHtml {
     let connection = connection(&state)?;
-    let rows = catalog::list_parts(&connection)?;
-    let table = text_table(
-        &rows,
-        &[
-            "Part number",
-            "Company code",
-            "Manufacturer",
-            "Manufacturer code",
-            "Description",
-        ],
-        if matches!(state.language, Language::PortugueseBrazil) {
-            "Nenhum componente cadastrado."
-        } else {
-            "No components found."
-        },
-    );
-    let part_options = part_options(&connection)?;
     let pt = matches!(state.language, Language::PortugueseBrazil);
+    let table = parts_table(&connection, pt)?;
+    let part_options = part_options(&connection)?;
     let new_component_panel = format!(
         "<details class=\"panel\" id=\"new-part\" open><summary>{}</summary>
          <form method=\"post\" action=\"/parts/add\">
@@ -991,6 +1117,18 @@ async fn parts(State(state): State<Arc<AppState>>) -> ResultHtml {
            <label>{}<input name=\"manufacturer_part_number\" required></label>
            <label>{}<input name=\"description\" required></label>
            <label>{}<input name=\"category\"></label>
+           <label>{}<input name=\"alias_value\"></label>
+           <label>{}<input name=\"alias_kind\" value=\"datasheet\"></label>
+           <label>{}<input name=\"reference_type\"></label>
+           <label>{}<input name=\"reference_title\"></label>
+           <label>{}<input name=\"reference_url\" type=\"url\"></label>
+           <label>{}<input name=\"reference_local_path\"></label>
+           <label>{}<input name=\"reference_description\"></label>
+           <label>{}<input name=\"parameter_name\"></label>
+           <label>{}<input name=\"parameter_value\"></label>
+           <label>{}<input name=\"parameter_unit\"></label>
+           <label>{}<input name=\"parameter_tolerance\"></label>
+           <label>{}<input name=\"tag\"></label>
            <button type=\"submit\">{}</button>
          </form></details>",
         if pt {
@@ -1016,6 +1154,46 @@ async fn parts(State(state): State<Arc<AppState>>) -> ResultHtml {
         },
         if pt { "Descrição" } else { "Description" },
         if pt { "Categoria" } else { "Category" },
+        if pt {
+            "Alias (opcional)"
+        } else {
+            "Alias (optional)"
+        },
+        if pt { "Tipo do alias" } else { "Alias kind" },
+        if pt {
+            "Tipo de referência"
+        } else {
+            "Reference type"
+        },
+        if pt {
+            "Título da referência"
+        } else {
+            "Reference title"
+        },
+        if pt {
+            "URL da referência"
+        } else {
+            "Reference URL"
+        },
+        if pt { "Caminho local" } else { "Local path" },
+        if pt {
+            "Descrição da referência"
+        } else {
+            "Reference description"
+        },
+        if pt {
+            "Nome do parâmetro"
+        } else {
+            "Parameter name"
+        },
+        if pt {
+            "Valor do parâmetro"
+        } else {
+            "Parameter value"
+        },
+        if pt { "Unidade" } else { "Unit" },
+        if pt { "Tolerância" } else { "Tolerance" },
+        "Tag",
         if pt {
             "Salvar componente"
         } else {
@@ -1106,27 +1284,565 @@ async fn parts(State(state): State<Arc<AppState>>) -> ResultHtml {
     )))
 }
 
+#[allow(clippy::too_many_lines)]
+async fn part_view(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<PartViewQuery>,
+) -> ResultHtml {
+    let connection = connection(&state)?;
+    let part = connection
+        .query_row(
+            "SELECT p.part_number, p.company_part_number, m.name,
+                    p.manufacturer_part_number, p.description, p.category
+             FROM parts p JOIN manufacturers m ON m.id = p.manufacturer_id
+             WHERE p.part_number = ?1",
+            [&query.part],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, Option<String>>(5)?,
+                ))
+            },
+        )
+        .map_err(operation_error)?;
+    let pt = matches!(state.language, Language::PortugueseBrazil);
+    let (part_number, company, manufacturer, mpn, description, category) = part;
+    let mut body = format!(
+        "<p><a href=\"/parts\">← {}</a></p>
+         <section class=\"card\"><h2>{}</h2>
+         <form method=\"post\" action=\"/parts/update\">
+           <input type=\"hidden\" name=\"part\" value=\"{}\">
+           <label>{}<input name=\"company_part_number\" value=\"{}\" required></label>
+           <label>{}<input name=\"manufacturer\" value=\"{}\" required></label>
+           <label>{}<input name=\"manufacturer_part_number\" value=\"{}\" required></label>
+           <label>{}<input name=\"description\" value=\"{}\" required></label>
+           <label>{}<input name=\"category\" value=\"{}\"></label>
+           <button type=\"submit\">{}</button>
+         </form></section>",
+        if pt {
+            "Voltar aos componentes"
+        } else {
+            "Back to parts"
+        },
+        escape_html(&part_number),
+        escape_html(&part_number),
+        if pt {
+            "Código empresa"
+        } else {
+            "Company code"
+        },
+        escape_html(&company),
+        if pt { "Fabricante" } else { "Manufacturer" },
+        escape_html(&manufacturer),
+        if pt {
+            "Código fabricante"
+        } else {
+            "Manufacturer code"
+        },
+        escape_html(&mpn),
+        if pt { "Descrição" } else { "Description" },
+        escape_html(&description),
+        if pt { "Categoria" } else { "Category" },
+        escape_html(category.as_deref().unwrap_or("")),
+        if pt {
+            "Salvar componente"
+        } else {
+            "Save component"
+        },
+    );
+
+    let mut aliases = String::new();
+    let mut statement = connection
+        .prepare(
+            "SELECT id, value, kind FROM part_aliases
+             WHERE part_id = (SELECT id FROM parts WHERE part_number = ?1)
+             ORDER BY value",
+        )
+        .map_err(operation_error)?;
+    for row in statement
+        .query_map([&part_number], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })
+        .map_err(operation_error)?
+    {
+        let (id, value, kind) = row.map_err(operation_error)?;
+        let _ = write!(
+            aliases,
+            "<tr><td><form class=\"inline-form\" method=\"post\" action=\"/parts/alias/update\">
+             <input type=\"hidden\" name=\"id\" value=\"{id}\"><input type=\"hidden\" name=\"part\" value=\"{}\">
+             <input name=\"value\" value=\"{}\" required></td><td><input name=\"kind\" value=\"{}\" required>
+             <button type=\"submit\">{}</button></form></td></tr>",
+            escape_html(&part_number),
+            escape_html(&value),
+            escape_html(&kind),
+            if pt { "Salvar" } else { "Save" }
+        );
+    }
+
+    let mut parameters = String::new();
+    let mut statement = connection
+        .prepare(
+            "SELECT id, name, value, unit, tolerance FROM part_parameters
+             WHERE part_id = (SELECT id FROM parts WHERE part_number = ?1)
+             ORDER BY name",
+        )
+        .map_err(operation_error)?;
+    for row in statement
+        .query_map([&part_number], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, Option<String>>(4)?,
+            ))
+        })
+        .map_err(operation_error)?
+    {
+        let (id, name, value, unit, tolerance) = row.map_err(operation_error)?;
+        let _ = write!(
+            parameters,
+            "<tr><td><form class=\"inline-form\" method=\"post\" action=\"/parts/parameter/update\">
+             <input type=\"hidden\" name=\"id\" value=\"{id}\"><input type=\"hidden\" name=\"part\" value=\"{}\">
+             <input name=\"name\" value=\"{}\" required></td><td><input name=\"value\" value=\"{}\" required></td>
+             <td><input name=\"unit\" value=\"{}\"></td><td><input name=\"tolerance\" value=\"{}\">
+             <button type=\"submit\">{}</button></form></td></tr>",
+            escape_html(&part_number),
+            escape_html(&name),
+            escape_html(&value),
+            escape_html(unit.as_deref().unwrap_or("")),
+            escape_html(tolerance.as_deref().unwrap_or("")),
+            if pt { "Salvar" } else { "Save" }
+        );
+    }
+
+    let mut tags = String::new();
+    let mut statement = connection
+        .prepare(
+            "SELECT tag FROM part_tags
+             WHERE part_id = (SELECT id FROM parts WHERE part_number = ?1)
+             ORDER BY tag",
+        )
+        .map_err(operation_error)?;
+    for row in statement
+        .query_map([&part_number], |row| row.get::<_, String>(0))
+        .map_err(operation_error)?
+    {
+        let tag = row.map_err(operation_error)?;
+        let _ = write!(
+            tags,
+            "<tr><td><form class=\"inline-form\" method=\"post\" action=\"/parts/tag/update\">
+             <input type=\"hidden\" name=\"part\" value=\"{}\"><input type=\"hidden\" name=\"old_tag\" value=\"{}\">
+             <input name=\"tag\" value=\"{}\" required><button type=\"submit\">{}</button>
+             </form></td></tr>",
+            escape_html(&part_number),
+            escape_html(&tag),
+            escape_html(&tag),
+            if pt { "Salvar" } else { "Save" }
+        );
+    }
+
+    let mut references = String::new();
+    let mut statement = connection
+        .prepare(
+            "SELECT r.id, r.reference_type, r.title, r.url, r.local_path, r.description
+             FROM catalog_references r
+             JOIN part_references pr ON pr.reference_id = r.id
+             JOIN parts p ON p.id = pr.part_id
+             WHERE p.part_number = ?1 ORDER BY r.title",
+        )
+        .map_err(operation_error)?;
+    for row in statement
+        .query_map([&part_number], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, Option<String>>(5)?,
+            ))
+        })
+        .map_err(operation_error)?
+    {
+        let (id, reference_type, title, url, local_path, reference_description) =
+            row.map_err(operation_error)?;
+        let _ = write!(
+            references,
+            "<tr><td colspan=\"2\"><form class=\"inline-form\" method=\"post\" action=\"/parts/reference/update\">
+             <input type=\"hidden\" name=\"id\" value=\"{id}\"><input type=\"hidden\" name=\"part\" value=\"{}\">
+             <input name=\"reference_type\" value=\"{}\" required><input name=\"title\" value=\"{}\" required>
+             <input name=\"url\" value=\"{}\" placeholder=\"URL\"><input name=\"local_path\" value=\"{}\" placeholder=\"Path\">
+             <input name=\"description\" value=\"{}\"><button type=\"submit\">{}</button>
+             </form></td></tr>",
+            escape_html(&part_number),
+            escape_html(&reference_type),
+            escape_html(&title),
+            escape_html(url.as_deref().unwrap_or("")),
+            escape_html(local_path.as_deref().unwrap_or("")),
+            escape_html(reference_description.as_deref().unwrap_or("")),
+            if pt { "Salvar" } else { "Save" }
+        );
+    }
+
+    let empty = if pt {
+        "Nenhum registro."
+    } else {
+        "No records."
+    };
+    let _ = write!(
+        body,
+        "<section class=\"grid\">
+         <section class=\"card\"><h3>Aliases</h3><table><thead><tr><th>Alias</th><th>{}</th></tr></thead><tbody>{}</tbody></table></section>
+         <section class=\"card\"><h3>{}</h3><table><thead><tr><th>{}</th><th>{}</th><th>{}</th><th>{}</th></tr></thead><tbody>{}</tbody></table></section>
+         <section class=\"card\"><h3>Tags</h3><table><tbody>{}</tbody></table></section>
+         <section class=\"card\"><h3>{}</h3><table><tbody>{}</tbody></table></section>
+         </section>",
+        if pt { "Tipo" } else { "Kind" },
+        if aliases.is_empty() { empty } else { &aliases },
+        if pt { "Parâmetros" } else { "Parameters" },
+        if pt { "Nome" } else { "Name" },
+        if pt { "Valor" } else { "Value" },
+        if pt { "Unidade" } else { "Unit" },
+        if pt { "Tolerância" } else { "Tolerance" },
+        if parameters.is_empty() { empty } else { &parameters },
+        if tags.is_empty() { empty } else { &tags },
+        if pt { "Referências" } else { "References" },
+        if references.is_empty() { empty } else { &references },
+    );
+    Ok(Html(page(
+        &state,
+        if pt {
+            "Detalhe do componente"
+        } else {
+            "Component detail"
+        },
+        &body,
+    )))
+}
+
 async fn add_part(State(state): State<Arc<AppState>>, Form(form): Form<PartForm>) -> ResultHtml {
     let connection = connection(&state)?;
-    catalog::add_part(
+    let alias = form
+        .alias_value
+        .filter(|value| !value.trim().is_empty())
+        .map(|value| {
+            (
+                value,
+                form.alias_kind
+                    .clone()
+                    .filter(|kind| !kind.trim().is_empty())
+                    .unwrap_or_else(|| "other".to_owned()),
+            )
+        });
+    let reference = match (
+        form.reference_type.filter(|value| !value.trim().is_empty()),
+        form.reference_title
+            .filter(|value| !value.trim().is_empty()),
+    ) {
+        (None, None) => None,
+        (Some(reference_type), Some(title)) => {
+            let url = form.reference_url.filter(|value| !value.trim().is_empty());
+            let local_path = form
+                .reference_local_path
+                .filter(|value| !value.trim().is_empty());
+            if url.is_none() && local_path.is_none() {
+                return Err(AppError::InvalidArguments(
+                    "a reference needs a URL or local path".to_owned(),
+                ));
+            }
+            Some((
+                reference_type,
+                title,
+                url,
+                local_path,
+                form.reference_description
+                    .filter(|value| !value.trim().is_empty()),
+            ))
+        }
+        _ => {
+            return Err(AppError::InvalidArguments(
+                "reference type and title must be provided together".to_owned(),
+            ));
+        }
+    };
+    let parameter = match (
+        form.parameter_name.filter(|value| !value.trim().is_empty()),
+        form.parameter_value
+            .filter(|value| !value.trim().is_empty()),
+    ) {
+        (None, None) => None,
+        (Some(name), Some(value)) => Some((
+            name,
+            value,
+            form.parameter_unit.filter(|unit| !unit.trim().is_empty()),
+            form.parameter_tolerance
+                .filter(|tolerance| !tolerance.trim().is_empty()),
+        )),
+        _ => {
+            return Err(AppError::InvalidArguments(
+                "parameter name and value must be provided together".to_owned(),
+            ));
+        }
+    };
+    catalog::add_part_bundle(
         &connection,
-        &catalog::PartInput {
-            part_number: form.part_number,
-            company_part_number: form.company_part_number,
-            manufacturer: form.manufacturer,
-            manufacturer_part_number: form.manufacturer_part_number,
-            description: form.description,
-            category: form.category,
-            value: None,
-            unit: None,
-            footprint: None,
-            symbol: None,
+        &catalog::PartBundleInput {
+            part: catalog::PartInput {
+                part_number: form.part_number,
+                company_part_number: form.company_part_number,
+                manufacturer: form.manufacturer,
+                manufacturer_part_number: form.manufacturer_part_number,
+                description: form.description,
+                category: form.category,
+                value: None,
+                unit: None,
+                footprint: None,
+                symbol: None,
+            },
+            alias,
+            reference,
+            parameter,
+            tag: form.tag.filter(|value| !value.trim().is_empty()),
         },
     )?;
     Ok(Html(page(
         &state,
         "PartNest",
         "<p>Component saved.</p><p><a href=\"/parts\">Back to parts</a></p>",
+    )))
+}
+
+async fn update_part(
+    State(state): State<Arc<AppState>>,
+    Form(form): Form<PartUpdateForm>,
+) -> ResultHtml {
+    let mut connection = connection(&state)?;
+    let transaction = connection.transaction().map_err(operation_error)?;
+    transaction
+        .execute(
+            "INSERT INTO manufacturers (name) VALUES (?1) ON CONFLICT(name) DO NOTHING",
+            [&form.manufacturer],
+        )
+        .map_err(operation_error)?;
+    let manufacturer_id: i64 = transaction
+        .query_row(
+            "SELECT id FROM manufacturers WHERE name = ?1",
+            [&form.manufacturer],
+            |row| row.get(0),
+        )
+        .map_err(operation_error)?;
+    transaction
+        .execute(
+            "UPDATE parts SET company_part_number = ?1, manufacturer_id = ?2,
+                    manufacturer_part_number = ?3, description = ?4, category = ?5,
+                    updated_at = CURRENT_TIMESTAMP
+             WHERE part_number = ?6",
+            params![
+                form.company_part_number,
+                manufacturer_id,
+                form.manufacturer_part_number,
+                form.description,
+                form.category,
+                form.part
+            ],
+        )
+        .map_err(operation_error)?;
+    transaction.commit().map_err(operation_error)?;
+    Ok(Html(page(
+        &state,
+        "PartNest",
+        &format!(
+            "<p>{}</p><p><a href=\"/parts/view?part={}\">{}</a></p>",
+            if matches!(state.language, Language::PortugueseBrazil) {
+                "Componente atualizado."
+            } else {
+                "Component updated."
+            },
+            escape_html(&form.part),
+            if matches!(state.language, Language::PortugueseBrazil) {
+                "Voltar ao componente"
+            } else {
+                "Back to component"
+            }
+        ),
+    )))
+}
+
+async fn update_alias(
+    State(state): State<Arc<AppState>>,
+    Form(form): Form<AliasUpdateForm>,
+) -> ResultHtml {
+    let connection = connection(&state)?;
+    connection
+        .execute(
+            "UPDATE part_aliases SET value = ?1, kind = ?2 WHERE id = ?3
+             AND part_id = (SELECT id FROM parts WHERE part_number = ?4)",
+            params![form.value, form.kind, form.id, form.part],
+        )
+        .map_err(operation_error)?;
+    Ok(Html(page(
+        &state,
+        "PartNest",
+        &format!(
+            "<p>{}</p><p><a href=\"/parts/view?part={}\">{} </a></p>",
+            if matches!(state.language, Language::PortugueseBrazil) {
+                "Alias atualizado."
+            } else {
+                "Alias updated."
+            },
+            escape_html(&form.part),
+            if matches!(state.language, Language::PortugueseBrazil) {
+                "Voltar"
+            } else {
+                "Back"
+            }
+        ),
+    )))
+}
+
+async fn update_parameter(
+    State(state): State<Arc<AppState>>,
+    Form(form): Form<ParameterUpdateForm>,
+) -> ResultHtml {
+    let connection = connection(&state)?;
+    connection
+        .execute(
+            "UPDATE part_parameters SET name = ?1, value = ?2, unit = ?3, tolerance = ?4
+             WHERE id = ?5 AND part_id = (SELECT id FROM parts WHERE part_number = ?6)",
+            params![
+                form.name,
+                form.value,
+                form.unit,
+                form.tolerance,
+                form.id,
+                form.part
+            ],
+        )
+        .map_err(operation_error)?;
+    Ok(Html(page(
+        &state,
+        "PartNest",
+        &format!(
+            "<p>{}</p><p><a href=\"/parts/view?part={}\">{}</a></p>",
+            if matches!(state.language, Language::PortugueseBrazil) {
+                "Parâmetro atualizado."
+            } else {
+                "Parameter updated."
+            },
+            escape_html(&form.part),
+            if matches!(state.language, Language::PortugueseBrazil) {
+                "Voltar"
+            } else {
+                "Back"
+            }
+        ),
+    )))
+}
+
+async fn update_tag(
+    State(state): State<Arc<AppState>>,
+    Form(form): Form<TagUpdateForm>,
+) -> ResultHtml {
+    let mut connection = connection(&state)?;
+    let transaction = connection.transaction().map_err(operation_error)?;
+    let part_id: i64 = transaction
+        .query_row(
+            "SELECT id FROM parts WHERE part_number = ?1",
+            [&form.part],
+            |row| row.get(0),
+        )
+        .map_err(operation_error)?;
+    transaction
+        .execute(
+            "DELETE FROM part_tags WHERE part_id = ?1 AND tag = ?2",
+            params![part_id, form.old_tag],
+        )
+        .map_err(operation_error)?;
+    transaction
+        .execute(
+            "INSERT INTO part_tags (part_id, tag) VALUES (?1, ?2)",
+            params![part_id, form.tag],
+        )
+        .map_err(operation_error)?;
+    transaction.commit().map_err(operation_error)?;
+    Ok(Html(page(
+        &state,
+        "PartNest",
+        &format!(
+            "<p>{}</p><p><a href=\"/parts/view?part={}\">{}</a></p>",
+            if matches!(state.language, Language::PortugueseBrazil) {
+                "Tag atualizada."
+            } else {
+                "Tag updated."
+            },
+            escape_html(&form.part),
+            if matches!(state.language, Language::PortugueseBrazil) {
+                "Voltar"
+            } else {
+                "Back"
+            }
+        ),
+    )))
+}
+
+async fn update_reference(
+    State(state): State<Arc<AppState>>,
+    Form(form): Form<ReferenceUpdateForm>,
+) -> ResultHtml {
+    let url = form.url.filter(|value| !value.trim().is_empty());
+    let local_path = form.local_path.filter(|value| !value.trim().is_empty());
+    if url.is_none() && local_path.is_none() {
+        return Err(AppError::InvalidArguments(
+            "a reference needs a URL or local path".to_owned(),
+        ));
+    }
+    let connection = connection(&state)?;
+    connection
+        .execute(
+            "UPDATE catalog_references
+             SET reference_type = ?1, title = ?2, url = ?3, local_path = ?4, description = ?5
+             WHERE id = ?6 AND EXISTS (
+               SELECT 1 FROM part_references pr
+               JOIN parts p ON p.id = pr.part_id
+               WHERE pr.reference_id = ?6 AND p.part_number = ?7
+             )",
+            params![
+                form.reference_type,
+                form.title,
+                url,
+                local_path,
+                form.description,
+                form.id,
+                form.part
+            ],
+        )
+        .map_err(operation_error)?;
+    Ok(Html(page(
+        &state,
+        "PartNest",
+        &format!(
+            "<p>{}</p><p><a href=\"/parts/view?part={}\">{}</a></p>",
+            if matches!(state.language, Language::PortugueseBrazil) {
+                "Referência atualizada."
+            } else {
+                "Reference updated."
+            },
+            escape_html(&form.part),
+            if matches!(state.language, Language::PortugueseBrazil) {
+                "Voltar"
+            } else {
+                "Back"
+            }
+        ),
     )))
 }
 
