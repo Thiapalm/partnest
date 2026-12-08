@@ -1,4 +1,4 @@
-use std::{net::SocketAddr, path::PathBuf, sync::Arc};
+use std::{fmt::Write as _, net::SocketAddr, path::PathBuf, sync::Arc};
 
 use axum::{
     Form, Router,
@@ -748,6 +748,7 @@ async fn api_build_cancel(
     Ok(Json(json!({ "message": message })))
 }
 
+#[allow(clippy::too_many_lines)]
 async fn index(State(state): State<Arc<AppState>>) -> Html<String> {
     let pt = matches!(state.language, Language::PortugueseBrazil);
     Html(page(
@@ -755,43 +756,77 @@ async fn index(State(state): State<Arc<AppState>>) -> Html<String> {
         if pt { "Painel" } else { "Dashboard" },
         &format!(
             "<p>{}</p>
-             <nav><a href=\"/parts\">{}</a> · <a href=\"/stock\">{}</a> · <a href=\"/reports/stock\">{}</a> · <a href=\"/boards\">{}</a></nav>
-             <h2>{}</h2>
-             <form method=\"post\" action=\"/parts/add\">
-               <label>Part number <input name=\"part_number\" required></label>
-               <label>Company part number <input name=\"company_part_number\" required></label>
-               <label>Manufacturer <input name=\"manufacturer\" required></label>
-               <label>Manufacturer part number <input name=\"manufacturer_part_number\" required></label>
-               <label>Description <input name=\"description\" required></label>
-               <label>Category <input name=\"category\"></label>
+             <div class=\"grid\">
+             <section class=\"card\"><h2>{}</h2><p>{}</p>
+               <a href=\"/parts\">{}</a> · <a href=\"/stock\">{}</a> · <a href=\"/boards\">{}</a>
+             </section>
+             <section class=\"card\"><h2>{}</h2><form method=\"post\" action=\"/parts/add\">
+               <label>{}<input name=\"part_number\" required></label>
+               <label>{}<input name=\"company_part_number\" required></label>
+               <label>{}<input name=\"manufacturer\" required></label>
+               <label>{}<input name=\"manufacturer_part_number\" required></label>
+               <label>{}<input name=\"description\" required></label>
+               <label>{}<input name=\"category\"></label>
                <button type=\"submit\">{}</button>
-             </form>
-             <h2>{}</h2>
-             <form method=\"post\" action=\"/export\">
+             </form></section>
+             <section class=\"card\"><h2>{}</h2><form method=\"post\" action=\"/export\">
                <input type=\"hidden\" name=\"format\" value=\"json\">
-               <input name=\"output\" placeholder=\"{}\" required>
+               <label>{}<input name=\"output\" required></label>
                <button type=\"submit\">{}</button>
-             </form>
-             <h2>{}</h2>
-             <form method=\"post\" action=\"/backup\">
-               <input name=\"output\" placeholder=\"{}\" required>
+             </form></section>
+             <section class=\"card\"><h2>{}</h2><form method=\"post\" action=\"/backup\">
+               <label>{}<input name=\"output\" required></label>
                <button type=\"submit\">{}</button>
-             </form>
-             <h2>{}</h2>
-             <form method=\"post\" action=\"/restore\">
-               <input name=\"input\" placeholder=\"{}\" required>
+             </form></section>
+             <section class=\"card\"><h2>{}</h2><form method=\"post\" action=\"/restore\">
+               <label>{}<input name=\"input\" required></label>
                <button type=\"submit\">{}</button>
-             </form>",
+             </form></section></div>",
             if pt {
                 "Banco de dados local e modo offline ativo."
             } else {
                 "Local database and offline mode are active."
             },
+            if pt {
+                "Cadastros e operações"
+            } else {
+                "Catalog and operations"
+            },
+            if pt {
+                "Acesse rapidamente os módulos do seu estoque."
+            } else {
+                "Quick access to your inventory modules."
+            },
             if pt { "Componentes" } else { "Parts" },
             if pt { "Estoque" } else { "Stock" },
-            if pt { "Relatórios" } else { "Reports" },
-            if pt { "Placas e BOMs" } else { "Boards and BOMs" },
-            if pt { "Adicionar componente" } else { "Add component" },
+            if pt {
+                "Placas e BOMs"
+            } else {
+                "Boards and BOMs"
+            },
+            if pt {
+                "Novo componente"
+            } else {
+                "New component"
+            },
+            if pt {
+                "Código interno"
+            } else {
+                "Internal part number"
+            },
+            if pt {
+                "Código da empresa"
+            } else {
+                "Company part number"
+            },
+            if pt { "Fabricante" } else { "Manufacturer" },
+            if pt {
+                "Código do fabricante"
+            } else {
+                "Manufacturer part number"
+            },
+            if pt { "Descrição" } else { "Description" },
+            if pt { "Categoria" } else { "Category" },
             if pt { "Salvar" } else { "Save" },
             if pt { "Exportar dados" } else { "Export data" },
             if pt {
@@ -806,8 +841,12 @@ async fn index(State(state): State<Arc<AppState>>) -> Html<String> {
             } else {
                 "Backup output path"
             },
-            "Backup",
-            if pt { "Restaurar backup" } else { "Restore backup" },
+            if pt { "Criar backup" } else { "Create backup" },
+            if pt {
+                "Restaurar backup"
+            } else {
+                "Restore backup"
+            },
             if pt {
                 "Caminho do backup de entrada"
             } else {
@@ -1040,53 +1079,65 @@ async fn add_tag(State(state): State<Arc<AppState>>, Form(form): Form<TagForm>) 
 async fn stock(State(state): State<Arc<AppState>>, Query(query): Query<StockQuery>) -> ResultHtml {
     let connection = connection(&state)?;
     let rows = inventory::stock(&connection, query.search.as_deref())?;
+    let parts = part_options(&connection)?;
+    let locations = location_options(&connection)?;
     let pt = matches!(state.language, Language::PortugueseBrazil);
     Ok(Html(page(
         &state,
         if pt { "Estoque" } else { "Stock" },
         &format!(
-            "<p><a href=\"/\">{}</a></p>
-             <form method=\"get\" action=\"/stock\">
-               <input name=\"search\" placeholder=\"{}\">
+            "<div class=\"toolbar\"><p>{}</p><form class=\"inline\" method=\"get\" action=\"/stock\">
+               <input name=\"search\" placeholder=\"{}\" value=\"{}\"><button type=\"submit\">{}</button>
+             </form></div>
+             <div class=\"card\"><pre>{}</pre>
+               <form class=\"inline\" method=\"get\" action=\"/stock/reconcile\"><button type=\"submit\">{}</button></form>
+             </div>
+             <div class=\"grid\">
+             <section class=\"card\"><h2>{}</h2><form method=\"post\" action=\"/stock/in\">
+               {}<label>{}<input name=\"quantity\" type=\"number\" step=\"any\" min=\"0\" required></label>
+               {}<label>{}<input name=\"lot\"></label>
                <button type=\"submit\">{}</button>
-             </form>
-             <pre>{}</pre>
-             <form method=\"get\" action=\"/stock/reconcile\">
-               <button type=\"submit\">{}</button>
-             </form>
-             <h2>{}</h2>
-             <form method=\"post\" action=\"/stock/in\">
-               <input name=\"part\" placeholder=\"Part number\" required>
-               <input name=\"quantity\" type=\"number\" step=\"any\" min=\"0\" placeholder=\"Quantity\" required>
-               <input name=\"location\" placeholder=\"Location\" required>
-               <input name=\"lot\" placeholder=\"Lot\">
-               <button type=\"submit\">{}</button>
-             </form>
-             <h2>{}</h2>
-             <form method=\"post\" action=\"/stock/out\">
-               <input name=\"part\" placeholder=\"Part number\" required>
-               <input name=\"quantity\" type=\"number\" step=\"any\" min=\"0\" placeholder=\"Quantity\" required>
-               <input name=\"location\" placeholder=\"Location\" required>
-               <button type=\"submit\">{}</button>
-             </form>
-             <h2>{}</h2>
-             <form method=\"post\" action=\"/stock/move\">
-               <input name=\"part\" placeholder=\"Part number\" required>
-               <input name=\"quantity\" type=\"number\" step=\"any\" min=\"0\" placeholder=\"Quantity\" required>
-               <input name=\"from\" placeholder=\"From location\" required>
-               <input name=\"to\" placeholder=\"To location\" required>
-               <button type=\"submit\">{}</button>
-             </form>",
-            if pt { "Início" } else { "Home" },
-            if pt { "Pesquisar" } else { "Search" },
+             </form></section>
+             <section class=\"card\"><h2>{}</h2><form method=\"post\" action=\"/stock/out\">
+               {}<label>{}<input name=\"quantity\" type=\"number\" step=\"any\" min=\"0\" required></label>
+               {}<button type=\"submit\">{}</button>
+             </form></section>
+             <section class=\"card\"><h2>{}</h2><form method=\"post\" action=\"/stock/move\">
+               {}<label>{}<input name=\"quantity\" type=\"number\" step=\"any\" min=\"0\" required></label>
+               {}{}<button type=\"submit\">{}</button>
+             </form></section></div>",
+            if pt { "Movimentação e saldos" } else { "Stock movement and balances" },
+            if pt { "Pesquisar componente..." } else { "Search component..." },
+            escape_html(query.search.as_deref().unwrap_or("")),
             if pt { "Pesquisar" } else { "Search" },
             escape_html(&rows),
             if pt { "Conferir saldos" } else { "Reconcile balances" },
             if pt { "Entrada de estoque" } else { "Stock receipt" },
+            select_field("part", if pt { "Componente" } else { "Component" }, &parts, true),
+            if pt { "Quantidade" } else { "Quantity" },
+            select_field("location", if pt { "Local" } else { "Location" }, &locations, true),
+            if pt { "Lote (opcional)" } else { "Lot (optional)" },
             if pt { "Receber" } else { "Receive" },
             if pt { "Saída de estoque" } else { "Stock issue" },
+            select_field("part", if pt { "Componente" } else { "Component" }, &parts, true),
+            if pt { "Quantidade" } else { "Quantity" },
+            select_field("location", if pt { "Local" } else { "Location" }, &locations, true),
             if pt { "Retirar" } else { "Issue" },
             if pt { "Transferência de estoque" } else { "Stock transfer" },
+            select_field("part", if pt { "Componente" } else { "Component" }, &parts, true),
+            if pt { "Quantidade" } else { "Quantity" },
+            select_field(
+                "from",
+                if pt { "Origem" } else { "From" },
+                &locations,
+                true,
+            ),
+            select_field(
+                "to",
+                if pt { "Destino" } else { "To" },
+                &locations,
+                true,
+            ),
             if pt { "Transferir" } else { "Transfer" },
         ),
     )))
@@ -1222,7 +1273,42 @@ async fn reconcile_stock(State(state): State<Arc<AppState>>) -> ResultHtml {
 async fn boards(State(state): State<Arc<AppState>>) -> ResultHtml {
     let connection = connection(&state)?;
     let rows = bom::list_boards(&connection)?;
+    let boards = board_options(&connection)?;
+    let revisions = revision_options(&connection)?;
+    let parts = part_options(&connection)?;
+    let locations = location_options(&connection)?;
+    let purchase_lists = purchase_list_options(&connection)?;
+    let bom_lines = bom_line_options(&connection)?;
+    let build_orders = build_order_options(&connection)?;
     let pt = matches!(state.language, Language::PortugueseBrazil);
+    let board_select = select_field("board", if pt { "Placa" } else { "Board" }, &boards, true);
+    let revision_select = select_field(
+        "revision",
+        if pt { "Revisão" } else { "Revision" },
+        &revisions,
+        true,
+    );
+    let part_select = select_field(
+        "part",
+        if pt { "Componente" } else { "Component" },
+        &parts,
+        true,
+    );
+    let location_select = select_field(
+        "location",
+        if pt { "Local" } else { "Location" },
+        &locations,
+        true,
+    );
+    let purchase_list_select = format!(
+        "<label>{}<select name=\"list_id\" required><option value=\"\">—</option>{}</select></label>",
+        if pt {
+            "Lista de compras"
+        } else {
+            "Purchase list"
+        },
+        purchase_lists.clone()
+    );
     Ok(Html(page(
         &state,
         if pt {
@@ -1231,89 +1317,61 @@ async fn boards(State(state): State<Arc<AppState>>) -> ResultHtml {
             "Boards and BOMs"
         },
         &format!(
-            "<p><a href=\"/\">{}</a></p>
-             <pre>{}</pre>
-             <h2>{}</h2>
-             <form method=\"post\" action=\"/boards/add\">
-               <input name=\"name\" placeholder=\"{}\" required>
-               <input name=\"description\" placeholder=\"{}\">
+            "<div class=\"toolbar\"><p>{}</p><a href=\"/\">{}</a></div>
+             <div class=\"card\"><pre>{}</pre></div>
+             <div class=\"grid\">
+             <section class=\"card\"><h2>{}</h2><form method=\"post\" action=\"/boards/add\">
+               <label>{}<input name=\"name\" required></label>
+               <label>{}<input name=\"description\"></label><button type=\"submit\">{}</button>
+             </form></section>
+             <section class=\"card\"><h2>{}</h2><form method=\"post\" action=\"/bom/import-upload\" enctype=\"multipart/form-data\">
+               {}<label>{}<input name=\"revision\" required></label>
+               <label>{}<input name=\"file\" type=\"file\" accept=\".csv\" required></label><button type=\"submit\">{}</button>
+             </form></section>
+             <section class=\"card\"><h2>{}</h2><form method=\"post\" action=\"/bom/import-xml-upload\" enctype=\"multipart/form-data\">
+               {}<label>{}<input name=\"revision\" required></label>
+               <label>{}<input name=\"file\" type=\"file\" accept=\".xml\" required></label><button type=\"submit\">{}</button>
+             </form></section>
+             <section class=\"card\"><h2>{}</h2><form method=\"get\" action=\"/bom/check\">
+               {}{}<button type=\"submit\">{}</button>
+             </form></section>
+             <section class=\"card\"><h2>{}</h2><form method=\"post\" action=\"/bom/receive\">
+               {}{}<label>{}<input name=\"quantity\" type=\"number\" step=\"any\" min=\"0\" required></label>
+               {}<label>{}<input name=\"lot\"></label>
+               <label>{}<input name=\"unit_cost\" type=\"number\" step=\"any\" min=\"0\"></label>
                <button type=\"submit\">{}</button>
-             </form>
-             <h2>{}</h2>
-             <form method=\"post\" action=\"/bom/import-upload\" enctype=\"multipart/form-data\">
-               <input name=\"board\" placeholder=\"{}\" required>
-               <input name=\"revision\" placeholder=\"{}\" required>
-               <input name=\"file\" type=\"file\" accept=\".csv\" required>
+             </form></section>
+             <section class=\"card\"><h2>{}</h2><form method=\"get\" action=\"/bom/purchase-list\">
+               <label>{}<select name=\"list_id\" required><option value=\"\">—</option>{}</select></label>
                <button type=\"submit\">{}</button>
-             </form>
-             <h2>{}</h2>
-             <form method=\"post\" action=\"/bom/import-xml-upload\" enctype=\"multipart/form-data\">
-               <input name=\"board\" placeholder=\"{}\" required>
-               <input name=\"revision\" placeholder=\"{}\" required>
-               <input name=\"file\" type=\"file\" accept=\".xml\" required>
+             </form></section>
+             <section class=\"card\"><h2>{}</h2><form method=\"post\" action=\"/bom/substitute\">
+               <label>{}<select name=\"line_id\" required><option value=\"\">—</option>{}</select></label>
+               {}<label>{}<input name=\"note\"></label><button type=\"submit\">{}</button>
+             </form></section>
+             <section class=\"card\"><h2>{}</h2><form method=\"get\" action=\"/build/plan\">
+               {}{}<button type=\"submit\">{}</button>
+             </form></section>
+             <section class=\"card\"><h2>{}</h2><form method=\"post\" action=\"/build/reserve\">
+               {}{}<label>{}<input name=\"quantity\" type=\"number\" step=\"any\" min=\"0\" required></label>
                <button type=\"submit\">{}</button>
-             </form>
-             <h2>{}</h2>
-             <form method=\"get\" action=\"/bom/check\">
-               <input name=\"board\" placeholder=\"{}\" required>
-               <input name=\"revision\" placeholder=\"{}\" required>
+             </form></section>
+             <section class=\"card\"><h2>{}</h2><form method=\"post\" action=\"/build/consume\">
+               <label>{}<select name=\"order_id\" required><option value=\"\">—</option>{}</select></label>
+               <label>{}<input name=\"quantity\" type=\"number\" step=\"any\" min=\"0\" required></label>
                <button type=\"submit\">{}</button>
-             </form>
-             <h2>{}</h2>
-             <form method=\"post\" action=\"/bom/receive\">
-               <input name=\"list_id\" type=\"number\" min=\"1\" placeholder=\"{}\" required>
-               <input name=\"part\" placeholder=\"{}\" required>
-               <input name=\"quantity\" type=\"number\" step=\"any\" min=\"0\" placeholder=\"{}\" required>
-               <input name=\"location\" placeholder=\"{}\" required>
-               <input name=\"lot\" placeholder=\"{}\">
-               <input name=\"unit_cost\" type=\"number\" step=\"any\" min=\"0\" placeholder=\"{}\">
+             </form></section>
+             <section class=\"card\"><h2>{}</h2><form method=\"post\" action=\"/build/loss\">
+               <label>{}<select name=\"order_id\" required><option value=\"\">—</option>{}</select></label>
+               {}<label>{}<input name=\"quantity\" type=\"number\" step=\"any\" min=\"0\" required></label>
+               <label>{}<input name=\"reason\" required></label><button type=\"submit\">{}</button>
+             </form></section>
+             <section class=\"card\"><h2>{}</h2><form method=\"post\" action=\"/build/cancel\">
+               <label>{}<select name=\"order_id\" required><option value=\"\">—</option>{}</select></label>
                <button type=\"submit\">{}</button>
-             </form>
-             <h2>{}</h2>
-             <form method=\"get\" action=\"/bom/purchase-list\">
-               <input name=\"list_id\" type=\"number\" min=\"1\" placeholder=\"{}\" required>
-               <button type=\"submit\">{}</button>
-             </form>
-             <h2>{}</h2>
-             <form method=\"post\" action=\"/bom/substitute\">
-               <input name=\"line_id\" type=\"number\" min=\"1\" placeholder=\"{}\" required>
-               <input name=\"part\" placeholder=\"{}\" required>
-               <input name=\"note\" placeholder=\"{}\">
-               <button type=\"submit\">{}</button>
-             </form>
-             <h2>{}</h2>
-             <form method=\"get\" action=\"/build/plan\">
-               <input name=\"board\" placeholder=\"{}\" required>
-               <input name=\"revision\" placeholder=\"{}\" required>
-               <button type=\"submit\">{}</button>
-             </form>
-             <h2>{}</h2>
-             <form method=\"post\" action=\"/build/reserve\">
-               <input name=\"board\" placeholder=\"{}\" required>
-               <input name=\"revision\" placeholder=\"{}\" required>
-               <input name=\"quantity\" type=\"number\" step=\"any\" min=\"0\" placeholder=\"{}\" required>
-               <button type=\"submit\">{}</button>
-             </form>
-             <h2>{}</h2>
-             <form method=\"post\" action=\"/build/consume\">
-               <input name=\"order_id\" type=\"number\" min=\"1\" placeholder=\"{}\" required>
-               <input name=\"quantity\" type=\"number\" step=\"any\" min=\"0\" placeholder=\"{}\" required>
-               <button type=\"submit\">{}</button>
-             </form>
-             <h2>{}</h2>
-             <form method=\"post\" action=\"/build/loss\">
-               <input name=\"order_id\" type=\"number\" min=\"1\" placeholder=\"{}\" required>
-               <input name=\"part\" placeholder=\"{}\" required>
-               <input name=\"quantity\" type=\"number\" step=\"any\" min=\"0\" placeholder=\"{}\" required>
-               <input name=\"reason\" placeholder=\"{}\" required>
-               <button type=\"submit\">{}</button>
-             </form>
-             <h2>{}</h2>
-             <form method=\"post\" action=\"/build/cancel\">
-               <input name=\"order_id\" type=\"number\" min=\"1\" placeholder=\"{}\" required>
-               <button type=\"submit\">{}</button>
-             </form>",
-            if pt { "Início" } else { "Home" },
+             </form></section></div>",
+            if pt { "Fluxos de placas, BOMs, compras e montagens" } else { "Boards, BOMs, purchasing and builds" },
+            if pt { "Voltar ao painel" } else { "Back to dashboard" },
             escape_html(&rows),
             if pt { "Adicionar placa" } else { "Add board" },
             if pt { "Nome da placa" } else { "Board name" },
@@ -1324,58 +1382,65 @@ async fn boards(State(state): State<Arc<AppState>>) -> ResultHtml {
             } else {
                 "Import KiCad BOM"
             },
-            if pt { "Placa" } else { "Board" },
-            if pt { "Revisão" } else { "Revision" },
+            board_select,
+            if pt { "Nova revisão" } else { "New revision" },
+            if pt { "Arquivo CSV" } else { "CSV file" },
             if pt { "Importar" } else { "Import" },
             if pt { "Importar BOM XML do KiCad" } else { "Import KiCad XML BOM" },
-            if pt { "Placa" } else { "Board" },
-            if pt { "Revisão" } else { "Revision" },
+            board_select,
+            if pt { "Nova revisão" } else { "New revision" },
+            if pt { "Arquivo XML" } else { "XML file" },
             if pt { "Importar XML" } else { "Import XML" },
             if pt {
                 "Verificar disponibilidade"
             } else {
                 "Check availability"
             },
-            if pt { "Placa" } else { "Board" },
-            if pt { "Revisão" } else { "Revision" },
+            board_select,
+            revision_select,
             if pt { "Verificar" } else { "Check" },
             if pt { "Receber compra" } else { "Receive purchase" },
-            if pt { "ID da lista" } else { "List ID" },
-            if pt { "Componente" } else { "Part" },
+            purchase_list_select,
+            part_select,
             if pt { "Quantidade" } else { "Quantity" },
-            if pt { "Local" } else { "Location" },
+            location_select,
             if pt { "Lote (opcional)" } else { "Lot (optional)" },
             if pt { "Custo unitário (opcional)" } else { "Unit cost (optional)" },
             if pt { "Receber" } else { "Receive" },
             if pt { "Consultar lista de compras" } else { "Show purchase list" },
-            if pt { "ID da lista" } else { "List ID" },
+            if pt { "Lista de compras" } else { "Purchase list" },
+            purchase_lists,
             if pt { "Consultar" } else { "Show" },
             if pt { "Adicionar substituto aprovado" } else { "Add approved substitute" },
-            if pt { "ID da linha da BOM" } else { "BOM line ID" },
-            if pt { "Componente substituto" } else { "Substitute part" },
+            if pt { "Linha da BOM" } else { "BOM line" },
+            bom_lines,
+            part_select,
             if pt { "Observação (opcional)" } else { "Note (optional)" },
             if pt { "Adicionar" } else { "Add" },
             if pt { "Planejar montagem" } else { "Plan build" },
-            if pt { "Placa" } else { "Board" },
-            if pt { "Revisão" } else { "Revision" },
+            board_select,
+            revision_select,
             if pt { "Verificar" } else { "Check" },
             if pt { "Reservar estoque" } else { "Reserve stock" },
-            if pt { "Placa" } else { "Board" },
-            if pt { "Revisão" } else { "Revision" },
+            board_select,
+            revision_select,
             if pt { "Quantidade" } else { "Quantity" },
             if pt { "Reservar" } else { "Reserve" },
             if pt { "Consumir montagem" } else { "Consume build" },
-            if pt { "ID da ordem" } else { "Order ID" },
+            if pt { "Ordem de montagem" } else { "Build order" },
+            build_orders,
             if pt { "Quantidade de placas" } else { "Board quantity" },
             if pt { "Consumir" } else { "Consume" },
             if pt { "Registrar perda" } else { "Register loss" },
-            if pt { "ID da ordem" } else { "Order ID" },
-            if pt { "Componente" } else { "Part" },
+            if pt { "Ordem de montagem" } else { "Build order" },
+            build_orders,
+            part_select,
             if pt { "Quantidade" } else { "Quantity" },
             if pt { "Motivo" } else { "Reason" },
             if pt { "Registrar" } else { "Register" },
             if pt { "Cancelar montagem" } else { "Cancel build" },
-            if pt { "ID da ordem" } else { "Order ID" },
+            if pt { "Ordem de montagem" } else { "Build order" },
+            build_orders,
             if pt { "Cancelar" } else { "Cancel" },
         ),
     )))
@@ -1832,29 +1897,249 @@ fn connection(state: &AppState) -> Result<rusqlite::Connection> {
     Ok(connection)
 }
 
+fn select_options(
+    connection: &rusqlite::Connection,
+    query: &str,
+    numeric_value: bool,
+) -> Result<String> {
+    let mut statement = connection.prepare(query).map_err(operation_error)?;
+    let mut rows = statement.query([]).map_err(operation_error)?;
+    let mut options = String::new();
+    while let Some(row) = rows.next().map_err(operation_error)? {
+        if numeric_value {
+            let value: i64 = row.get(0).map_err(operation_error)?;
+            let label: String = row.get(1).map_err(operation_error)?;
+            let _ = write!(
+                options,
+                "<option value=\"{}\">{}</option>",
+                value,
+                escape_html(&label)
+            );
+        } else {
+            let value: String = row.get(0).map_err(operation_error)?;
+            let label: String = row.get(1).map_err(operation_error)?;
+            let _ = write!(
+                options,
+                "<option value=\"{}\">{}</option>",
+                escape_html(&value),
+                escape_html(&label)
+            );
+        }
+    }
+    Ok(options)
+}
+
+fn part_options(connection: &rusqlite::Connection) -> Result<String> {
+    select_options(
+        connection,
+        "SELECT p.part_number,
+                 p.part_number || ' · ' || COALESCE(m.name, 'Sem fabricante')
+          FROM parts p
+          LEFT JOIN manufacturers m ON m.id = p.manufacturer_id
+          ORDER BY p.part_number",
+        false,
+    )
+}
+
+fn location_options(connection: &rusqlite::Connection) -> Result<String> {
+    select_options(
+        connection,
+        "SELECT name, name || COALESCE(' · ' || description, '')
+          FROM locations
+          ORDER BY name",
+        false,
+    )
+}
+
+fn board_options(connection: &rusqlite::Connection) -> Result<String> {
+    select_options(
+        connection,
+        "SELECT name, name || COALESCE(' · ' || description, '')
+          FROM boards
+          ORDER BY name",
+        false,
+    )
+}
+
+fn revision_options(connection: &rusqlite::Connection) -> Result<String> {
+    select_options(
+        connection,
+        "SELECT br.name, b.name || ' · revisão ' || br.name
+          FROM board_revisions br
+          JOIN boards b ON b.id = br.board_id
+          ORDER BY b.name, br.name",
+        false,
+    )
+}
+
+fn purchase_list_options(connection: &rusqlite::Connection) -> Result<String> {
+    select_options(
+        connection,
+        "SELECT pl.id,
+                 '#' || pl.id || ' · ' || b.name || ' · revisão ' || br.name ||
+                 ' · ' || pl.status
+          FROM purchase_lists pl
+          JOIN board_revisions br ON br.id = pl.revision_id
+          JOIN boards b ON b.id = br.board_id
+          ORDER BY pl.id DESC",
+        true,
+    )
+}
+
+fn bom_line_options(connection: &rusqlite::Connection) -> Result<String> {
+    select_options(
+        connection,
+        "SELECT bl.id,
+                 '#' || bl.id || ' · ' || b.name || ' · ' || bl.reference ||
+                 ' · ' || bl.identifier
+          FROM bom_lines bl
+          JOIN board_revisions br ON br.id = bl.revision_id
+          JOIN boards b ON b.id = br.board_id
+          ORDER BY b.name, br.name, bl.reference",
+        true,
+    )
+}
+
+fn build_order_options(connection: &rusqlite::Connection) -> Result<String> {
+    select_options(
+        connection,
+        "SELECT bo.id,
+                 '#' || bo.id || ' · ' || b.name || ' · revisão ' || br.name ||
+                 ' · ' || bo.status
+          FROM build_orders bo
+          JOIN board_revisions br ON br.id = bo.revision_id
+          JOIN boards b ON b.id = br.board_id
+          ORDER BY bo.id DESC",
+        true,
+    )
+}
+
+fn select_field(name: &str, label: &str, options: &str, required: bool) -> String {
+    format!(
+        "<label>{label}<select name=\"{name}\" {required}><option value=\"\">—</option>{options}</select></label>",
+        label = escape_html(label),
+        name = escape_html(name),
+        required = if required { "required" } else { "" },
+        options = options
+    )
+}
+
+#[allow(clippy::too_many_lines)]
 fn page(state: &AppState, title: &str, body: &str) -> String {
     let pt = matches!(state.language, Language::PortugueseBrazil);
     format!(
-        "<!doctype html><html lang=\"{}\"><head>
-         <meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">
-         <title>{} · PartNest</title>
-         <style>
-         :root {{ color-scheme: light; font-family: system-ui, sans-serif; color: #263238; background: #f5f8fa; }}
-         body {{ max-width: 1000px; margin: 0 auto; padding: 2rem; }}
-         main {{ background: white; border: 1px solid #dce5e9; border-radius: 12px; padding: 2rem; box-shadow: 0 4px 18px #26323812; }}
-         nav, form {{ display: flex; flex-wrap: wrap; gap: .75rem; align-items: center; }}
-         label {{ display: grid; gap: .25rem; }}
-         input, button {{ border: 1px solid #b8c8cf; border-radius: 6px; padding: .55rem .7rem; font: inherit; }}
-         button {{ color: white; background: #176b78; cursor: pointer; }}
-         a {{ color: #176b78; }}
-         pre {{ overflow: auto; padding: 1rem; background: #eef4f6; border-radius: 8px; }}
-         </style></head><body><main>
-         <header><strong>PartNest</strong> · {}</header>
-         <h1>{}</h1>{}
-         </main></body></html>",
+         "<!doctype html><html lang=\"{}\"><head>
+          <meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">
+          <title>{} · PartNest</title>
+          <style>
+          :root {{
+            color-scheme: light;
+            --bg: #f4f7fb; --surface: #ffffff; --surface-alt: #eef3f8;
+            --text: #172033; --muted: #64748b; --border: #dbe3ee;
+            --primary: #365cf5; --primary-strong: #2443c7; --accent: #16a394;
+            --shadow: 0 18px 50px rgba(30, 45, 80, .10);
+          }}
+          :root[data-theme=\"dark\"] {{
+            color-scheme: dark;
+            --bg: #101522; --surface: #182131; --surface-alt: #202c40;
+            --text: #edf3ff; --muted: #9eabc0; --border: #334159;
+            --primary: #91a5ff; --primary-strong: #bdc8ff; --accent: #57d7c4;
+            --shadow: 0 18px 50px rgba(0, 0, 0, .28);
+          }}
+          * {{ box-sizing: border-box; }}
+          body {{ margin: 0; min-height: 100vh; background: var(--bg); color: var(--text);
+                  font: 15px/1.55 Inter, ui-sans-serif, system-ui, -apple-system, sans-serif; }}
+          .shell {{ max-width: 1240px; margin: 0 auto; padding: 24px; }}
+          .topbar {{ display: flex; justify-content: space-between; gap: 20px; align-items: center;
+                     margin-bottom: 22px; }}
+          .brand {{ display: flex; align-items: center; gap: 12px; color: var(--text); text-decoration: none; }}
+          .brand-mark {{ display: grid; place-items: center; width: 42px; height: 42px; border-radius: 13px;
+                         color: white; background: linear-gradient(135deg, var(--primary), var(--accent));
+                         font-weight: 800; box-shadow: var(--shadow); }}
+          .brand strong {{ display: block; font-size: 1.15rem; letter-spacing: -.02em; }}
+          .brand small {{ display: block; color: var(--muted); }}
+          .theme-tabs {{ display: inline-flex; gap: 4px; padding: 4px; border: 1px solid var(--border);
+                         border-radius: 12px; background: var(--surface); }}
+          .theme-tab {{ border: 0; background: transparent; color: var(--muted); padding: 7px 11px;
+                        border-radius: 8px; cursor: pointer; }}
+          .theme-tab.active {{ color: var(--text); background: var(--surface-alt); font-weight: 700; }}
+          .nav {{ display: flex; flex-wrap: wrap; gap: 7px; padding: 8px; margin-bottom: 24px;
+                  border: 1px solid var(--border); border-radius: 14px; background: var(--surface);
+                  box-shadow: var(--shadow); }}
+          .nav a {{ padding: 8px 13px; border-radius: 9px; color: var(--muted); text-decoration: none; }}
+          .nav a:hover, .nav a.active {{ color: var(--primary-strong); background: var(--surface-alt); }}
+          main {{ padding: 28px; border: 1px solid var(--border); border-radius: 20px;
+                  background: var(--surface); box-shadow: var(--shadow); }}
+          h1 {{ margin: 0 0 7px; font-size: clamp(1.7rem, 3vw, 2.35rem); letter-spacing: -.04em; }}
+          h2 {{ margin: 28px 0 12px; font-size: 1.15rem; letter-spacing: -.02em; }}
+          p {{ color: var(--muted); }}
+          a {{ color: var(--primary-strong); }}
+          .eyebrow {{ margin: 0 0 4px; color: var(--primary-strong); font-size: .78rem;
+                      font-weight: 800; letter-spacing: .1em; text-transform: uppercase; }}
+          .grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(270px, 1fr)); gap: 16px; }}
+          .card {{ padding: 18px; border: 1px solid var(--border); border-radius: 15px;
+                   background: var(--surface); }}
+          .card h2 {{ margin-top: 0; }}
+          form {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+                 gap: 13px; align-items: end; }}
+          form.inline {{ display: flex; flex-wrap: wrap; align-items: center; }}
+          label {{ display: grid; gap: 6px; color: var(--muted); font-size: .88rem; font-weight: 650; }}
+          input, select, button {{ width: 100%; border: 1px solid var(--border); border-radius: 10px;
+                                   padding: 10px 12px; color: var(--text); background: var(--surface);
+                                   font: inherit; }}
+          input:focus, select:focus {{ outline: 3px solid color-mix(in srgb, var(--primary) 22%, transparent);
+                                       border-color: var(--primary); }}
+          button {{ width: auto; min-width: 110px; color: white; background: var(--primary);
+                    border-color: var(--primary); cursor: pointer; font-weight: 750; }}
+          button:hover {{ background: var(--primary-strong); }}
+          .muted {{ color: var(--muted); }}
+          pre {{ overflow: auto; padding: 16px; border: 1px solid var(--border); border-radius: 13px;
+                 color: var(--text); background: var(--surface-alt); white-space: pre-wrap; }}
+          .toolbar {{ display: flex; justify-content: space-between; flex-wrap: wrap; gap: 12px;
+                      align-items: center; margin-bottom: 18px; }}
+          .toolbar p {{ margin: 0; }}
+          @media (max-width: 650px) {{ .shell {{ padding: 13px; }} main {{ padding: 18px; }}
+                                       .topbar {{ align-items: flex-start; flex-direction: column; }} }}
+          </style></head><body>
+          <div class=\"shell\">
+            <header class=\"topbar\">
+              <a class=\"brand\" href=\"/\"><span class=\"brand-mark\">P</span><span><strong>PartNest</strong><small>{}</small></span></a>
+              <div class=\"theme-tabs\" role=\"tablist\" aria-label=\"Theme\">
+                <button class=\"theme-tab\" type=\"button\" data-theme-tab=\"light\">☀ {}</button>
+                <button class=\"theme-tab\" type=\"button\" data-theme-tab=\"dark\">☾ {}</button>
+              </div>
+            </header>
+            <nav class=\"nav\">
+              <a href=\"/\">{}</a><a href=\"/parts\">{}</a><a href=\"/stock\">{}</a>
+              <a href=\"/boards\">{}</a><a href=\"/reports/stock\">{}</a><a href=\"/reports/build\">{}</a>
+            </nav>
+            <main><p class=\"eyebrow\">{}</p><h1>{}</h1>{}</main>
+          </div>
+          <script>
+            (() => {{
+              const root = document.documentElement;
+              const tabs = [...document.querySelectorAll('[data-theme-tab]')];
+              const apply = theme => {{
+                root.dataset.theme = theme;
+                localStorage.setItem('partnest-theme', theme);
+                tabs.forEach(tab => tab.classList.toggle('active', tab.dataset.themeTab === theme));
+              }};
+              tabs.forEach(tab => tab.addEventListener('click', () => apply(tab.dataset.themeTab)));
+              apply(localStorage.getItem('partnest-theme') || 'light');
+            }})();
+          </script></body></html>",
         if pt { "pt-BR" } else { "en" },
         escape_html(title),
-         "offline",
+         if pt { "offline · banco local" } else { "offline · local database" },
+         if pt { "Claro" } else { "Light" },
+         if pt { "Escuro" } else { "Dark" },
+         if pt { "Painel" } else { "Dashboard" },
+         if pt { "Componentes" } else { "Parts" },
+         if pt { "Estoque" } else { "Stock" },
+         if pt { "Placas e BOMs" } else { "Boards and BOMs" },
+         if pt { "Relatório de estoque" } else { "Stock report" },
+         if pt { "Relatório de montagem" } else { "Build report" },
+         "PartNest workspace",
          escape_html(title),
         body
     )
