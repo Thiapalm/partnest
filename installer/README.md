@@ -63,6 +63,19 @@ installer for Windows and a `.dmg` application image for macOS. The portable
 ZIP/TAR artifacts remain available for environments where native installers
 are not preferred.
 
+## Optional release signing
+
+The GitHub Actions workflow supports signing without storing credentials in
+the repository. Configure these repository secrets only in GitHub:
+
+- Windows: `WINDOWS_CERT_BASE64` and `WINDOWS_CERT_PASSWORD`;
+- macOS signing: `MACOS_CERTIFICATE_BASE64`, `MACOS_CERTIFICATE_PASSWORD` and
+  `MACOS_SIGNING_IDENTITY`;
+- macOS notarization: `MACOS_NOTARY_APPLE_ID`, `MACOS_NOTARY_TEAM_ID` and
+  `MACOS_NOTARY_PASSWORD`.
+
+When the secrets are absent, unsigned artifacts are still produced.
+
 ## Uninstall
 
 ```bash
