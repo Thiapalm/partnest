@@ -5,11 +5,12 @@ use serde_json::{Value, json};
 
 use crate::{AppError, Result, apply_migrations, database_path, open_database};
 
+#[allow(clippy::too_many_lines)]
 pub(crate) fn export_json(data_dir: &Path, output: &Path) -> Result<String> {
     let connection = open_existing_database(data_dir)?;
     let document = json!({
         "format": "partnest-json",
-        "version": 1,
+        "version": 2,
         "parts": rows(&connection, "SELECT p.part_number, p.company_part_number, m.name, p.manufacturer_part_number, p.description, p.category FROM parts p JOIN manufacturers m ON m.id = p.manufacturer_id", |row| {
             Ok(json!({
                 "part_number": row.get::<_, String>(0)?,
@@ -18,6 +19,41 @@ pub(crate) fn export_json(data_dir: &Path, output: &Path) -> Result<String> {
                 "manufacturer_part_number": row.get::<_, String>(3)?,
                 "description": row.get::<_, String>(4)?,
                 "category": row.get::<_, Option<String>>(5)?,
+            }))
+        })?,
+        "aliases": rows(&connection, "SELECT p.part_number, a.value, a.kind FROM part_aliases a JOIN parts p ON p.id = a.part_id ORDER BY p.part_number, a.value", |row| {
+            Ok(json!({
+                "part_number": row.get::<_, String>(0)?,
+                "value": row.get::<_, String>(1)?,
+                "kind": row.get::<_, String>(2)?,
+            }))
+        })?,
+        "parameters": rows(&connection, "SELECT p.part_number, pp.name, pp.value, pp.unit, pp.tolerance FROM part_parameters pp JOIN parts p ON p.id = pp.part_id ORDER BY p.part_number, pp.name", |row| {
+            Ok(json!({
+                "part_number": row.get::<_, String>(0)?,
+                "name": row.get::<_, String>(1)?,
+                "value": row.get::<_, String>(2)?,
+                "unit": row.get::<_, Option<String>>(3)?,
+                "tolerance": row.get::<_, Option<String>>(4)?,
+            }))
+        })?,
+        "tags": rows(&connection, "SELECT p.part_number, pt.tag FROM part_tags pt JOIN parts p ON p.id = pt.part_id ORDER BY p.part_number, pt.tag", |row| {
+            Ok(json!({
+                "part_number": row.get::<_, String>(0)?,
+                "tag": row.get::<_, String>(1)?,
+            }))
+        })?,
+        "references": rows(&connection, "SELECT p.part_number, r.reference_type, r.title, r.url, r.local_path, r.description, r.source, r.accessed_at, r.status FROM part_references pr JOIN parts p ON p.id = pr.part_id JOIN catalog_references r ON r.id = pr.reference_id ORDER BY p.part_number, r.title", |row| {
+            Ok(json!({
+                "part_number": row.get::<_, String>(0)?,
+                "reference_type": row.get::<_, String>(1)?,
+                "title": row.get::<_, String>(2)?,
+                "url": row.get::<_, Option<String>>(3)?,
+                "local_path": row.get::<_, Option<String>>(4)?,
+                "description": row.get::<_, Option<String>>(5)?,
+                "source": row.get::<_, Option<String>>(6)?,
+                "accessed_at": row.get::<_, Option<String>>(7)?,
+                "status": row.get::<_, String>(8)?,
             }))
         })?,
         "stock": rows(&connection, "SELECT p.part_number, l.name, b.quantity_on_hand, b.quantity_reserved, b.quantity_available FROM stock_balances b JOIN parts p ON p.id = b.part_id JOIN locations l ON l.id = b.location_id", |row| {
@@ -29,12 +65,116 @@ pub(crate) fn export_json(data_dir: &Path, output: &Path) -> Result<String> {
                 "quantity_available": row.get::<_, f64>(4)?,
             }))
         })?,
+        "stock_lots": rows(&connection, "SELECT p.part_number, l.name, sl.lot_code, sl.quantity_on_hand, sl.unit_cost, sl.received_at FROM stock_lots sl JOIN parts p ON p.id = sl.part_id JOIN locations l ON l.id = sl.location_id ORDER BY p.part_number, l.name, sl.id", |row| {
+            Ok(json!({
+                "part_number": row.get::<_, String>(0)?,
+                "location": row.get::<_, String>(1)?,
+                "lot_code": row.get::<_, Option<String>>(2)?,
+                "quantity_on_hand": row.get::<_, f64>(3)?,
+                "unit_cost": row.get::<_, Option<f64>>(4)?,
+                "received_at": row.get::<_, String>(5)?,
+            }))
+        })?,
+        "stock_movements": rows(&connection, "SELECT p.part_number, sm.movement_type, COALESCE(source.name, '-'), COALESCE(destination.name, '-'), sm.quantity, sm.reason, sm.source, sm.created_at FROM stock_movements sm JOIN parts p ON p.id = sm.part_id LEFT JOIN locations source ON source.id = sm.source_location_id LEFT JOIN locations destination ON destination.id = sm.destination_location_id ORDER BY sm.id", |row| {
+            Ok(json!({
+                "part_number": row.get::<_, String>(0)?,
+                "movement_type": row.get::<_, String>(1)?,
+                "source_location": row.get::<_, String>(2)?,
+                "destination_location": row.get::<_, String>(3)?,
+                "quantity": row.get::<_, f64>(4)?,
+                "reason": row.get::<_, Option<String>>(5)?,
+                "source": row.get::<_, Option<String>>(6)?,
+                "created_at": row.get::<_, String>(7)?,
+            }))
+        })?,
         "boards": rows(&connection, "SELECT b.name, b.description, br.name, br.source_file FROM boards b LEFT JOIN board_revisions br ON br.board_id = b.id ORDER BY b.name, br.name", |row| {
             Ok(json!({
                 "name": row.get::<_, String>(0)?,
                 "description": row.get::<_, Option<String>>(1)?,
                 "revision": row.get::<_, Option<String>>(2)?,
                 "source_file": row.get::<_, Option<String>>(3)?,
+            }))
+        })?,
+        "bom_lines": rows(&connection, "SELECT b.name, br.name, bl.id, bl.reference, bl.identifier, bl.quantity, bl.dnp, bl.expected_loss, bl.description FROM bom_lines bl JOIN board_revisions br ON br.id = bl.revision_id JOIN boards b ON b.id = br.board_id ORDER BY b.name, br.name, bl.id", |row| {
+            Ok(json!({
+                "board": row.get::<_, String>(0)?,
+                "revision": row.get::<_, String>(1)?,
+                "line_id": row.get::<_, i64>(2)?,
+                "reference": row.get::<_, String>(3)?,
+                "identifier": row.get::<_, String>(4)?,
+                "quantity": row.get::<_, f64>(5)?,
+                "dnp": row.get::<_, i64>(6)? != 0,
+                "expected_loss": row.get::<_, f64>(7)?,
+                "description": row.get::<_, Option<String>>(8)?,
+            }))
+        })?,
+        "bom_substitutes": rows(&connection, "SELECT bs.bom_line_id, p.part_number, bs.note FROM bom_substitutes bs JOIN parts p ON p.id = bs.substitute_part_id ORDER BY bs.bom_line_id", |row| {
+            Ok(json!({
+                "bom_line_id": row.get::<_, i64>(0)?,
+                "substitute_part_number": row.get::<_, String>(1)?,
+                "note": row.get::<_, Option<String>>(2)?,
+            }))
+        })?,
+        "purchase_lists": rows(&connection, "SELECT id, revision_id, status, created_at FROM purchase_lists ORDER BY id", |row| {
+            Ok(json!({
+                "id": row.get::<_, i64>(0)?,
+                "revision_id": row.get::<_, i64>(1)?,
+                "status": row.get::<_, String>(2)?,
+                "created_at": row.get::<_, String>(3)?,
+            }))
+        })?,
+        "purchase_lines": rows(&connection, "SELECT purchase_list_id, id, identifier, required_quantity, available_quantity, missing_quantity, received_quantity, reason FROM purchase_lines ORDER BY purchase_list_id, id", |row| {
+            Ok(json!({
+                "purchase_list_id": row.get::<_, i64>(0)?,
+                "id": row.get::<_, i64>(1)?,
+                "identifier": row.get::<_, String>(2)?,
+                "required_quantity": row.get::<_, f64>(3)?,
+                "available_quantity": row.get::<_, f64>(4)?,
+                "missing_quantity": row.get::<_, f64>(5)?,
+                "received_quantity": row.get::<_, f64>(6)?,
+                "reason": row.get::<_, Option<String>>(7)?,
+            }))
+        })?,
+        "purchase_receipts": rows(&connection, "SELECT purchase_list_id, purchase_line_id, quantity, location, lot_code, unit_cost, created_at FROM purchase_receipts ORDER BY id", |row| {
+            Ok(json!({
+                "purchase_list_id": row.get::<_, i64>(0)?,
+                "purchase_line_id": row.get::<_, i64>(1)?,
+                "quantity": row.get::<_, f64>(2)?,
+                "location": row.get::<_, String>(3)?,
+                "lot_code": row.get::<_, Option<String>>(4)?,
+                "unit_cost": row.get::<_, Option<f64>>(5)?,
+                "created_at": row.get::<_, String>(6)?,
+            }))
+        })?,
+        "build_orders": rows(&connection, "SELECT id, revision_id, quantity_planned, quantity_consumed, status, created_at FROM build_orders ORDER BY id", |row| {
+            Ok(json!({
+                "id": row.get::<_, i64>(0)?,
+                "revision_id": row.get::<_, i64>(1)?,
+                "quantity_planned": row.get::<_, f64>(2)?,
+                "quantity_consumed": row.get::<_, f64>(3)?,
+                "status": row.get::<_, String>(4)?,
+                "created_at": row.get::<_, String>(5)?,
+            }))
+        })?,
+        "build_reservations": rows(&connection, "SELECT build_order_id, part_id, location_id, quantity_reserved, quantity_consumed, quantity_released FROM build_reservations ORDER BY id", |row| {
+            Ok(json!({
+                "build_order_id": row.get::<_, i64>(0)?,
+                "part_id": row.get::<_, i64>(1)?,
+                "location_id": row.get::<_, i64>(2)?,
+                "quantity_reserved": row.get::<_, f64>(3)?,
+                "quantity_consumed": row.get::<_, f64>(4)?,
+                "quantity_released": row.get::<_, f64>(5)?,
+            }))
+        })?,
+        "build_consumptions": rows(&connection, "SELECT build_order_id, part_id, quantity_installed, quantity_lost, loss_reason, note, created_at FROM build_consumptions ORDER BY id", |row| {
+            Ok(json!({
+                "build_order_id": row.get::<_, i64>(0)?,
+                "part_id": row.get::<_, i64>(1)?,
+                "quantity_installed": row.get::<_, f64>(2)?,
+                "quantity_lost": row.get::<_, f64>(3)?,
+                "loss_reason": row.get::<_, Option<String>>(4)?,
+                "note": row.get::<_, Option<String>>(5)?,
+                "created_at": row.get::<_, String>(6)?,
             }))
         })?,
     });
@@ -135,11 +275,30 @@ mod tests {
         apply_migrations(&connection).expect("migrations");
         let output = root.join("export.json");
         export_json(&root, &output).expect("export should work");
-        assert!(
-            fs::read_to_string(&output)
-                .expect("export should be readable")
-                .contains("\"format\": \"partnest-json\"")
-        );
+        let exported = fs::read_to_string(&output).expect("export should be readable");
+        assert!(exported.contains("\"format\": \"partnest-json\""));
+        assert!(exported.contains("\"version\": 2"));
+        for section in [
+            "aliases",
+            "parameters",
+            "tags",
+            "references",
+            "stock_lots",
+            "stock_movements",
+            "bom_lines",
+            "bom_substitutes",
+            "purchase_lists",
+            "purchase_lines",
+            "purchase_receipts",
+            "build_orders",
+            "build_reservations",
+            "build_consumptions",
+        ] {
+            assert!(
+                exported.contains(&format!("\"{section}\"")),
+                "missing {section}"
+            );
+        }
         let invalid = root.join("invalid.db");
         fs::write(&invalid, "not sqlite").expect("invalid file");
         assert!(validate_database(&invalid).is_err());
