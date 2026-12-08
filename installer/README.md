@@ -58,6 +58,11 @@ Extract the Windows artifact and run PowerShell:
 
 The default data directory is `%LOCALAPPDATA%\PartNest\data`.
 
+Release builds produced by GitHub Actions also include a native `.msi`
+installer for Windows and a `.dmg` application image for macOS. The portable
+ZIP/TAR artifacts remain available for environments where native installers
+are not preferred.
+
 ## Uninstall
 
 ```bash

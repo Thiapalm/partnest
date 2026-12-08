@@ -48,12 +48,23 @@ jobs:
       - name: Package Windows artifact
         if: runner.os == 'Windows'
         shell: pwsh
+        env:
+          TARGET: ${{ matrix.target }}
         run: |
           $staging = "partnest-${{ matrix.target }}"
           New-Item -ItemType Directory -Force $staging | Out-Null
           Copy-Item "target/${{ matrix.target }}/release/${{ matrix.binary }}" "$staging/"
           Copy-Item "installer/install.ps1", "installer/README.md" "$staging/"
           Compress-Archive -Path "$staging/*" -DestinationPath "$staging.zip"
+
+      - name: Build Windows MSI
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          cargo install cargo-wix --locked
+          cargo wix --no-build --target $env:TARGET --output "partnest-$env:TARGET.msi"
 
       - name: Package macOS artifact
         if: runner.os == 'macOS'
@@ -66,6 +77,34 @@ jobs:
           chmod +x "$staging/install-macos.sh"
           tar -czf "$staging.tar.gz" "$staging"
 
+      - name: Build macOS DMG
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          staging="partnest-${{ matrix.target }}-dmg"
+          app="$staging/PartNest.app/Contents"
+          mkdir -p "$app/MacOS" "$app/Resources"
+          cp "target/${{ matrix.target }}/release/${{ matrix.binary }}" "$app/MacOS/partnest"
+          cp installer/install-macos.sh installer/README.md "$staging/"
+          chmod +x "$staging/install-macos.sh" "$app/MacOS/partnest"
+          cat > "$app/Info.plist" <<'EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
+            "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key><string>PartNest</string>
+            <key>CFBundleDisplayName</key><string>PartNest</string>
+            <key>CFBundleIdentifier</key><string>com.partnest.app</string>
+            <key>CFBundleVersion</key><string>${{ github.ref_name }}</string>
+            <key>CFBundleShortVersionString</key><string>${{ github.ref_name }}</string>
+            <key>CFBundleExecutable</key><string>partnest</string>
+            <key>LSUIElement</key><true/>
+          </dict>
+          </plist>
+          hdiutil create -volname PartNest -srcfolder "$staging" \
+            -ov -format UDZO "partnest-${{ matrix.target }}.dmg"
+
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
@@ -73,4 +112,6 @@ jobs:
           path: |
             partnest-${{ matrix.target }}.zip
             partnest-${{ matrix.target }}.tar.gz
+            partnest-${{ matrix.target }}.msi
+            partnest-${{ matrix.target }}.dmg
           if-no-files-found: error
