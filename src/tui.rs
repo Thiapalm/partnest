@@ -18,12 +18,13 @@ use ratatui::{
     widgets::{Block, Borders, Paragraph, Tabs, Wrap},
 };
 
-use crate::{AppError, Result, catalog, database_path, inventory, open_database};
+use crate::{AppError, Result, bom, catalog, database_path, inventory, open_database};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Screen {
     Parts,
     Stock,
+    Boards,
 }
 
 #[derive(Debug)]
@@ -32,6 +33,7 @@ struct App {
     screen: Screen,
     parts: String,
     stock: String,
+    boards: String,
     status: String,
 }
 
@@ -42,7 +44,9 @@ impl App {
             screen: Screen::Parts,
             parts: "Loading...".to_owned(),
             stock: "Loading...".to_owned(),
-            status: "Press p for parts, s for stock, r to refresh, q to quit.".to_owned(),
+            boards: "Loading...".to_owned(),
+            status: "Press p for parts, s for stock, b for boards, r to refresh, q to quit."
+                .to_owned(),
         }
     }
 
@@ -57,6 +61,7 @@ impl App {
         let connection = open_database(&path)?;
         self.parts = catalog::list_parts(&connection)?;
         self.stock = inventory::stock(&connection, None)?;
+        self.boards = bom::list_boards(&connection)?;
         "Data refreshed.".clone_into(&mut self.status);
         Ok(())
     }
@@ -75,6 +80,11 @@ impl App {
             KeyCode::Char('s') => {
                 self.screen = Screen::Stock;
                 "Stock selected.".clone_into(&mut self.status);
+                false
+            }
+            KeyCode::Char('b') => {
+                self.screen = Screen::Boards;
+                "Boards selected.".clone_into(&mut self.status);
                 false
             }
             KeyCode::Char('r') => {
@@ -139,8 +149,9 @@ fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
     let selected = match app.screen {
         Screen::Parts => 0,
         Screen::Stock => 1,
+        Screen::Boards => 2,
     };
-    let tabs = Tabs::new(["Parts", "Stock"])
+    let tabs = Tabs::new(["Parts", "Stock", "Boards"])
         .select(selected)
         .highlight_style(
             Style::default()
@@ -153,10 +164,12 @@ fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
     let content = match app.screen {
         Screen::Parts => &app.parts,
         Screen::Stock => &app.stock,
+        Screen::Boards => &app.boards,
     };
     let title = match app.screen {
         Screen::Parts => "Catalog",
         Screen::Stock => "Stock balances",
+        Screen::Boards => "Boards and BOM revisions",
     };
     let body = Paragraph::new(content.as_str())
         .block(Block::default().borders(Borders::ALL).title(title))
@@ -180,6 +193,14 @@ fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
                 .add_modifier(Modifier::BOLD),
         ),
         Span::raw(" stock  "),
+        Span::styled(
+            " b ",
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw(" boards  "),
         Span::styled(
             " r ",
             Style::default()
@@ -217,6 +238,9 @@ mod tests {
 
         assert!(!app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE,)));
         assert_eq!(app.screen, Screen::Stock);
+
+        assert!(!app.handle_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE,)));
+        assert_eq!(app.screen, Screen::Boards);
 
         assert!(app.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE,)));
     }
