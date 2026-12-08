@@ -138,6 +138,38 @@ struct ApiStockMoveRequest {
 }
 
 #[derive(Debug, Deserialize)]
+struct ApiBomRequest {
+    board: String,
+    revision: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ApiBuildReserveRequest {
+    board: String,
+    revision: String,
+    quantity: f64,
+}
+
+#[derive(Debug, Deserialize)]
+struct ApiBuildConsumeRequest {
+    order_id: i64,
+    quantity: f64,
+}
+
+#[derive(Debug, Deserialize)]
+struct ApiBuildLossRequest {
+    order_id: i64,
+    part: String,
+    quantity: f64,
+    reason: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ApiBuildCancelRequest {
+    order_id: i64,
+}
+
+#[derive(Debug, Deserialize)]
 struct ReferenceForm {
     part: String,
     reference_type: String,
@@ -303,6 +335,13 @@ fn router(state: Arc<AppState>) -> Router {
         .route("/api/v1/stock/out", post(api_stock_out))
         .route("/api/v1/stock/move", post(api_stock_move))
         .route("/api/v1/reports/stock", get(api_stock_report))
+        .route("/api/v1/boms/check", get(api_bom_check))
+        .route("/api/v1/boms/report", get(api_bom_report))
+        .route("/api/v1/boms/purchase-lists", post(api_purchase_list))
+        .route("/api/v1/builds/reserve", post(api_build_reserve))
+        .route("/api/v1/builds/consume", post(api_build_consume))
+        .route("/api/v1/builds/loss", post(api_build_loss))
+        .route("/api/v1/builds/cancel", post(api_build_cancel))
         .route("/parts", get(parts))
         .route("/parts/add", post(add_part))
         .route("/export", post(export_data))
@@ -347,6 +386,7 @@ async fn api_health() -> Json<Value> {
     Json(json!({ "status": "ok", "service": "partnest", "api_version": "v1" }))
 }
 
+#[allow(clippy::too_many_lines)]
 async fn openapi() -> Json<Value> {
     Json(json!({
         "openapi": "3.0.3",
@@ -404,6 +444,46 @@ async fn openapi() -> Json<Value> {
             "/api/v1/reports/stock": {
                 "get": {
                     "responses": { "200": { "description": "Stock valuation report" } }
+                }
+            },
+            "/api/v1/boms/check": {
+                "get": {
+                    "responses": { "200": { "description": "BOM availability" } }
+                }
+            },
+            "/api/v1/boms/report": {
+                "get": {
+                    "responses": { "200": { "description": "BOM cost report" } }
+                }
+            },
+            "/api/v1/boms/purchase-lists": {
+                "post": {
+                    "requestBody": { "required": true },
+                    "responses": { "200": { "description": "Purchase list created" } }
+                }
+            },
+            "/api/v1/builds/reserve": {
+                "post": {
+                    "requestBody": { "required": true },
+                    "responses": { "200": { "description": "Build stock reserved" } }
+                }
+            },
+            "/api/v1/builds/consume": {
+                "post": {
+                    "requestBody": { "required": true },
+                    "responses": { "200": { "description": "Build stock consumed" } }
+                }
+            },
+            "/api/v1/builds/loss": {
+                "post": {
+                    "requestBody": { "required": true },
+                    "responses": { "200": { "description": "Build loss registered" } }
+                }
+            },
+            "/api/v1/builds/cancel": {
+                "post": {
+                    "requestBody": { "required": true },
+                    "responses": { "200": { "description": "Build cancelled" } }
                 }
             }
         }
@@ -580,6 +660,90 @@ async fn api_stock_report(State(state): State<Arc<AppState>>) -> Result<Json<Api
         total_available,
         total_value,
     }))
+}
+
+async fn api_bom_check(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<BomQuery>,
+) -> Result<Json<Value>> {
+    let connection = connection(&state)?;
+    let message = bom::check_bom(&connection, &query.board, &query.revision)?;
+    Ok(Json(json!({ "message": message })))
+}
+
+async fn api_bom_report(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<BomQuery>,
+) -> Result<Json<Value>> {
+    let connection = connection(&state)?;
+    let message = bom::report(&connection, &query.board, &query.revision)?;
+    Ok(Json(json!({ "report": message })))
+}
+
+async fn api_purchase_list(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<ApiBomRequest>,
+) -> Result<Json<Value>> {
+    let connection = connection(&state)?;
+    let message = bom::create_purchase_list(&connection, &request.board, &request.revision)?;
+    Ok(Json(json!({ "message": message })))
+}
+
+async fn api_build_reserve(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<ApiBuildReserveRequest>,
+) -> Result<Json<Value>> {
+    let connection = connection(&state)?;
+    let message = build::reserve(
+        &connection,
+        &build::BuildReserveInput {
+            board: request.board,
+            revision: request.revision,
+            quantity: request.quantity,
+        },
+    )?;
+    Ok(Json(json!({ "message": message })))
+}
+
+async fn api_build_consume(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<ApiBuildConsumeRequest>,
+) -> Result<Json<Value>> {
+    let connection = connection(&state)?;
+    let message = build::consume(
+        &connection,
+        &build::BuildConsumeInput {
+            order_id: request.order_id,
+            quantity: request.quantity,
+        },
+    )?;
+    Ok(Json(json!({ "message": message })))
+}
+
+async fn api_build_loss(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<ApiBuildLossRequest>,
+) -> Result<Json<Value>> {
+    let connection = connection(&state)?;
+    let message = build::loss(
+        &connection,
+        &build::BuildLossInput {
+            order_id: request.order_id,
+            part: request.part,
+            quantity: request.quantity,
+            reason: request.reason,
+        },
+    )?;
+    Ok(Json(json!({ "message": message })))
+}
+
+async fn api_build_cancel(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<ApiBuildCancelRequest>,
+) -> Result<Json<Value>> {
+    let connection = connection(&state)?;
+    let message = build::cancel(&connection, request.order_id)?;
+    Ok(Json(json!({ "message": message })))
 }
 
 async fn index(State(state): State<Arc<AppState>>) -> Html<String> {
