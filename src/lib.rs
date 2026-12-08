@@ -10,6 +10,7 @@ use std::{
 use rusqlite::{Connection, OpenFlags, params};
 
 mod bom;
+mod build;
 mod catalog;
 mod inventory;
 mod tui;
@@ -75,6 +76,10 @@ COMMANDS:
     bom import        Import a KiCad BOM
     bom check         Check BOM availability
     bom purchase-list Generate a purchase list
+    build plan        Check buildable quantity
+    build reserve     Reserve stock for a build
+    build consume     Consume stock for a build
+    build loss        Register assembly loss
     version          Show the application version
 ";
 
@@ -111,6 +116,10 @@ COMANDOS:
     bom import        Importa uma BOM do KiCad
     bom check         Verifica a disponibilidade da BOM
     bom purchase-list Gera uma lista de compras
+    build plan        Verifica a quantidade montável
+    build reserve     Reserva estoque para uma montagem
+    build consume     Consome estoque de uma montagem
+    build loss        Registra perda durante a montagem
     version          Exibe a versão da aplicação
 ";
 
@@ -202,6 +211,13 @@ enum Command {
         board: String,
         revision: String,
     },
+    BuildPlan {
+        board: String,
+        revision: String,
+    },
+    BuildReserve(build::BuildReserveInput),
+    BuildConsume(build::BuildConsumeInput),
+    BuildLoss(build::BuildLossInput),
 }
 
 /// Runs the command-line application with the provided arguments.
@@ -234,6 +250,12 @@ where
         Command::PurchaseList { board, revision } => {
             run_data_command(&options, Command::PurchaseList { board, revision })
         }
+        Command::BuildPlan { board, revision } => {
+            run_data_command(&options, Command::BuildPlan { board, revision })
+        }
+        Command::BuildReserve(input) => run_data_command(&options, Command::BuildReserve(input)),
+        Command::BuildConsume(input) => run_data_command(&options, Command::BuildConsume(input)),
+        Command::BuildLoss(input) => run_data_command(&options, Command::BuildLoss(input)),
         command => run_data_command(&options, command),
     }
 }
@@ -372,6 +394,11 @@ where
             }
             "bom" => {
                 let (subcommand, consumed) = parse_bom_command(&arguments[index + 1..])?;
+                command = Some(subcommand);
+                index += consumed + 1;
+            }
+            "build" => {
+                let (subcommand, consumed) = parse_build_command(&arguments[index + 1..])?;
                 command = Some(subcommand);
                 index += consumed + 1;
             }
@@ -886,6 +913,78 @@ fn parse_bom_command(arguments: &[String]) -> Result<(Command, usize)> {
     }
 }
 
+fn parse_build_command(arguments: &[String]) -> Result<(Command, usize)> {
+    let subcommand = arguments.first().map(String::as_str).ok_or_else(|| {
+        AppError::InvalidArguments("error: build requires a subcommand".to_owned())
+    })?;
+    let mut board = None;
+    let mut revision = None;
+    let mut order_id = None;
+    let mut quantity = None;
+    let mut part = None;
+    let mut reason = None;
+    parse_pairs(&arguments[1..], |option, value| match option {
+        "--board" => {
+            board = Some(value);
+            Ok(())
+        }
+        "--revision" => {
+            revision = Some(value);
+            Ok(())
+        }
+        "--order" => {
+            order_id = Some(value.parse::<i64>().map_err(|_| {
+                AppError::InvalidArguments("error: --order must be an integer".to_owned())
+            })?);
+            Ok(())
+        }
+        "--quantity" => {
+            quantity = Some(value.parse::<f64>().map_err(|_| {
+                AppError::InvalidArguments("error: --quantity must be a number".to_owned())
+            })?);
+            Ok(())
+        }
+        "--part" => {
+            part = Some(value);
+            Ok(())
+        }
+        "--reason" => {
+            reason = Some(value);
+            Ok(())
+        }
+        _ => Err(AppError::InvalidArguments(format!(
+            "error: unexpected build option '{option}'"
+        ))),
+    })?;
+    let command = match subcommand {
+        "plan" => Command::BuildPlan {
+            board: required_value(board, "--board")?,
+            revision: required_value(revision, "--revision")?,
+        },
+        "reserve" => Command::BuildReserve(build::BuildReserveInput {
+            board: required_value(board, "--board")?,
+            revision: required_value(revision, "--revision")?,
+            quantity: required_value(quantity, "--quantity")?,
+        }),
+        "consume" => Command::BuildConsume(build::BuildConsumeInput {
+            order_id: required_value(order_id, "--order")?,
+            quantity: required_value(quantity, "--quantity")?,
+        }),
+        "loss" => Command::BuildLoss(build::BuildLossInput {
+            order_id: required_value(order_id, "--order")?,
+            part: required_value(part, "--part")?,
+            quantity: required_value(quantity, "--quantity")?,
+            reason: required_value(reason, "--reason")?,
+        }),
+        _ => {
+            return Err(AppError::InvalidArguments(format!(
+                "error: unsupported build subcommand '{subcommand}'"
+            )));
+        }
+    };
+    Ok((command, arguments.len()))
+}
+
 fn parse_single_identifier(arguments: &[String], option: &str) -> Result<String> {
     if arguments.len() == 2 && arguments[0] == option {
         return Ok(arguments[1].clone());
@@ -1019,6 +1118,10 @@ fn run_data_command(options: &Options, command: Command) -> Result<String> {
         Command::PurchaseList { board, revision } => {
             bom::create_purchase_list(&connection, &board, &revision)
         }
+        Command::BuildPlan { board, revision } => build::plan(&connection, &board, &revision),
+        Command::BuildReserve(input) => build::reserve(&connection, &input),
+        Command::BuildConsume(input) => build::consume(&connection, &input),
+        Command::BuildLoss(input) => build::loss(&connection, &input),
         _ => Err(AppError::InvalidArguments(
             "unsupported catalog command".to_owned(),
         )),
@@ -1096,6 +1199,16 @@ fn apply_migrations(connection: &Connection) -> Result<()> {
             .execute(
                 "INSERT INTO _partnest_migrations (version, name) VALUES (?1, ?2)",
                 params![4, "bom"],
+            )
+            .map_err(operation_error)?;
+    }
+
+    if !migration_applied(connection, 5)? {
+        build::apply_migration(connection)?;
+        connection
+            .execute(
+                "INSERT INTO _partnest_migrations (version, name) VALUES (?1, ?2)",
+                params![5, "build"],
             )
             .map_err(operation_error)?;
     }
@@ -1221,7 +1334,7 @@ mod tests {
                 row.get(0)
             })
             .expect("migration count should be available");
-        assert_eq!(migration_count, 4);
+        assert_eq!(migration_count, 5);
 
         fs::remove_dir_all(data_dir).expect("temporary directory should be removed");
     }

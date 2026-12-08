@@ -11,7 +11,7 @@ use serde::Deserialize;
 use tokio::runtime::Builder;
 
 use crate::{
-    AppError, Language, Result, apply_migrations, bom, catalog, database_path, inventory,
+    AppError, Language, Result, apply_migrations, bom, build, catalog, database_path, inventory,
     open_database,
 };
 
@@ -91,6 +91,33 @@ struct BomQuery {
     revision: String,
 }
 
+#[derive(Debug, Deserialize)]
+struct BuildPlanQuery {
+    board: String,
+    revision: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct BuildReserveForm {
+    board: String,
+    revision: String,
+    quantity: f64,
+}
+
+#[derive(Debug, Deserialize)]
+struct BuildConsumeForm {
+    order_id: i64,
+    quantity: f64,
+}
+
+#[derive(Debug, Deserialize)]
+struct BuildLossForm {
+    order_id: i64,
+    part: String,
+    quantity: f64,
+    reason: String,
+}
+
 pub(crate) fn serve(
     data_dir: PathBuf,
     language: Language,
@@ -139,6 +166,10 @@ fn router(state: Arc<AppState>) -> Router {
         .route("/bom/import", post(import_bom))
         .route("/bom/check", get(check_bom))
         .route("/bom/purchase-list", post(purchase_list))
+        .route("/build/plan", get(build_plan))
+        .route("/build/reserve", post(build_reserve))
+        .route("/build/consume", post(build_consume))
+        .route("/build/loss", post(build_loss))
         .with_state(state)
 }
 
@@ -311,6 +342,7 @@ async fn stock_move(
     )))
 }
 
+#[allow(clippy::too_many_lines)]
 async fn boards(State(state): State<Arc<AppState>>) -> ResultHtml {
     let connection = connection(&state)?;
     let rows = bom::list_boards(&connection)?;
@@ -343,6 +375,33 @@ async fn boards(State(state): State<Arc<AppState>>) -> ResultHtml {
                <input name=\"board\" placeholder=\"{}\" required>
                <input name=\"revision\" placeholder=\"{}\" required>
                <button type=\"submit\">{}</button>
+             </form>
+             <h2>{}</h2>
+             <form method=\"get\" action=\"/build/plan\">
+               <input name=\"board\" placeholder=\"{}\" required>
+               <input name=\"revision\" placeholder=\"{}\" required>
+               <button type=\"submit\">{}</button>
+             </form>
+             <h2>{}</h2>
+             <form method=\"post\" action=\"/build/reserve\">
+               <input name=\"board\" placeholder=\"{}\" required>
+               <input name=\"revision\" placeholder=\"{}\" required>
+               <input name=\"quantity\" type=\"number\" step=\"any\" min=\"0\" placeholder=\"{}\" required>
+               <button type=\"submit\">{}</button>
+             </form>
+             <h2>{}</h2>
+             <form method=\"post\" action=\"/build/consume\">
+               <input name=\"order_id\" type=\"number\" min=\"1\" placeholder=\"{}\" required>
+               <input name=\"quantity\" type=\"number\" step=\"any\" min=\"0\" placeholder=\"{}\" required>
+               <button type=\"submit\">{}</button>
+             </form>
+             <h2>{}</h2>
+             <form method=\"post\" action=\"/build/loss\">
+               <input name=\"order_id\" type=\"number\" min=\"1\" placeholder=\"{}\" required>
+               <input name=\"part\" placeholder=\"{}\" required>
+               <input name=\"quantity\" type=\"number\" step=\"any\" min=\"0\" placeholder=\"{}\" required>
+               <input name=\"reason\" placeholder=\"{}\" required>
+               <button type=\"submit\">{}</button>
              </form>",
             if pt { "Início" } else { "Home" },
             escape_html(&rows),
@@ -371,6 +430,25 @@ async fn boards(State(state): State<Arc<AppState>>) -> ResultHtml {
             if pt { "Placa" } else { "Board" },
             if pt { "Revisão" } else { "Revision" },
             if pt { "Verificar" } else { "Check" },
+            if pt { "Planejar montagem" } else { "Plan build" },
+            if pt { "Placa" } else { "Board" },
+            if pt { "Revisão" } else { "Revision" },
+            if pt { "Verificar" } else { "Check" },
+            if pt { "Reservar estoque" } else { "Reserve stock" },
+            if pt { "Placa" } else { "Board" },
+            if pt { "Revisão" } else { "Revision" },
+            if pt { "Quantidade" } else { "Quantity" },
+            if pt { "Reservar" } else { "Reserve" },
+            if pt { "Consumir montagem" } else { "Consume build" },
+            if pt { "ID da ordem" } else { "Order ID" },
+            if pt { "Quantidade de placas" } else { "Board quantity" },
+            if pt { "Consumir" } else { "Consume" },
+            if pt { "Registrar perda" } else { "Register loss" },
+            if pt { "ID da ordem" } else { "Order ID" },
+            if pt { "Componente" } else { "Part" },
+            if pt { "Quantidade" } else { "Quantity" },
+            if pt { "Motivo" } else { "Reason" },
+            if pt { "Registrar" } else { "Register" },
         ),
     )))
 }
@@ -458,6 +536,92 @@ async fn purchase_list(
 ) -> ResultHtml {
     let connection = connection(&state)?;
     let result = bom::create_purchase_list(&connection, &form.board, &form.revision)?;
+    Ok(Html(page(
+        &state,
+        "PartNest",
+        &format!(
+            "<p>{}</p><p><a href=\"/boards\">Back to boards</a></p>",
+            escape_html(&result)
+        ),
+    )))
+}
+
+async fn build_plan(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<BuildPlanQuery>,
+) -> ResultHtml {
+    let connection = connection(&state)?;
+    let result = build::plan(&connection, &query.board, &query.revision)?;
+    Ok(Html(page(
+        &state,
+        "Build plan",
+        &format!(
+            "<p>{}</p><pre>{}</pre>",
+            escape_html("Back to boards"),
+            escape_html(&result)
+        ),
+    )))
+}
+
+async fn build_reserve(
+    State(state): State<Arc<AppState>>,
+    Form(form): Form<BuildReserveForm>,
+) -> ResultHtml {
+    let connection = connection(&state)?;
+    let result = build::reserve(
+        &connection,
+        &build::BuildReserveInput {
+            board: form.board,
+            revision: form.revision,
+            quantity: form.quantity,
+        },
+    )?;
+    Ok(Html(page(
+        &state,
+        "PartNest",
+        &format!(
+            "<p>{}</p><p><a href=\"/boards\">Back to boards</a></p>",
+            escape_html(&result)
+        ),
+    )))
+}
+
+async fn build_consume(
+    State(state): State<Arc<AppState>>,
+    Form(form): Form<BuildConsumeForm>,
+) -> ResultHtml {
+    let connection = connection(&state)?;
+    let result = build::consume(
+        &connection,
+        &build::BuildConsumeInput {
+            order_id: form.order_id,
+            quantity: form.quantity,
+        },
+    )?;
+    Ok(Html(page(
+        &state,
+        "PartNest",
+        &format!(
+            "<p>{}</p><p><a href=\"/boards\">Back to boards</a></p>",
+            escape_html(&result)
+        ),
+    )))
+}
+
+async fn build_loss(
+    State(state): State<Arc<AppState>>,
+    Form(form): Form<BuildLossForm>,
+) -> ResultHtml {
+    let connection = connection(&state)?;
+    let result = build::loss(
+        &connection,
+        &build::BuildLossInput {
+            order_id: form.order_id,
+            part: form.part,
+            quantity: form.quantity,
+            reason: form.reason,
+        },
+    )?;
     Ok(Html(page(
         &state,
         "PartNest",

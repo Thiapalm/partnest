@@ -1,0 +1,489 @@
+use rusqlite::{Connection, OptionalExtension, params};
+
+use crate::{AppError, Result, inventory};
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct BuildReserveInput {
+    pub(crate) board: String,
+    pub(crate) revision: String,
+    pub(crate) quantity: f64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct BuildConsumeInput {
+    pub(crate) order_id: i64,
+    pub(crate) quantity: f64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct BuildLossInput {
+    pub(crate) order_id: i64,
+    pub(crate) part: String,
+    pub(crate) quantity: f64,
+    pub(crate) reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct Requirement {
+    part_id: i64,
+    identifier: String,
+    installed: f64,
+    expected_loss: f64,
+}
+
+pub(crate) fn apply_migration(connection: &Connection) -> Result<()> {
+    connection
+        .execute_batch(
+            "
+            CREATE TABLE IF NOT EXISTS build_orders (
+                id INTEGER PRIMARY KEY,
+                revision_id INTEGER NOT NULL REFERENCES board_revisions(id),
+                quantity_planned REAL NOT NULL CHECK(quantity_planned > 0),
+                quantity_consumed REAL NOT NULL DEFAULT 0 CHECK(quantity_consumed >= 0),
+                status TEXT NOT NULL DEFAULT 'planned',
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+
+            CREATE TABLE IF NOT EXISTS build_reservations (
+                id INTEGER PRIMARY KEY,
+                build_order_id INTEGER NOT NULL REFERENCES build_orders(id) ON DELETE CASCADE,
+                part_id INTEGER NOT NULL REFERENCES parts(id),
+                location_id INTEGER NOT NULL REFERENCES locations(id),
+                quantity_reserved REAL NOT NULL CHECK(quantity_reserved > 0),
+                quantity_consumed REAL NOT NULL DEFAULT 0 CHECK(quantity_consumed >= 0),
+                quantity_released REAL NOT NULL DEFAULT 0 CHECK(quantity_released >= 0)
+            );
+
+            CREATE TABLE IF NOT EXISTS build_consumptions (
+                id INTEGER PRIMARY KEY,
+                build_order_id INTEGER NOT NULL REFERENCES build_orders(id) ON DELETE CASCADE,
+                part_id INTEGER NOT NULL REFERENCES parts(id),
+                quantity_installed REAL NOT NULL DEFAULT 0 CHECK(quantity_installed >= 0),
+                quantity_lost REAL NOT NULL DEFAULT 0 CHECK(quantity_lost >= 0),
+                loss_reason TEXT,
+                note TEXT,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_build_reservations_order
+                ON build_reservations(build_order_id, part_id);
+            CREATE INDEX IF NOT EXISTS idx_build_consumptions_order
+                ON build_consumptions(build_order_id, part_id);
+            ",
+        )
+        .map_err(operation_error)
+}
+
+pub(crate) fn plan(connection: &Connection, board: &str, revision: &str) -> Result<String> {
+    let revision_id = find_revision_id(connection, board, revision)?;
+    let requirements = requirements(connection, revision_id)?;
+    let mut buildable = f64::INFINITY;
+    for requirement in requirements {
+        let needed = requirement.installed + requirement.expected_loss;
+        if needed <= 0.0 {
+            continue;
+        }
+        let available: f64 = connection
+            .query_row(
+                "SELECT COALESCE(SUM(quantity_available), 0)
+                 FROM stock_balances WHERE part_id = ?1",
+                params![requirement.part_id],
+                |row| row.get(0),
+            )
+            .map_err(operation_error)?;
+        buildable = buildable.min((available / needed).floor());
+    }
+    if buildable.is_infinite() {
+        buildable = 0.0;
+    }
+    Ok(format!(
+        "board={board}\trevision={revision}\tbuildable={buildable:.0}"
+    ))
+}
+
+pub(crate) fn reserve(connection: &Connection, input: &BuildReserveInput) -> Result<String> {
+    inventory::validate_quantity(input.quantity)?;
+    let transaction = connection
+        .unchecked_transaction()
+        .map_err(operation_error)?;
+    let revision_id = find_revision_id(&transaction, &input.board, &input.revision)?;
+    let requirements = requirements(&transaction, revision_id)?;
+    for requirement in &requirements {
+        let needed = (requirement.installed + requirement.expected_loss) * input.quantity;
+        let available: f64 = transaction
+            .query_row(
+                "SELECT COALESCE(SUM(quantity_available), 0)
+                 FROM stock_balances WHERE part_id = ?1",
+                params![requirement.part_id],
+                |row| row.get(0),
+            )
+            .map_err(operation_error)?;
+        if available + f64::EPSILON < needed {
+            return Err(AppError::Operation(format!(
+                "insufficient stock for {}: requested {needed:.3}, available {available:.3}",
+                requirement.identifier
+            )));
+        }
+    }
+    let order_id = transaction
+        .query_row(
+            "INSERT INTO build_orders (revision_id, quantity_planned, status)
+             VALUES (?1, ?2, 'reserved') RETURNING id",
+            params![revision_id, input.quantity],
+            |row| row.get::<_, i64>(0),
+        )
+        .map_err(operation_error)?;
+    for requirement in requirements {
+        let mut remaining = (requirement.installed + requirement.expected_loss) * input.quantity;
+        let mut statement = transaction
+            .prepare(
+                "SELECT part_id, location_id, quantity_available
+                 FROM stock_balances
+                 WHERE part_id = ?1 AND quantity_available > 0
+                 ORDER BY location_id",
+            )
+            .map_err(operation_error)?;
+        let balances = statement
+            .query_map(params![requirement.part_id], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, f64>(2)?,
+                ))
+            })
+            .map_err(operation_error)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(operation_error)?;
+        for (part_id, location_id, available) in balances {
+            if remaining <= f64::EPSILON {
+                break;
+            }
+            let reserved = remaining.min(available);
+            transaction
+                .execute(
+                    "UPDATE stock_balances
+                     SET quantity_reserved = quantity_reserved + ?1,
+                         quantity_available = quantity_available - ?1,
+                         updated_at = CURRENT_TIMESTAMP
+                     WHERE part_id = ?2 AND location_id = ?3",
+                    params![reserved, part_id, location_id],
+                )
+                .map_err(operation_error)?;
+            transaction
+                .execute(
+                    "INSERT INTO build_reservations
+                        (build_order_id, part_id, location_id, quantity_reserved)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![order_id, part_id, location_id, reserved],
+                )
+                .map_err(operation_error)?;
+            remaining -= reserved;
+        }
+    }
+    transaction.commit().map_err(operation_error)?;
+    Ok(format!(
+        "Reserved build order {order_id} for {:.3} board(s)",
+        input.quantity
+    ))
+}
+
+pub(crate) fn consume(connection: &Connection, input: &BuildConsumeInput) -> Result<String> {
+    inventory::validate_quantity(input.quantity)?;
+    let transaction = connection
+        .unchecked_transaction()
+        .map_err(operation_error)?;
+    let (revision_id, planned, consumed): (i64, f64, f64) = transaction
+        .query_row(
+            "SELECT revision_id, quantity_planned, quantity_consumed
+             FROM build_orders WHERE id = ?1 AND status IN ('reserved', 'in_progress')",
+            params![input.order_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+        .map_err(operation_error)?
+        .ok_or_else(|| AppError::Operation("build order is not available".to_owned()))?;
+    if consumed + input.quantity > planned + f64::EPSILON {
+        return Err(AppError::Operation(
+            "consumption exceeds planned build quantity".to_owned(),
+        ));
+    }
+    let requirements = requirements(&transaction, revision_id)?;
+    for requirement in requirements {
+        let total = (requirement.installed + requirement.expected_loss) * input.quantity;
+        consume_reserved(&transaction, input.order_id, requirement.part_id, total)?;
+        transaction
+            .execute(
+                "INSERT INTO build_consumptions
+                    (build_order_id, part_id, quantity_installed, quantity_lost, loss_reason)
+                 VALUES (?1, ?2, ?3, ?4, 'expected-loss')",
+                params![
+                    input.order_id,
+                    requirement.part_id,
+                    requirement.installed * input.quantity,
+                    requirement.expected_loss * input.quantity
+                ],
+            )
+            .map_err(operation_error)?;
+    }
+    let new_consumed = consumed + input.quantity;
+    let status = if new_consumed + f64::EPSILON >= planned {
+        "completed"
+    } else {
+        "in_progress"
+    };
+    transaction
+        .execute(
+            "UPDATE build_orders SET quantity_consumed = ?1, status = ?2 WHERE id = ?3",
+            params![new_consumed, status, input.order_id],
+        )
+        .map_err(operation_error)?;
+    transaction.commit().map_err(operation_error)?;
+    Ok(format!(
+        "Consumed {:.3} board(s) from build order {}",
+        input.quantity, input.order_id
+    ))
+}
+
+pub(crate) fn loss(connection: &Connection, input: &BuildLossInput) -> Result<String> {
+    inventory::validate_quantity(input.quantity)?;
+    let transaction = connection
+        .unchecked_transaction()
+        .map_err(operation_error)?;
+    let part_id = crate::catalog::find_part_id(&transaction, &input.part)?;
+    consume_reserved(&transaction, input.order_id, part_id, input.quantity)?;
+    transaction
+        .execute(
+            "INSERT INTO build_consumptions
+                (build_order_id, part_id, quantity_lost, loss_reason)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![input.order_id, part_id, input.quantity, input.reason],
+        )
+        .map_err(operation_error)?;
+    transaction.commit().map_err(operation_error)?;
+    Ok(format!(
+        "Registered {:.3} lost unit(s) for build order {}",
+        input.quantity, input.order_id
+    ))
+}
+
+fn consume_reserved(
+    connection: &Connection,
+    order_id: i64,
+    part_id: i64,
+    mut quantity: f64,
+) -> Result<()> {
+    let mut statement = connection
+        .prepare(
+            "SELECT id, location_id, quantity_reserved, quantity_consumed, quantity_released
+             FROM build_reservations
+             WHERE build_order_id = ?1 AND part_id = ?2
+             ORDER BY id",
+        )
+        .map_err(operation_error)?;
+    let reservations = statement
+        .query_map(params![order_id, part_id], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, f64>(2)?,
+                row.get::<_, f64>(3)?,
+                row.get::<_, f64>(4)?,
+            ))
+        })
+        .map_err(operation_error)?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(operation_error)?;
+    for (reservation_id, location_id, reserved, consumed, released) in reservations {
+        if quantity <= f64::EPSILON {
+            break;
+        }
+        let remaining = reserved - consumed - released;
+        let used = quantity.min(remaining);
+        if used <= f64::EPSILON {
+            continue;
+        }
+        inventory::consume_lots(connection, part_id, location_id, used)?;
+        connection
+            .execute(
+                "UPDATE stock_balances
+                 SET quantity_on_hand = quantity_on_hand - ?1,
+                     quantity_reserved = quantity_reserved - ?1,
+                     updated_at = CURRENT_TIMESTAMP
+                 WHERE part_id = ?2 AND location_id = ?3",
+                params![used, part_id, location_id],
+            )
+            .map_err(operation_error)?;
+        connection
+            .execute(
+                "UPDATE build_reservations
+                 SET quantity_consumed = quantity_consumed + ?1 WHERE id = ?2",
+                params![used, reservation_id],
+            )
+            .map_err(operation_error)?;
+        connection
+            .execute(
+                "INSERT INTO stock_movements
+                    (part_id, source_location_id, quantity, movement_type, reason)
+                 VALUES (?1, ?2, ?3, 'build-consumption', ?4)",
+                params![
+                    part_id,
+                    location_id,
+                    used,
+                    format!("build-order:{order_id}")
+                ],
+            )
+            .map_err(operation_error)?;
+        quantity -= used;
+    }
+    if quantity > f64::EPSILON {
+        return Err(AppError::Operation(
+            "build order does not have enough reserved stock".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn requirements(connection: &Connection, revision_id: i64) -> Result<Vec<Requirement>> {
+    let mut statement = connection
+        .prepare(
+            "SELECT part_id, MIN(identifier),
+                    SUM(CASE WHEN dnp = 0 THEN quantity ELSE 0 END),
+                    SUM(CASE WHEN dnp = 0 THEN expected_loss ELSE 0 END)
+             FROM bom_lines
+             WHERE revision_id = ?1 AND part_id IS NOT NULL
+             GROUP BY part_id",
+        )
+        .map_err(operation_error)?;
+    let rows = statement
+        .query_map(params![revision_id], |row| {
+            Ok(Requirement {
+                part_id: row.get(0)?,
+                identifier: row.get(1)?,
+                installed: row.get(2)?,
+                expected_loss: row.get(3)?,
+            })
+        })
+        .map_err(operation_error)?;
+    rows.map(|row| row.map_err(operation_error))
+        .collect::<Result<Vec<_>>>()
+}
+
+fn find_revision_id(connection: &Connection, board: &str, revision: &str) -> Result<i64> {
+    connection
+        .query_row(
+            "SELECT br.id FROM board_revisions br
+             JOIN boards b ON b.id = br.board_id
+             WHERE b.name = ?1 AND br.name = ?2",
+            params![board, revision],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(operation_error)?
+        .ok_or_else(|| AppError::Operation(format!("revision not found: {board} {revision}")))
+}
+
+fn operation_error(error: impl std::fmt::Display) -> AppError {
+    AppError::Operation(error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use rusqlite::Connection;
+
+    use super::{BuildConsumeInput, BuildReserveInput, apply_migration, consume, plan, reserve};
+    use crate::{
+        bom::{
+            BoardInput, BomImportInput, apply_migration as apply_bom_migration, create_board,
+            import_bom,
+        },
+        catalog::{PartInput, add_part, apply_migration as apply_catalog_migration},
+        inventory::{StockInInput, apply_migration as apply_inventory_migration, stock_in},
+    };
+
+    fn connection() -> Connection {
+        let connection = Connection::open_in_memory().expect("database should open");
+        apply_catalog_migration(&connection).expect("catalog schema should exist");
+        apply_inventory_migration(&connection).expect("inventory schema should exist");
+        apply_bom_migration(&connection).expect("BOM schema should exist");
+        apply_migration(&connection).expect("build schema should exist");
+        add_part(
+            &connection,
+            &PartInput {
+                part_number: "PART-1".to_owned(),
+                company_part_number: "CMP-1".to_owned(),
+                manufacturer: "TI".to_owned(),
+                manufacturer_part_number: "LM7805".to_owned(),
+                description: "Regulator".to_owned(),
+                category: None,
+                value: None,
+                unit: None,
+                footprint: None,
+                symbol: None,
+            },
+        )
+        .expect("part should exist");
+        create_board(
+            &connection,
+            &BoardInput {
+                name: "controller".to_owned(),
+                description: None,
+            },
+        )
+        .expect("board should exist");
+        let path = std::env::temp_dir().join("partnest-build-test.csv");
+        std::fs::write(&path, "Reference,Quantity,MPN\nU1,1,LM7805\n").expect("fixture");
+        import_bom(
+            &connection,
+            &BomImportInput {
+                board: "controller".to_owned(),
+                revision: "A".to_owned(),
+                file: path.clone(),
+            },
+        )
+        .expect("BOM should import");
+        std::fs::remove_file(path).expect("fixture should be removed");
+        stock_in(
+            &connection,
+            &StockInInput {
+                part_identifier: "LM7805".to_owned(),
+                quantity: 3.0,
+                location: "Drawer".to_owned(),
+                lot: None,
+                unit_cost: None,
+                source: "test".to_owned(),
+            },
+        )
+        .expect("stock should exist");
+        connection
+    }
+
+    #[test]
+    fn reserves_and_consumes_build() {
+        let connection = connection();
+        assert!(
+            plan(&connection, "controller", "A")
+                .expect("plan should work")
+                .contains("buildable=3")
+        );
+        let message = reserve(
+            &connection,
+            &BuildReserveInput {
+                board: "controller".to_owned(),
+                revision: "A".to_owned(),
+                quantity: 2.0,
+            },
+        )
+        .expect("reserve should work");
+        assert!(message.contains("order 1"));
+        consume(
+            &connection,
+            &BuildConsumeInput {
+                order_id: 1,
+                quantity: 1.0,
+            },
+        )
+        .expect("consume should work");
+        let stock = crate::inventory::stock(&connection, None).expect("stock should work");
+        assert!(stock.contains("\t2.000\t1.000\t1.000"));
+    }
+}

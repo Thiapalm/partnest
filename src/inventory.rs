@@ -267,7 +267,7 @@ pub(crate) fn history(connection: &Connection, part_identifier: &str) -> Result<
     }
 }
 
-fn validate_quantity(quantity: f64) -> Result<()> {
+pub(crate) fn validate_quantity(quantity: f64) -> Result<()> {
     if quantity.is_finite() && quantity > 0.0 {
         Ok(())
     } else {
@@ -277,7 +277,7 @@ fn validate_quantity(quantity: f64) -> Result<()> {
     }
 }
 
-fn find_location(connection: &Connection, name: &str) -> Result<i64> {
+pub(crate) fn find_location(connection: &Connection, name: &str) -> Result<i64> {
     connection
         .query_row(
             "SELECT id FROM locations WHERE name = ?1",
@@ -323,7 +323,7 @@ fn ensure_available(
     Ok(())
 }
 
-fn consume_lots(
+pub(crate) fn consume_lots(
     connection: &Connection,
     part_id: i64,
     location_id: i64,
@@ -423,7 +423,7 @@ fn transfer_lots(
     Ok(())
 }
 
-fn upsert_balance(
+pub(crate) fn upsert_balance(
     connection: &Connection,
     part_id: i64,
     location_id: i64,
