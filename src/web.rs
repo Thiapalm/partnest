@@ -778,6 +778,26 @@ fn dashboard_metrics(connection: &rusqlite::Connection) -> Result<(i64, i64, i64
     Ok((parts, stock, purchases, builds))
 }
 
+fn text_table(raw: &str, headers: &[&str], empty_message: &str) -> String {
+    if raw.trim().is_empty() || raw.starts_with("No ") {
+        return format!("<div class=\"empty\">{}</div>", escape_html(empty_message));
+    }
+    let mut html = String::from("<div class=\"table-wrap\"><table><thead><tr>");
+    for header in headers {
+        let _ = write!(html, "<th>{}</th>", escape_html(header));
+    }
+    html.push_str("</tr></thead><tbody>");
+    for row in raw.lines() {
+        html.push_str("<tr>");
+        for cell in row.split('\t') {
+            let _ = write!(html, "<td>{}</td>", escape_html(cell));
+        }
+        html.push_str("</tr>");
+    }
+    html.push_str("</tbody></table></div>");
+    html
+}
+
 #[allow(clippy::too_many_lines)]
 async fn index(State(state): State<Arc<AppState>>) -> ResultHtml {
     let pt = matches!(state.language, Language::PortugueseBrazil);
@@ -911,15 +931,39 @@ async fn index(State(state): State<Arc<AppState>>) -> ResultHtml {
 async fn parts(State(state): State<Arc<AppState>>) -> ResultHtml {
     let connection = connection(&state)?;
     let rows = catalog::list_parts(&connection)?;
+    let table = text_table(
+        &rows,
+        &[
+            "Part number",
+            "Company code",
+            "Manufacturer",
+            "Manufacturer code",
+            "Description",
+        ],
+        if matches!(state.language, Language::PortugueseBrazil) {
+            "Nenhum componente cadastrado."
+        } else {
+            "No components found."
+        },
+    );
+    let part_options = part_options(&connection)?;
     let pt = matches!(state.language, Language::PortugueseBrazil);
     Ok(Html(page(
         &state,
         if pt { "Componentes" } else { "Parts" },
         &format!(
-            "<p><a href=\"/\">{}</a></p><pre>{}</pre>
+            "<div class=\"toolbar\"><p>{}</p><a class=\"button\" href=\"/#new-part\">+ {}</a></div>
+             {}
+             <h2 id=\"actions\">{}</h2>
+             <div class=\"toolbar\">
+               <a class=\"button secondary\" href=\"#reference\">{}</a>
+               <a class=\"button secondary\" href=\"#alias\">{}</a>
+               <a class=\"button secondary\" href=\"#parameter\">{}</a>
+               <a class=\"button secondary\" href=\"#tag\">{}</a>
+             </div>
              <h2>{}</h2>
-             <form method=\"post\" action=\"/references/add\">
-               <input name=\"part\" placeholder=\"Part number\" required>
+             <form id=\"reference\" method=\"post\" action=\"/references/add\">
+               <label>{}<select name=\"part\" required><option value=\"\">—</option>{}</select></label>
                <input name=\"reference_type\" placeholder=\"Type\" required>
                <input name=\"title\" placeholder=\"Title\" required>
                <input name=\"url\" placeholder=\"URL\">
@@ -949,13 +993,21 @@ async fn parts(State(state): State<Arc<AppState>>) -> ResultHtml {
                <input name=\"tag\" placeholder=\"Tag\" required>
                <button type=\"submit\">{}</button>
              </form>",
-            if pt { "Início" } else { "Home" },
-            escape_html(&rows),
+            if pt { "Catálogo de componentes" } else { "Component catalog" },
+            if pt { "Novo componente" } else { "New component" },
+            table,
+            if pt { "Ações do catálogo" } else { "Catalog actions" },
+            if pt { "Referência" } else { "Reference" },
+            "Alias",
+            if pt { "Parâmetro" } else { "Parameter" },
+            "Tag",
             if pt {
                 "Adicionar referência"
             } else {
                 "Add reference"
             },
+            if pt { "Componente" } else { "Component" },
+            part_options,
             if pt {
                 "Salvar referência"
             } else {
@@ -1129,6 +1181,15 @@ async fn add_tag(State(state): State<Arc<AppState>>, Form(form): Form<TagForm>) 
 async fn stock(State(state): State<Arc<AppState>>, Query(query): Query<StockQuery>) -> ResultHtml {
     let connection = connection(&state)?;
     let rows = inventory::stock(&connection, query.search.as_deref())?;
+    let table = text_table(
+        &rows,
+        &["Component", "Location", "On hand", "Reserved", "Available"],
+        if matches!(state.language, Language::PortugueseBrazil) {
+            "Nenhum saldo encontrado para este filtro."
+        } else {
+            "No stock found for this filter."
+        },
+    );
     let parts = part_options(&connection)?;
     let locations = location_options(&connection)?;
     let pt = matches!(state.language, Language::PortugueseBrazil);
@@ -1139,7 +1200,7 @@ async fn stock(State(state): State<Arc<AppState>>, Query(query): Query<StockQuer
             "<div class=\"toolbar\"><p>{}</p><form class=\"inline\" method=\"get\" action=\"/stock\">
                <input name=\"search\" placeholder=\"{}\" value=\"{}\"><button type=\"submit\">{}</button>
              </form></div>
-             <div class=\"card\"><pre>{}</pre>
+             <div class=\"toolbar\"><div>{}</div>
                <form class=\"inline\" method=\"get\" action=\"/stock/reconcile\"><button type=\"submit\">{}</button></form>
              </div>
              <div class=\"grid\">
@@ -1160,7 +1221,7 @@ async fn stock(State(state): State<Arc<AppState>>, Query(query): Query<StockQuer
             if pt { "Pesquisar componente..." } else { "Search component..." },
             escape_html(query.search.as_deref().unwrap_or("")),
             if pt { "Pesquisar" } else { "Search" },
-            escape_html(&rows),
+            table,
             if pt { "Conferir saldos" } else { "Reconcile balances" },
             if pt { "Entrada de estoque" } else { "Stock receipt" },
             select_field("part", if pt { "Componente" } else { "Component" }, &parts, true),
@@ -1323,6 +1384,15 @@ async fn reconcile_stock(State(state): State<Arc<AppState>>) -> ResultHtml {
 async fn boards(State(state): State<Arc<AppState>>) -> ResultHtml {
     let connection = connection(&state)?;
     let rows = bom::list_boards(&connection)?;
+    let table = text_table(
+        &rows,
+        &["Board", "Revision"],
+        if matches!(state.language, Language::PortugueseBrazil) {
+            "Nenhuma placa cadastrada."
+        } else {
+            "No boards found."
+        },
+    );
     let boards = board_options(&connection)?;
     let revisions = revision_options(&connection)?;
     let parts = part_options(&connection)?;
@@ -1422,7 +1492,7 @@ async fn boards(State(state): State<Arc<AppState>>) -> ResultHtml {
              </form></section></div>",
             if pt { "Fluxos de placas, BOMs, compras e montagens" } else { "Boards, BOMs, purchasing and builds" },
             if pt { "Voltar ao painel" } else { "Back to dashboard" },
-            escape_html(&rows),
+            table,
             if pt { "Adicionar placa" } else { "Add board" },
             if pt { "Nome da placa" } else { "Board name" },
             if pt { "Descrição" } else { "Description" },
@@ -2147,6 +2217,12 @@ fn page(state: &AppState, title: &str, body: &str) -> String {
           button {{ width: auto; min-width: 110px; color: white; background: var(--primary);
                     border-color: var(--primary); cursor: pointer; font-weight: 750; }}
           button:hover {{ background: var(--primary-strong); }}
+          .button {{ display: inline-flex; align-items: center; justify-content: center; width: auto;
+                     min-width: 110px; padding: 10px 12px; border: 1px solid var(--primary);
+                     border-radius: 10px; color: white; background: var(--primary);
+                     text-decoration: none; font-weight: 750; }}
+          .button.secondary {{ color: var(--text); border-color: var(--border); background: var(--surface); }}
+          .button.secondary:hover {{ background: var(--surface-alt); }}
           .muted {{ color: var(--muted); }}
           pre {{ overflow: auto; max-height: 480px; padding: 16px; border: 1px solid var(--border); border-radius: 13px;
                  color: var(--text); background: var(--surface-alt); white-space: pre-wrap; }}
