@@ -35,6 +35,7 @@ struct App {
     stock: String,
     boards: String,
     status: String,
+    command_line: Option<String>,
 }
 
 impl App {
@@ -47,6 +48,7 @@ impl App {
             boards: "Loading...".to_owned(),
             status: "Press p for parts, s for stock, b for boards, r to refresh, q to quit."
                 .to_owned(),
+            command_line: None,
         }
     }
 
@@ -70,8 +72,15 @@ impl App {
         if key.kind != KeyEventKind::Press {
             return false;
         }
+        if self.command_line.is_some() {
+            return self.handle_command_key(key);
+        }
         match key.code {
             KeyCode::Char('q') | KeyCode::Esc => true,
+            KeyCode::Char(':') => {
+                self.command_line = Some(String::new());
+                false
+            }
             KeyCode::Char('p') => {
                 self.screen = Screen::Parts;
                 "Parts selected.".clone_into(&mut self.status);
@@ -94,6 +103,61 @@ impl App {
                 false
             }
             _ => false,
+        }
+    }
+
+    fn handle_command_key(&mut self, key: KeyEvent) -> bool {
+        match key.code {
+            KeyCode::Esc => self.command_line = None,
+            KeyCode::Char(character) => {
+                if let Some(command) = &mut self.command_line {
+                    command.push(character);
+                }
+            }
+            KeyCode::Backspace => {
+                if let Some(command) = &mut self.command_line {
+                    command.pop();
+                }
+            }
+            KeyCode::Enter => {
+                let command = self.command_line.take().unwrap_or_default();
+                self.execute_command(&command);
+            }
+            _ => {}
+        }
+        false
+    }
+
+    fn execute_command(&mut self, command: &str) {
+        let tokens = match tokenize(command) {
+            Ok(tokens) => tokens,
+            Err(error) => {
+                self.status = error;
+                return;
+            }
+        };
+        if tokens.is_empty() {
+            "Empty command.".clone_into(&mut self.status);
+            return;
+        }
+        if tokens.iter().any(|token| token == "tui") {
+            "The TUI is already running.".clone_into(&mut self.status);
+            return;
+        }
+        let mut arguments = vec![
+            "--data-dir".to_owned(),
+            self.data_dir.to_string_lossy().into_owned(),
+        ];
+        arguments.extend(tokens);
+        match crate::run(arguments) {
+            Ok(output) => {
+                if let Err(error) = self.refresh() {
+                    self.status = error.to_string();
+                } else {
+                    self.status = output.replace('\n', " | ");
+                }
+            }
+            Err(error) => self.status = error.to_string(),
         }
     }
 }
@@ -176,49 +240,54 @@ fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
         .wrap(Wrap { trim: false });
     frame.render_widget(body, layout[1]);
 
+    let status_text = if let Some(command) = &app.command_line {
+        format!(": {command}")
+    } else {
+        format!(
+            " p parts  s stock  b boards  : command  r refresh  q quit  |  {}",
+            app.status
+        )
+    };
     let status = Paragraph::new(Line::from(vec![
         Span::styled(
-            " p ",
+            if app.command_line.is_some() {
+                " Enter "
+            } else {
+                " p "
+            },
             Style::default()
                 .fg(Color::Black)
                 .bg(Color::Cyan)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::raw(" parts  "),
-        Span::styled(
-            " s ",
-            Style::default()
-                .fg(Color::Black)
-                .bg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::raw(" stock  "),
-        Span::styled(
-            " b ",
-            Style::default()
-                .fg(Color::Black)
-                .bg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::raw(" boards  "),
-        Span::styled(
-            " r ",
-            Style::default()
-                .fg(Color::Black)
-                .bg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::raw(" refresh  "),
-        Span::styled(
-            " q ",
-            Style::default()
-                .fg(Color::Black)
-                .bg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::raw(format!(" quit  |  {}", app.status)),
+        Span::raw(status_text),
     ]));
     frame.render_widget(status, layout[2]);
+}
+
+fn tokenize(command: &str) -> std::result::Result<Vec<String>, String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut quote = None;
+    for character in command.chars() {
+        match (quote, character) {
+            (None, '\'' | '"') => quote = Some(character),
+            (Some(expected), character) if expected == character => quote = None,
+            (None, character) if character.is_whitespace() => {
+                if !current.is_empty() {
+                    tokens.push(std::mem::take(&mut current));
+                }
+            }
+            (_, character) => current.push(character),
+        }
+    }
+    if quote.is_some() {
+        return Err("Unclosed quote in command.".to_owned());
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    Ok(tokens)
 }
 
 fn io_error(error: impl std::fmt::Display) -> AppError {
@@ -243,5 +312,31 @@ mod tests {
         assert_eq!(app.screen, Screen::Boards);
 
         assert!(app.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE,)));
+    }
+
+    #[test]
+    fn tokenizes_quoted_command_arguments() {
+        assert_eq!(
+            super::tokenize("build loss --reason \"assembly damage\"").expect("command"),
+            vec!["build", "loss", "--reason", "assembly damage"]
+        );
+        assert!(super::tokenize("build --board 'controller").is_err());
+    }
+
+    #[test]
+    fn command_palette_runs_domain_commands() {
+        let data_dir =
+            std::env::temp_dir().join(format!("partnest-tui-command-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data_dir);
+        let mut app = App::new(data_dir.clone());
+        app.execute_command("init");
+        app.execute_command(
+            "add-part --part-number PART-1 --company-part-number CMP-1 \
+             --manufacturer TI --manufacturer-part-number LM7805 --description Regulator",
+        );
+        app.execute_command("stock-in --part LM7805 --quantity 2 --location Drawer");
+        app.execute_command("stock");
+        assert!(app.status.contains("PART-1"), "{}", app.status);
+        std::fs::remove_dir_all(data_dir).expect("temporary data should be removed");
     }
 }
