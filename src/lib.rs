@@ -71,6 +71,7 @@ COMMANDS:
     stock-move       Transfer stock between locations
     stock            Show persisted stock balances
     stock-history    Show stock movements for a component
+    stock-reconcile  Check persisted balances against stock lots
     serve            Start the local web interface
     tui              Start the terminal interface
     board create      Create a board
@@ -116,6 +117,7 @@ COMANDOS:
     stock-move       Transfere estoque entre locais
     stock            Exibe os saldos persistidos
     stock-history    Exibe o histórico de um componente
+    stock-reconcile  Confere saldos persistidos contra lotes de estoque
     serve            Inicia a interface web local
     tui              Inicia a interface de terminal
     board create      Cria uma placa
@@ -207,6 +209,7 @@ enum Command {
     StockHistory {
         part_identifier: String,
     },
+    StockReconcile,
     Serve {
         bind: String,
         port: u16,
@@ -428,6 +431,15 @@ where
                 command = Some(Command::StockHistory {
                     part_identifier: parse_single_identifier(&arguments[index + 1..], "--part")?,
                 });
+                break;
+            }
+            "stock-reconcile" => {
+                if index + 1 != arguments.len() {
+                    return Err(AppError::InvalidArguments(
+                        "error: stock-reconcile does not accept command options".to_owned(),
+                    ));
+                }
+                command = Some(Command::StockReconcile);
                 break;
             }
             "serve" => {
@@ -1274,6 +1286,7 @@ fn run_data_command(options: &Options, command: Command) -> Result<String> {
         Command::StockHistory { part_identifier } => {
             inventory::history(&connection, &part_identifier)
         }
+        Command::StockReconcile => inventory::reconcile(&connection),
         Command::CreateBoard(input) => bom::create_board(&connection, &input),
         Command::ImportBom(input) => bom::import_bom(&connection, &input),
         Command::CheckBom { board, revision } => bom::check_bom(&connection, &board, &revision),

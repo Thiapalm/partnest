@@ -275,6 +275,57 @@ pub(crate) fn history(connection: &Connection, part_identifier: &str) -> Result<
     }
 }
 
+pub(crate) fn reconcile(connection: &Connection) -> Result<String> {
+    let mut statement = connection
+        .prepare(
+            "SELECT p.part_number, l.name, b.quantity_on_hand,
+                    b.quantity_reserved, b.quantity_available,
+                    COALESCE(SUM(sl.quantity_on_hand), 0)
+             FROM stock_balances b
+             JOIN parts p ON p.id = b.part_id
+             JOIN locations l ON l.id = b.location_id
+             LEFT JOIN stock_lots sl
+               ON sl.part_id = b.part_id AND sl.location_id = b.location_id
+             GROUP BY b.part_id, b.location_id
+             ORDER BY p.part_number, l.name",
+        )
+        .map_err(operation_error)?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, f64>(2)?,
+                row.get::<_, f64>(3)?,
+                row.get::<_, f64>(4)?,
+                row.get::<_, f64>(5)?,
+            ))
+        })
+        .map_err(operation_error)?;
+    let mut discrepancies = Vec::new();
+    for row in rows {
+        let (part, location, on_hand, reserved, available, lot_total) =
+            row.map_err(operation_error)?;
+        if (on_hand - lot_total).abs() > f64::EPSILON
+            || (available - (on_hand - reserved)).abs() > f64::EPSILON
+        {
+            discrepancies.push(format!(
+                "{part}\t{location}\tbalance_on_hand={on_hand:.3}\tlot_total={lot_total:.3}\
+                 \treserved={reserved:.3}\tavailable={available:.3}"
+            ));
+        }
+    }
+    if discrepancies.is_empty() {
+        Ok("Stock reconciliation OK".to_owned())
+    } else {
+        Ok(format!(
+            "Stock reconciliation found {} discrepancy(ies)\n{}",
+            discrepancies.len(),
+            discrepancies.join("\n")
+        ))
+    }
+}
+
 pub(crate) fn validate_quantity(quantity: f64) -> Result<()> {
     if quantity.is_finite() && quantity > 0.0 {
         Ok(())
@@ -474,8 +525,8 @@ mod tests {
     use rusqlite::Connection;
 
     use super::{
-        StockInInput, StockMoveInput, StockOutInput, apply_migration, history, stock, stock_in,
-        stock_move, stock_out,
+        StockInInput, StockMoveInput, StockOutInput, apply_migration, history, reconcile, stock,
+        stock_in, stock_move, stock_out,
     };
     use crate::catalog::{PartInput, add_part, apply_migration as apply_catalog_migration};
 
@@ -600,5 +651,38 @@ mod tests {
         let result = stock(&connection, None).expect("stock should be listed");
         assert!(result.contains("Drawer A1\t3.000"));
         assert!(result.contains("Bench\t2.000"));
+    }
+
+    #[test]
+    fn reconciles_balances_and_reports_discrepancies() {
+        let connection = connection();
+        stock_in(
+            &connection,
+            &StockInInput {
+                part_identifier: "PART-0001".to_owned(),
+                quantity: 5.0,
+                location: "Drawer A1".to_owned(),
+                lot: None,
+                unit_cost: None,
+                source: "manual".to_owned(),
+            },
+        )
+        .expect("stock should be received");
+        assert_eq!(
+            reconcile(&connection).expect("reconciliation should work"),
+            "Stock reconciliation OK"
+        );
+        connection
+            .execute(
+                "UPDATE stock_balances SET quantity_on_hand = 4,
+                 quantity_available = 4",
+                [],
+            )
+            .expect("balance should be changed");
+        assert!(
+            reconcile(&connection)
+                .expect("reconciliation should work")
+                .contains("discrepancy")
+        );
     }
 }

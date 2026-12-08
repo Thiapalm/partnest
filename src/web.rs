@@ -231,6 +231,7 @@ fn router(state: Arc<AppState>) -> Router {
         .route("/stock/in", post(stock_in))
         .route("/stock/out", post(stock_out))
         .route("/stock/move", post(stock_move))
+        .route("/stock/reconcile", get(reconcile_stock))
         .route("/boards", get(boards))
         .route("/boards/add", post(add_board))
         .route("/bom/import", post(import_bom))
@@ -551,6 +552,9 @@ async fn stock(State(state): State<Arc<AppState>>, Query(query): Query<StockQuer
                <button type=\"submit\">{}</button>
              </form>
              <pre>{}</pre>
+             <form method=\"get\" action=\"/stock/reconcile\">
+               <button type=\"submit\">{}</button>
+             </form>
              <h2>{}</h2>
              <form method=\"post\" action=\"/stock/in\">
                <input name=\"part\" placeholder=\"Part number\" required>
@@ -578,6 +582,7 @@ async fn stock(State(state): State<Arc<AppState>>, Query(query): Query<StockQuer
             if pt { "Pesquisar" } else { "Search" },
             if pt { "Pesquisar" } else { "Search" },
             escape_html(&rows),
+            if pt { "Conferir saldos" } else { "Reconcile balances" },
             if pt { "Entrada de estoque" } else { "Stock receipt" },
             if pt { "Receber" } else { "Receive" },
             if pt { "Saída de estoque" } else { "Stock issue" },
@@ -647,6 +652,29 @@ async fn stock_move(
         &state,
         "PartNest",
         "<p>Stock moved.</p><p><a href=\"/stock\">Back to stock</a></p>",
+    )))
+}
+
+async fn reconcile_stock(State(state): State<Arc<AppState>>) -> ResultHtml {
+    let connection = connection(&state)?;
+    let result = inventory::reconcile(&connection)?;
+    let pt = matches!(state.language, Language::PortugueseBrazil);
+    Ok(Html(page(
+        &state,
+        if pt {
+            "Conferência de estoque"
+        } else {
+            "Stock reconciliation"
+        },
+        &format!(
+            "<p><a href=\"/stock\">{}</a></p><pre>{}</pre>",
+            if pt {
+                "Voltar para estoque"
+            } else {
+                "Back to stock"
+            },
+            escape_html(&result)
+        ),
     )))
 }
 
