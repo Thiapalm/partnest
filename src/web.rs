@@ -790,12 +790,27 @@ fn text_table(raw: &str, headers: &[&str], empty_message: &str) -> String {
     for row in raw.lines() {
         html.push_str("<tr>");
         for cell in row.split('\t') {
-            let _ = write!(html, "<td>{}</td>", escape_html(cell));
+            let rendered = cell.parse::<f64>().ok().map_or_else(
+                || escape_html(cell),
+                |value| {
+                    if (value - value.round()).abs() < f64::EPSILON {
+                        format!("{value:.0}")
+                    } else {
+                        format!("{value:.3}")
+                    }
+                },
+            );
+            let _ = write!(html, "<td>{rendered}</td>");
         }
         html.push_str("</tr>");
     }
     html.push_str("</tbody></table></div>");
     html
+}
+
+fn report_table(raw: &str, headers: &[&str], empty_message: &str) -> String {
+    let body = raw.lines().skip(1).collect::<Vec<_>>().join("\n");
+    text_table(&body, headers, empty_message)
 }
 
 #[allow(clippy::too_many_lines)]
@@ -967,11 +982,52 @@ async fn parts(State(state): State<Arc<AppState>>) -> ResultHtml {
     );
     let part_options = part_options(&connection)?;
     let pt = matches!(state.language, Language::PortugueseBrazil);
+    let new_component_panel = format!(
+        "<details class=\"panel\" id=\"new-part\" open><summary>{}</summary>
+         <form method=\"post\" action=\"/parts/add\">
+           <label>{}<input name=\"part_number\" required></label>
+           <label>{}<input name=\"company_part_number\" required></label>
+           <label>{}<input name=\"manufacturer\" required></label>
+           <label>{}<input name=\"manufacturer_part_number\" required></label>
+           <label>{}<input name=\"description\" required></label>
+           <label>{}<input name=\"category\"></label>
+           <button type=\"submit\">{}</button>
+         </form></details>",
+        if pt {
+            "Novo componente"
+        } else {
+            "New component"
+        },
+        if pt {
+            "Código interno"
+        } else {
+            "Internal part number"
+        },
+        if pt {
+            "Código da empresa"
+        } else {
+            "Company part number"
+        },
+        if pt { "Fabricante" } else { "Manufacturer" },
+        if pt {
+            "Código do fabricante"
+        } else {
+            "Manufacturer part number"
+        },
+        if pt { "Descrição" } else { "Description" },
+        if pt { "Categoria" } else { "Category" },
+        if pt {
+            "Salvar componente"
+        } else {
+            "Save component"
+        },
+    );
     Ok(Html(page(
         &state,
         if pt { "Componentes" } else { "Parts" },
         &format!(
-            "<div class=\"toolbar\"><p>{}</p><a class=\"button\" href=\"/#new-part\">+ {}</a></div>
+            "<div class=\"toolbar\"><p>{}</p></div>
+             {}
              {}
              <h2 id=\"actions\">{}</h2>
              <div class=\"toolbar\">
@@ -1013,8 +1069,8 @@ async fn parts(State(state): State<Arc<AppState>>) -> ResultHtml {
                <button type=\"submit\">{}</button>
              </form>",
             if pt { "Catálogo de componentes" } else { "Component catalog" },
-            if pt { "Novo componente" } else { "New component" },
             table,
+            new_component_panel,
             if pt { "Ações do catálogo" } else { "Catalog actions" },
             if pt { "Referência" } else { "Reference" },
             "Alias",
@@ -1223,19 +1279,19 @@ async fn stock(State(state): State<Arc<AppState>>, Query(query): Query<StockQuer
                <form class=\"inline\" method=\"get\" action=\"/stock/reconcile\"><button type=\"submit\">{}</button></form>
              </div>
              <div class=\"grid\">
-             <section class=\"card\"><h2>{}</h2><form method=\"post\" action=\"/stock/in\">
+             <details class=\"panel\"><summary>{}</summary><form method=\"post\" action=\"/stock/in\">
                {}<label>{}<input name=\"quantity\" type=\"number\" step=\"any\" min=\"0\" required></label>
                {}<label>{}<input name=\"lot\"></label>
                <button type=\"submit\">{}</button>
-             </form></section>
-             <section class=\"card\"><h2>{}</h2><form method=\"post\" action=\"/stock/out\">
+             </form></details>
+             <details class=\"panel\"><summary>{}</summary><form method=\"post\" action=\"/stock/out\">
                {}<label>{}<input name=\"quantity\" type=\"number\" step=\"any\" min=\"0\" required></label>
                {}<button type=\"submit\">{}</button>
-             </form></section>
-             <section class=\"card\"><h2>{}</h2><form method=\"post\" action=\"/stock/move\">
+             </form></details>
+             <details class=\"panel\"><summary>{}</summary><form method=\"post\" action=\"/stock/move\">
                {}<label>{}<input name=\"quantity\" type=\"number\" step=\"any\" min=\"0\" required></label>
                {}{}<button type=\"submit\">{}</button>
-             </form></section></div>",
+             </form></details></div>",
             if pt { "Movimentação e saldos" } else { "Stock movement and balances" },
             if pt { "Pesquisar componente..." } else { "Search component..." },
             escape_html(query.search.as_deref().unwrap_or("")),
@@ -1277,6 +1333,21 @@ async fn stock_report(State(state): State<Arc<AppState>>) -> ResultHtml {
     let connection = connection(&state)?;
     let report = inventory::report(&connection)?;
     let pt = matches!(state.language, Language::PortugueseBrazil);
+    let table = report_table(
+        &report,
+        &[
+            if pt { "Componente" } else { "Component" },
+            if pt { "Em estoque" } else { "On hand" },
+            if pt { "Reservado" } else { "Reserved" },
+            if pt { "Disponível" } else { "Available" },
+            if pt { "Valor" } else { "Value" },
+        ],
+        if pt {
+            "Nenhum estoque para reportar."
+        } else {
+            "No stock to report."
+        },
+    );
     Ok(Html(page(
         &state,
         if pt {
@@ -1285,11 +1356,14 @@ async fn stock_report(State(state): State<Arc<AppState>>) -> ResultHtml {
             "Stock report"
         },
         &format!(
-            "            <p><a href=\"/\">{}</a> · <a href=\"/stock\">{}</a> · <a href=\"/reports/build\">{}</a></p><pre>{}</pre>",
+            "<div class=\"toolbar\"><p>{}</p><div class=\"toolbar\">
+              <a class=\"button secondary\" href=\"/stock\">{}</a>
+              <a class=\"button secondary\" href=\"/reports/build\">{}</a>
+            </div></div>{}",
             if pt { "Início" } else { "Home" },
             if pt { "Estoque" } else { "Stock" },
             if pt { "Montagens" } else { "Builds" },
-            escape_html(&report)
+            table
         ),
     )))
 }
@@ -1459,56 +1533,56 @@ async fn boards(State(state): State<Arc<AppState>>) -> ResultHtml {
             "<div class=\"toolbar\"><p>{}</p><a href=\"/\">{}</a></div>
              <div class=\"card\"><pre>{}</pre></div>
              <div class=\"grid\">
-             <section class=\"card\"><h2>{}</h2><form method=\"post\" action=\"/boards/add\">
+             <details class=\"panel\"><summary>{}</summary><form method=\"post\" action=\"/boards/add\">
                <label>{}<input name=\"name\" required></label>
                <label>{}<input name=\"description\"></label><button type=\"submit\">{}</button>
-             </form></section>
-             <section class=\"card\"><h2>{}</h2><form method=\"post\" action=\"/bom/import-upload\" enctype=\"multipart/form-data\">
+             </form></details>
+             <details class=\"panel\"><summary>{}</summary><form method=\"post\" action=\"/bom/import-upload\" enctype=\"multipart/form-data\">
                {}<label>{}<input name=\"revision\" required></label>
                <label>{}<input name=\"file\" type=\"file\" accept=\".csv\" required></label><button type=\"submit\">{}</button>
-             </form></section>
-             <section class=\"card\"><h2>{}</h2><form method=\"post\" action=\"/bom/import-xml-upload\" enctype=\"multipart/form-data\">
+             </form></details>
+             <details class=\"panel\"><summary>{}</summary><form method=\"post\" action=\"/bom/import-xml-upload\" enctype=\"multipart/form-data\">
                {}<label>{}<input name=\"revision\" required></label>
                <label>{}<input name=\"file\" type=\"file\" accept=\".xml\" required></label><button type=\"submit\">{}</button>
-             </form></section>
-             <section class=\"card\"><h2>{}</h2><form method=\"get\" action=\"/bom/check\">
+             </form></details>
+             <details class=\"panel\"><summary>{}</summary><form method=\"get\" action=\"/bom/check\">
                {}{}<button type=\"submit\">{}</button>
-             </form></section>
-             <section class=\"card\"><h2>{}</h2><form method=\"post\" action=\"/bom/receive\">
+             </form></details>
+             <details class=\"panel\"><summary>{}</summary><form method=\"post\" action=\"/bom/receive\">
                {}{}<label>{}<input name=\"quantity\" type=\"number\" step=\"any\" min=\"0\" required></label>
                {}<label>{}<input name=\"lot\"></label>
                <label>{}<input name=\"unit_cost\" type=\"number\" step=\"any\" min=\"0\"></label>
                <button type=\"submit\">{}</button>
-             </form></section>
-             <section class=\"card\"><h2>{}</h2><form method=\"get\" action=\"/bom/purchase-list\">
+             </form></details>
+             <details class=\"panel\"><summary>{}</summary><form method=\"get\" action=\"/bom/purchase-list\">
                <label>{}<select name=\"list_id\" required><option value=\"\">—</option>{}</select></label>
                <button type=\"submit\">{}</button>
-             </form></section>
-             <section class=\"card\"><h2>{}</h2><form method=\"post\" action=\"/bom/substitute\">
+             </form></details>
+             <details class=\"panel\"><summary>{}</summary><form method=\"post\" action=\"/bom/substitute\">
                <label>{}<select name=\"line_id\" required><option value=\"\">—</option>{}</select></label>
                {}<label>{}<input name=\"note\"></label><button type=\"submit\">{}</button>
-             </form></section>
-             <section class=\"card\"><h2>{}</h2><form method=\"get\" action=\"/build/plan\">
+             </form></details>
+             <details class=\"panel\"><summary>{}</summary><form method=\"get\" action=\"/build/plan\">
                {}{}<button type=\"submit\">{}</button>
-             </form></section>
-             <section class=\"card\"><h2>{}</h2><form method=\"post\" action=\"/build/reserve\">
+             </form></details>
+             <details class=\"panel\"><summary>{}</summary><form method=\"post\" action=\"/build/reserve\">
                {}{}<label>{}<input name=\"quantity\" type=\"number\" step=\"any\" min=\"0\" required></label>
                <button type=\"submit\">{}</button>
-             </form></section>
-             <section class=\"card\"><h2>{}</h2><form method=\"post\" action=\"/build/consume\">
+             </form></details>
+             <details class=\"panel\"><summary>{}</summary><form method=\"post\" action=\"/build/consume\">
                <label>{}<select name=\"order_id\" required><option value=\"\">—</option>{}</select></label>
                <label>{}<input name=\"quantity\" type=\"number\" step=\"any\" min=\"0\" required></label>
                <button type=\"submit\">{}</button>
-             </form></section>
-             <section class=\"card\"><h2>{}</h2><form method=\"post\" action=\"/build/loss\">
+             </form></details>
+             <details class=\"panel\"><summary>{}</summary><form method=\"post\" action=\"/build/loss\">
                <label>{}<select name=\"order_id\" required><option value=\"\">—</option>{}</select></label>
                {}<label>{}<input name=\"quantity\" type=\"number\" step=\"any\" min=\"0\" required></label>
                <label>{}<input name=\"reason\" required></label><button type=\"submit\">{}</button>
-             </form></section>
-             <section class=\"card\"><h2>{}</h2><form method=\"post\" action=\"/build/cancel\">
+             </form></details>
+             <details class=\"panel\"><summary>{}</summary><form method=\"post\" action=\"/build/cancel\">
                <label>{}<select name=\"order_id\" required><option value=\"\">—</option>{}</select></label>
                <button type=\"submit\">{}</button>
-             </form></section></div>",
+             </form></details></div>",
             if pt { "Fluxos de placas, BOMs, compras e montagens" } else { "Boards, BOMs, purchasing and builds" },
             if pt { "Voltar ao painel" } else { "Back to dashboard" },
             table,
@@ -2224,6 +2298,14 @@ fn page(state: &AppState, title: &str, body: &str) -> String {
           .card {{ padding: 14px; border: 1px solid var(--border); border-radius: 12px;
                    background: var(--surface); }}
           .card h2 {{ margin-top: 0; }}
+          details.panel {{ margin: 14px 0; border: 1px solid var(--border); border-radius: 12px;
+                           background: var(--surface-alt); }}
+          details.panel summary {{ padding: 13px 15px; color: var(--text); cursor: pointer;
+                                   font-weight: 750; list-style: none; }}
+          details.panel summary::-webkit-details-marker {{ display: none; }}
+          details.panel summary::before {{ content: '+ '; color: var(--primary-strong); }}
+          details.panel[open] summary::before {{ content: '− '; }}
+          details.panel form {{ padding: 0 15px 15px; }}
           form {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
                  gap: 10px; align-items: end; }}
           form.inline {{ display: flex; flex-wrap: wrap; align-items: center; }}
