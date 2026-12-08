@@ -50,6 +50,7 @@ enum WizardKind {
     Backup,
     Restore,
     CancelBuild,
+    ReconcileStock,
 }
 
 #[derive(Debug)]
@@ -254,7 +255,7 @@ impl Wizard {
                     ["Order ID"][self.step]
                 }
             }
-            None => "",
+            Some(WizardKind::ReconcileStock) | None => "",
         }
     }
 
@@ -283,7 +284,7 @@ impl Wizard {
                 | WizardKind::Restore
                 | WizardKind::CancelBuild,
             ) => 1,
-            None => 0,
+            Some(WizardKind::ReconcileStock) | None => 0,
         }
     }
 }
@@ -375,7 +376,7 @@ impl App {
             KeyCode::Char('a') => {
                 self.wizard = Some(Wizard::menu());
                 if matches!(self.language, Language::PortugueseBrazil) {
-                    "Ações: 1 receber, 2 retirar, 3 transferir, 4 BOM, 5 planejar, 6 reservar, 7 consumir, 8 perda, 9 componente, 0 placa, i importar, l compras, r referência, y alias, t parâmetro, g tag, e exportar, k backup, z restaurar, c cancelar montagem."
+                    "Ações: 1 receber, 2 retirar, 3 transferir, 4 BOM, 5 planejar, 6 reservar, 7 consumir, 8 perda, 9 componente, 0 placa, i importar, l compras, n receber compra, r referência, y alias, t parâmetro, g tag, e exportar, k backup, z restaurar, c cancelar montagem, h conferir saldos."
                         .clone_into(&mut self.status);
                 } else {
                     "Actions: 1 receive, 2 issue, 3 move, 4 BOM, 5 plan, 6 reserve, 7 consume, 8 loss, 9 part, 0 board, i import, l purchase list, r reference, y alias, t parameter, g tag, e export, k backup, z restore, c cancel build."
@@ -458,10 +459,16 @@ impl App {
                     'k' => Some(WizardKind::Backup),
                     'z' => Some(WizardKind::Restore),
                     'c' => Some(WizardKind::CancelBuild),
+                    'h' => Some(WizardKind::ReconcileStock),
                     _ => None,
                 };
                 if let Some(kind) = kind {
-                    wizard.start(kind);
+                    if matches!(kind, WizardKind::ReconcileStock) {
+                        self.wizard = None;
+                        self.execute_tokens(wizard_tokens(kind, &[]));
+                    } else {
+                        wizard.start(kind);
+                    }
                 }
             }
             return false;
@@ -730,6 +737,7 @@ fn wizard_display(wizard: &Wizard, language: Language) -> String {
                 i  Importar BOM\n\
                 l  Gerar lista de compras\n\n\
                 n  Receber compra\n\n\
+                h  Conferir saldos\n\n\
                 r  Adicionar referência\n\
                 y  Adicionar alias\n\
                 t  Adicionar parâmetro\n\
@@ -754,6 +762,7 @@ fn wizard_display(wizard: &Wizard, language: Language) -> String {
                 i  Import BOM\n\
                 l  Generate purchase list\n\n\
                 n  Receive purchase\n\n\
+                h  Reconcile balances\n\n\
                 r  Add reference\n\
                 y  Add alias\n\
                 t  Add parameter\n\
@@ -927,6 +936,13 @@ fn wizard_title(kind: WizardKind, language: Language) -> &'static str {
                 "Cancelar montagem"
             } else {
                 "Cancel build"
+            }
+        }
+        WizardKind::ReconcileStock => {
+            if pt {
+                "Conferir saldos"
+            } else {
+                "Reconcile balances"
             }
         }
     }
@@ -1170,6 +1186,7 @@ fn wizard_tokens(kind: WizardKind, values: &[String]) -> Vec<String> {
             "--order".to_owned(),
             values[0].clone(),
         ],
+        WizardKind::ReconcileStock => vec!["stock-reconcile".to_owned()],
     }
 }
 
