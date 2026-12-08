@@ -70,6 +70,7 @@ COMMANDS:
     stock-out        Issue stock
     stock-move       Transfer stock between locations
     stock            Show persisted stock balances
+    stock-report     Show stock quantities and estimated value
     stock-history    Show stock movements for a component
     stock-reconcile  Check persisted balances against stock lots
     serve            Start the local web interface
@@ -119,6 +120,7 @@ COMANDOS:
     stock-out        Retira estoque
     stock-move       Transfere estoque entre locais
     stock            Exibe os saldos persistidos
+    stock-report     Exibe quantidades e valor estimado do estoque
     stock-history    Exibe o histórico de um componente
     stock-reconcile  Confere saldos persistidos contra lotes de estoque
     serve            Inicia a interface web local
@@ -212,6 +214,7 @@ enum Command {
     Stock {
         search: Option<String>,
     },
+    StockReport,
     StockHistory {
         part_identifier: String,
     },
@@ -441,6 +444,15 @@ where
                 command = Some(Command::Stock {
                     search: parse_optional_search(&arguments[index + 1..])?,
                 });
+                break;
+            }
+            "stock-report" => {
+                if index + 1 != arguments.len() {
+                    return Err(AppError::InvalidArguments(
+                        "error: stock-report does not accept command options".to_owned(),
+                    ));
+                }
+                command = Some(Command::StockReport);
                 break;
             }
             "stock-history" => {
@@ -1381,6 +1393,7 @@ fn run_data_command(options: &Options, command: Command) -> Result<String> {
         Command::StockOut(input) => inventory::stock_out(&connection, &input),
         Command::StockMove(input) => inventory::stock_move(&connection, &input),
         Command::Stock { search } => inventory::stock(&connection, search.as_deref()),
+        Command::StockReport => inventory::report(&connection),
         Command::StockHistory { part_identifier } => {
             inventory::history(&connection, &part_identifier)
         }

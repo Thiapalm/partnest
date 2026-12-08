@@ -244,6 +244,7 @@ fn router(state: Arc<AppState>) -> Router {
         .route("/stock/out", post(stock_out))
         .route("/stock/move", post(stock_move))
         .route("/stock/reconcile", get(reconcile_stock))
+        .route("/reports/stock", get(stock_report))
         .route("/boards", get(boards))
         .route("/boards/add", post(add_board))
         .route("/bom/import", post(import_bom))
@@ -274,7 +275,7 @@ async fn index(State(state): State<Arc<AppState>>) -> Html<String> {
         if pt { "Painel" } else { "Dashboard" },
         &format!(
             "<p>{}</p>
-             <nav><a href=\"/parts\">{}</a> · <a href=\"/stock\">{}</a> · <a href=\"/boards\">{}</a></nav>
+             <nav><a href=\"/parts\">{}</a> · <a href=\"/stock\">{}</a> · <a href=\"/reports/stock\">{}</a> · <a href=\"/boards\">{}</a></nav>
              <h2>{}</h2>
              <form method=\"post\" action=\"/parts/add\">
                <label>Part number <input name=\"part_number\" required></label>
@@ -308,6 +309,7 @@ async fn index(State(state): State<Arc<AppState>>) -> Html<String> {
             },
             if pt { "Componentes" } else { "Parts" },
             if pt { "Estoque" } else { "Stock" },
+            if pt { "Relatórios" } else { "Reports" },
             if pt { "Placas e BOMs" } else { "Boards and BOMs" },
             if pt { "Adicionar componente" } else { "Add component" },
             if pt { "Salvar" } else { "Save" },
@@ -606,6 +608,26 @@ async fn stock(State(state): State<Arc<AppState>>, Query(query): Query<StockQuer
             if pt { "Retirar" } else { "Issue" },
             if pt { "Transferência de estoque" } else { "Stock transfer" },
             if pt { "Transferir" } else { "Transfer" },
+        ),
+    )))
+}
+
+async fn stock_report(State(state): State<Arc<AppState>>) -> ResultHtml {
+    let connection = connection(&state)?;
+    let report = inventory::report(&connection)?;
+    let pt = matches!(state.language, Language::PortugueseBrazil);
+    Ok(Html(page(
+        &state,
+        if pt {
+            "Relatório de estoque"
+        } else {
+            "Stock report"
+        },
+        &format!(
+            "<p><a href=\"/\">{}</a> · <a href=\"/stock\">{}</a></p><pre>{}</pre>",
+            if pt { "Início" } else { "Home" },
+            if pt { "Estoque" } else { "Stock" },
+            escape_html(&report)
         ),
     )))
 }

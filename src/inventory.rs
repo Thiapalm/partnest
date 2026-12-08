@@ -1,3 +1,5 @@
+use std::fmt::Write as _;
+
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 use crate::{AppError, Result, catalog};
@@ -233,6 +235,67 @@ pub(crate) fn stock(connection: &Connection, search: Option<&str>) -> Result<Str
     } else {
         Ok(output.trim_end().to_owned())
     }
+}
+
+pub(crate) fn report(connection: &Connection) -> Result<String> {
+    let mut statement = connection
+        .prepare(
+            "SELECT p.part_number,
+                    COALESCE(SUM(b.quantity_on_hand), 0),
+                    COALESCE(SUM(b.quantity_reserved), 0),
+                    COALESCE(SUM(b.quantity_available), 0),
+                    COALESCE((
+                        SELECT SUM(sl.quantity_on_hand * COALESCE(sl.unit_cost, 0))
+                        FROM stock_lots sl
+                        WHERE sl.part_id = p.id
+                    ), 0)
+             FROM parts p
+             LEFT JOIN stock_balances b ON b.part_id = p.id
+             GROUP BY p.id, p.part_number
+             HAVING COALESCE(SUM(b.quantity_on_hand), 0) > 0
+                 OR COALESCE(SUM(b.quantity_reserved), 0) > 0
+             ORDER BY p.part_number",
+        )
+        .map_err(operation_error)?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, f64>(1)?,
+                row.get::<_, f64>(2)?,
+                row.get::<_, f64>(3)?,
+                row.get::<_, f64>(4)?,
+            ))
+        })
+        .map_err(operation_error)?;
+    let mut output = String::from("part\ton_hand\treserved\tavailable\tvalue\n");
+    let mut total_on_hand = 0.0;
+    let mut total_reserved = 0.0;
+    let mut total_available = 0.0;
+    let mut total_value = 0.0;
+    let mut count = 0;
+    for row in rows {
+        let (part, on_hand, reserved, available, value) = row.map_err(operation_error)?;
+        count += 1;
+        total_on_hand += on_hand;
+        total_reserved += reserved;
+        total_available += available;
+        total_value += value;
+        writeln!(
+            output,
+            "{part}\t{on_hand:.3}\t{reserved:.3}\t{available:.3}\t{value:.2}"
+        )
+        .map_err(operation_error)?;
+    }
+    if count == 0 {
+        return Ok("No stock to report".to_owned());
+    }
+    writeln!(
+        output,
+        "TOTAL\t{total_on_hand:.3}\t{total_reserved:.3}\t{total_available:.3}\t{total_value:.2}"
+    )
+    .map_err(operation_error)?;
+    Ok(output.trim_end().to_owned())
 }
 
 pub(crate) fn history(connection: &Connection, part_identifier: &str) -> Result<String> {
@@ -525,8 +588,8 @@ mod tests {
     use rusqlite::Connection;
 
     use super::{
-        StockInInput, StockMoveInput, StockOutInput, apply_migration, history, reconcile, stock,
-        stock_in, stock_move, stock_out,
+        StockInInput, StockMoveInput, StockOutInput, apply_migration, history, reconcile, report,
+        stock, stock_in, stock_move, stock_out,
     };
     use crate::catalog::{PartInput, add_part, apply_migration as apply_catalog_migration};
 
@@ -586,6 +649,27 @@ mod tests {
                 .expect("history should be listed")
                 .contains("issue")
         );
+    }
+
+    #[test]
+    fn reports_stock_quantity_and_value() {
+        let connection = connection();
+        stock_in(
+            &connection,
+            &StockInInput {
+                part_identifier: "PART-0001".to_owned(),
+                quantity: 10.0,
+                location: "Drawer A1".to_owned(),
+                lot: Some("LOT-1".to_owned()),
+                unit_cost: Some(0.25),
+                source: "manual".to_owned(),
+            },
+        )
+        .expect("stock should be received");
+        let result = report(&connection).expect("stock report should be generated");
+        assert!(result.contains("part\ton_hand\treserved\tavailable\tvalue"));
+        assert!(result.contains("PART-0001\t10.000\t0.000\t10.000\t2.50"));
+        assert!(result.contains("TOTAL\t10.000\t0.000\t10.000\t2.50"));
     }
 
     #[test]
