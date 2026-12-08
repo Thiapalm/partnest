@@ -19,8 +19,10 @@ stored at `~/.local/share/partnest`.
 ./installer/install.sh
 ```
 
-The script uses `target/release/partnest`. If it is not present, it runs
-`cargo build --release --locked`.
+When installing from the source tree, the script always runs
+`cargo build --release --locked` so an older `target/release/partnest` cannot
+silently overwrite the installed application. For a prebuilt release binary,
+pass it explicitly with `--binary`.
 
 Custom locations are supported:
 

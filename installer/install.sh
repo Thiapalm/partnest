@@ -6,6 +6,7 @@ prefix="${PREFIX:-${HOME}/.local}"
 data_dir="${PARTNEST_DATA_DIR:-${HOME}/.local/share/partnest}"
 binary_source="${PARTNEST_BINARY:-${project_dir}/target/release/partnest}"
 desktop_dir="${DESKTOP_DIR:-${prefix}/share/applications}"
+binary_is_explicit=false
 
 usage() {
     cat <<'EOF'
@@ -32,6 +33,7 @@ while (($# > 0)); do
         --binary)
             [[ $# -ge 2 ]] || { echo "missing value for --binary" >&2; exit 2; }
             binary_source="$2"
+            binary_is_explicit=true
             shift 2
             ;;
         -h|--help)
@@ -46,13 +48,16 @@ while (($# > 0)); do
     esac
 done
 
-if [[ ! -x "$binary_source" ]]; then
+if [[ "$binary_is_explicit" == false ]]; then
     command -v cargo >/dev/null 2>&1 || {
-        echo "PartNest binary not found and cargo is unavailable." >&2
+        echo "cargo is required when installing from the source tree." >&2
         exit 1
     }
-    echo "Building PartNest in release mode..."
+    echo "Building the current PartNest source in release mode..."
     (cd "$project_dir" && cargo build --release --locked)
+elif [[ ! -x "$binary_source" ]]; then
+    echo "PartNest binary not found and --binary was provided: $binary_source" >&2
+    exit 1
 fi
 
 [[ -x "$binary_source" ]] || {
