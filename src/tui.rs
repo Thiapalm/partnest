@@ -41,6 +41,10 @@ enum WizardKind {
     CreateBoard,
     ImportBom,
     PurchaseList,
+    AddReference,
+    AddAlias,
+    AddParameter,
+    AddTag,
 }
 
 #[derive(Debug)]
@@ -97,6 +101,23 @@ impl Wizard {
             ][self.step],
             Some(WizardKind::CreateBoard) => ["Nome da placa", "Descrição (opcional)"][self.step],
             Some(WizardKind::ImportBom) => ["Placa", "Revisão", "Arquivo CSV"][self.step],
+            Some(WizardKind::AddReference) => [
+                "Componente",
+                "Tipo",
+                "Título",
+                "URL",
+                "Arquivo local (opcional)",
+                "Descrição (opcional)",
+            ][self.step],
+            Some(WizardKind::AddAlias) => ["Componente", "Alias", "Tipo"][self.step],
+            Some(WizardKind::AddParameter) => [
+                "Componente",
+                "Nome",
+                "Valor",
+                "Unidade",
+                "Tolerância (opcional)",
+            ][self.step],
+            Some(WizardKind::AddTag) => ["Componente", "Tag"][self.step],
             None => "",
         }
     }
@@ -114,10 +135,12 @@ impl Wizard {
                 | WizardKind::PlanBuild
                 | WizardKind::ConsumeBuild
                 | WizardKind::PurchaseList
-                | WizardKind::CreateBoard,
+                | WizardKind::CreateBoard
+                | WizardKind::AddTag,
             ) => 2,
-            Some(WizardKind::ReserveBuild | WizardKind::ImportBom) => 3,
-            Some(WizardKind::AddPart) => 6,
+            Some(WizardKind::ReserveBuild | WizardKind::ImportBom | WizardKind::AddAlias) => 3,
+            Some(WizardKind::AddPart | WizardKind::AddReference) => 6,
+            Some(WizardKind::AddParameter) => 5,
             None => 0,
         }
     }
@@ -184,7 +207,7 @@ impl App {
             }
             KeyCode::Char('a') => {
                 self.wizard = Some(Wizard::menu());
-                "Ações: 1 receber, 2 retirar, 3 transferir, 4 verificar BOM, 5 planejar, 6 reservar, 7 consumir, 8 perda, 9 componente, 0 placa, i importar BOM, l compras."
+                "Ações: 1 receber, 2 retirar, 3 transferir, 4 BOM, 5 planejar, 6 reservar, 7 consumir, 8 perda, 9 componente, 0 placa, i importar, l compras, r referência, y alias, t parâmetro, g tag."
                     .clone_into(&mut self.status);
                 false
             }
@@ -238,6 +261,10 @@ impl App {
                     '0' => Some(WizardKind::CreateBoard),
                     'i' => Some(WizardKind::ImportBom),
                     'l' => Some(WizardKind::PurchaseList),
+                    'r' => Some(WizardKind::AddReference),
+                    'y' => Some(WizardKind::AddAlias),
+                    't' => Some(WizardKind::AddParameter),
+                    'g' => Some(WizardKind::AddTag),
                     _ => None,
                 };
                 if let Some(kind) = kind {
@@ -452,6 +479,10 @@ fn wizard_display(wizard: &Wizard) -> String {
                 0  Criar placa\n\
                 i  Importar BOM\n\
                 l  Gerar lista de compras\n\n\
+                r  Adicionar referência\n\
+                y  Adicionar alias\n\
+                t  Adicionar parâmetro\n\
+                g  Adicionar tag\n\n\
                 Escolha uma opção ou pressione Esc."
             .to_owned();
     }
@@ -479,6 +510,10 @@ fn wizard_title(kind: WizardKind) -> &'static str {
         WizardKind::CreateBoard => "Criar placa",
         WizardKind::ImportBom => "Importar BOM",
         WizardKind::PurchaseList => "Gerar lista de compras",
+        WizardKind::AddReference => "Adicionar referência",
+        WizardKind::AddAlias => "Adicionar alias",
+        WizardKind::AddParameter => "Adicionar parâmetro",
+        WizardKind::AddTag => "Adicionar tag",
     }
 }
 
@@ -615,6 +650,65 @@ fn wizard_tokens(kind: WizardKind, values: &[String]) -> Vec<String> {
             "--board".to_owned(),
             values[0].clone(),
             "--revision".to_owned(),
+            values[1].clone(),
+        ],
+        WizardKind::AddReference => {
+            let mut tokens = vec![
+                "reference".to_owned(),
+                "add".to_owned(),
+                "--part".to_owned(),
+                values[0].clone(),
+                "--type".to_owned(),
+                values[1].clone(),
+                "--title".to_owned(),
+                values[2].clone(),
+            ];
+            if !values[3].is_empty() {
+                tokens.extend(["--url".to_owned(), values[3].clone()]);
+            }
+            if !values[4].is_empty() {
+                tokens.extend(["--local-path".to_owned(), values[4].clone()]);
+            }
+            if !values[5].is_empty() {
+                tokens.extend(["--description".to_owned(), values[5].clone()]);
+            }
+            tokens
+        }
+        WizardKind::AddAlias => vec![
+            "alias".to_owned(),
+            "add".to_owned(),
+            "--part".to_owned(),
+            values[0].clone(),
+            "--value".to_owned(),
+            values[1].clone(),
+            "--kind".to_owned(),
+            values[2].clone(),
+        ],
+        WizardKind::AddParameter => {
+            let mut tokens = vec![
+                "parameter".to_owned(),
+                "add".to_owned(),
+                "--part".to_owned(),
+                values[0].clone(),
+                "--name".to_owned(),
+                values[1].clone(),
+                "--value".to_owned(),
+                values[2].clone(),
+            ];
+            if !values[3].is_empty() {
+                tokens.extend(["--unit".to_owned(), values[3].clone()]);
+            }
+            if !values[4].is_empty() {
+                tokens.extend(["--tolerance".to_owned(), values[4].clone()]);
+            }
+            tokens
+        }
+        WizardKind::AddTag => vec![
+            "tag".to_owned(),
+            "add".to_owned(),
+            "--part".to_owned(),
+            values[0].clone(),
+            "--tag".to_owned(),
             values[1].clone(),
         ],
     }

@@ -73,6 +73,38 @@ struct StockQuery {
 }
 
 #[derive(Debug, Deserialize)]
+struct ReferenceForm {
+    part: String,
+    reference_type: String,
+    title: String,
+    url: Option<String>,
+    local_path: Option<String>,
+    description: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AliasForm {
+    part: String,
+    value: String,
+    kind: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ParameterForm {
+    part: String,
+    name: String,
+    value: String,
+    unit: Option<String>,
+    tolerance: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct TagForm {
+    part: String,
+    tag: String,
+}
+
+#[derive(Debug, Deserialize)]
 struct BoardForm {
     name: String,
     description: Option<String>,
@@ -157,6 +189,10 @@ fn router(state: Arc<AppState>) -> Router {
         .route("/health", get(health))
         .route("/parts", get(parts))
         .route("/parts/add", post(add_part))
+        .route("/references/add", post(add_reference))
+        .route("/aliases/add", post(add_alias))
+        .route("/parameters/add", post(add_parameter))
+        .route("/tags/add", post(add_tag))
         .route("/stock", get(stock))
         .route("/stock/in", post(stock_in))
         .route("/stock/out", post(stock_out))
@@ -209,6 +245,7 @@ async fn index(State(state): State<Arc<AppState>>) -> Html<String> {
     ))
 }
 
+#[allow(clippy::too_many_lines)]
 async fn parts(State(state): State<Arc<AppState>>) -> ResultHtml {
     let connection = connection(&state)?;
     let rows = catalog::list_parts(&connection)?;
@@ -217,9 +254,65 @@ async fn parts(State(state): State<Arc<AppState>>) -> ResultHtml {
         &state,
         if pt { "Componentes" } else { "Parts" },
         &format!(
-            "<p><a href=\"/\">{}</a></p><pre>{}</pre>",
+            "<p><a href=\"/\">{}</a></p><pre>{}</pre>
+             <h2>{}</h2>
+             <form method=\"post\" action=\"/references/add\">
+               <input name=\"part\" placeholder=\"Part number\" required>
+               <input name=\"reference_type\" placeholder=\"Type\" required>
+               <input name=\"title\" placeholder=\"Title\" required>
+               <input name=\"url\" placeholder=\"URL\">
+               <input name=\"local_path\" placeholder=\"Local file path\">
+               <input name=\"description\" placeholder=\"Description\">
+               <button type=\"submit\">{}</button>
+             </form>
+             <h2>{}</h2>
+             <form method=\"post\" action=\"/aliases/add\">
+               <input name=\"part\" placeholder=\"Part number\" required>
+               <input name=\"value\" placeholder=\"Alias\" required>
+               <input name=\"kind\" placeholder=\"Kind\">
+               <button type=\"submit\">{}</button>
+             </form>
+             <h2>{}</h2>
+             <form method=\"post\" action=\"/parameters/add\">
+               <input name=\"part\" placeholder=\"Part number\" required>
+               <input name=\"name\" placeholder=\"Parameter\" required>
+               <input name=\"value\" placeholder=\"Value\" required>
+               <input name=\"unit\" placeholder=\"Unit\">
+               <input name=\"tolerance\" type=\"number\" step=\"any\" placeholder=\"Tolerance\">
+               <button type=\"submit\">{}</button>
+             </form>
+             <h2>{}</h2>
+             <form method=\"post\" action=\"/tags/add\">
+               <input name=\"part\" placeholder=\"Part number\" required>
+               <input name=\"tag\" placeholder=\"Tag\" required>
+               <button type=\"submit\">{}</button>
+             </form>",
             if pt { "Início" } else { "Home" },
-            escape_html(&rows)
+            escape_html(&rows),
+            if pt {
+                "Adicionar referência"
+            } else {
+                "Add reference"
+            },
+            if pt {
+                "Salvar referência"
+            } else {
+                "Save reference"
+            },
+            if pt { "Adicionar alias" } else { "Add alias" },
+            if pt { "Salvar alias" } else { "Save alias" },
+            if pt {
+                "Adicionar parâmetro"
+            } else {
+                "Add parameter"
+            },
+            if pt {
+                "Salvar parâmetro"
+            } else {
+                "Save parameter"
+            },
+            if pt { "Adicionar tag" } else { "Add tag" },
+            if pt { "Salvar tag" } else { "Save tag" },
         ),
     )))
 }
@@ -245,6 +338,78 @@ async fn add_part(State(state): State<Arc<AppState>>, Form(form): Form<PartForm>
         &state,
         "PartNest",
         "<p>Component saved.</p><p><a href=\"/parts\">Back to parts</a></p>",
+    )))
+}
+
+async fn add_reference(
+    State(state): State<Arc<AppState>>,
+    Form(form): Form<ReferenceForm>,
+) -> ResultHtml {
+    let connection = connection(&state)?;
+    catalog::add_reference(
+        &connection,
+        &catalog::ReferenceInput {
+            part_identifier: form.part,
+            reference_type: form.reference_type,
+            title: form.title,
+            url: form.url.filter(|value| !value.is_empty()),
+            local_path: form.local_path.filter(|value| !value.is_empty()),
+            description: form.description.filter(|value| !value.is_empty()),
+        },
+    )?;
+    Ok(Html(page(
+        &state,
+        "PartNest",
+        "<p>Reference saved.</p><p><a href=\"/parts\">Back to parts</a></p>",
+    )))
+}
+
+async fn add_alias(State(state): State<Arc<AppState>>, Form(form): Form<AliasForm>) -> ResultHtml {
+    let connection = connection(&state)?;
+    catalog::add_alias(
+        &connection,
+        &catalog::AliasInput {
+            part_identifier: form.part,
+            value: form.value,
+            kind: form.kind.unwrap_or_else(|| "other".to_owned()),
+        },
+    )?;
+    Ok(Html(page(
+        &state,
+        "PartNest",
+        "<p>Alias saved.</p><p><a href=\"/parts\">Back to parts</a></p>",
+    )))
+}
+
+async fn add_parameter(
+    State(state): State<Arc<AppState>>,
+    Form(form): Form<ParameterForm>,
+) -> ResultHtml {
+    let connection = connection(&state)?;
+    catalog::add_parameter(
+        &connection,
+        &catalog::ParameterInput {
+            part_identifier: form.part,
+            name: form.name,
+            value: form.value,
+            unit: form.unit.filter(|value| !value.is_empty()),
+            tolerance: form.tolerance,
+        },
+    )?;
+    Ok(Html(page(
+        &state,
+        "PartNest",
+        "<p>Parameter saved.</p><p><a href=\"/parts\">Back to parts</a></p>",
+    )))
+}
+
+async fn add_tag(State(state): State<Arc<AppState>>, Form(form): Form<TagForm>) -> ResultHtml {
+    let connection = connection(&state)?;
+    catalog::add_tag(&connection, &form.part, &form.tag)?;
+    Ok(Html(page(
+        &state,
+        "PartNest",
+        "<p>Tag saved.</p><p><a href=\"/parts\">Back to parts</a></p>",
     )))
 }
 
