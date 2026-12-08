@@ -13,6 +13,7 @@ mod bom;
 mod build;
 mod catalog;
 mod inventory;
+mod transfer;
 mod tui;
 mod web;
 
@@ -80,6 +81,9 @@ COMMANDS:
     build reserve     Reserve stock for a build
     build consume     Consume stock for a build
     build loss        Register assembly loss
+    export            Export data as JSON
+    backup            Create a database backup
+    restore           Restore a database backup
     version          Show the application version
 ";
 
@@ -120,6 +124,9 @@ COMANDOS:
     build reserve     Reserva estoque para uma montagem
     build consume     Consome estoque de uma montagem
     build loss        Registra perda durante a montagem
+    export            Exporta dados em JSON
+    backup            Cria um backup do banco
+    restore           Restaura um backup do banco
     version          Exibe a versão da aplicação
 ";
 
@@ -218,6 +225,16 @@ enum Command {
     BuildReserve(build::BuildReserveInput),
     BuildConsume(build::BuildConsumeInput),
     BuildLoss(build::BuildLossInput),
+    Export {
+        format: String,
+        output: PathBuf,
+    },
+    Backup {
+        output: PathBuf,
+    },
+    Restore {
+        input: PathBuf,
+    },
 }
 
 /// Runs the command-line application with the provided arguments.
@@ -256,6 +273,17 @@ where
         Command::BuildReserve(input) => run_data_command(&options, Command::BuildReserve(input)),
         Command::BuildConsume(input) => run_data_command(&options, Command::BuildConsume(input)),
         Command::BuildLoss(input) => run_data_command(&options, Command::BuildLoss(input)),
+        Command::Export { format, output } => {
+            if format == "json" {
+                transfer::export_json(&options.data_dir, &output)
+            } else {
+                Err(AppError::InvalidArguments(
+                    "error: only --format json is currently supported".to_owned(),
+                ))
+            }
+        }
+        Command::Backup { output } => transfer::backup(&options.data_dir, &output),
+        Command::Restore { input } => transfer::restore(&options.data_dir, &input),
         command => run_data_command(&options, command),
     }
 }
@@ -312,6 +340,21 @@ where
             "doctor" => {
                 command = Some(Command::Doctor);
                 index += 1;
+            }
+            "export" => {
+                let (format, output, consumed) = parse_export_command(&arguments[index + 1..])?;
+                command = Some(Command::Export { format, output });
+                index += consumed + 1;
+            }
+            "backup" => {
+                let (output, consumed) = parse_output_command(&arguments[index + 1..], "backup")?;
+                command = Some(Command::Backup { output });
+                index += consumed + 1;
+            }
+            "restore" => {
+                let (input, consumed) = parse_input_command(&arguments[index + 1..], "restore")?;
+                command = Some(Command::Restore { input });
+                index += consumed + 1;
             }
             "add-part" => {
                 command = Some(Command::AddPart(parse_part_input(&arguments[index + 1..])?));
@@ -983,6 +1026,57 @@ fn parse_build_command(arguments: &[String]) -> Result<(Command, usize)> {
         }
     };
     Ok((command, arguments.len()))
+}
+
+fn parse_export_command(arguments: &[String]) -> Result<(String, PathBuf, usize)> {
+    let mut format = None;
+    let mut output = None;
+    parse_pairs(arguments, |option, value| match option {
+        "--format" => {
+            format = Some(value);
+            Ok(())
+        }
+        "--output" => {
+            output = Some(PathBuf::from(value));
+            Ok(())
+        }
+        _ => Err(AppError::InvalidArguments(format!(
+            "error: unexpected export option '{option}'"
+        ))),
+    })?;
+    Ok((
+        required_value(format, "--format")?,
+        required_value(output, "--output")?,
+        arguments.len(),
+    ))
+}
+
+fn parse_output_command(arguments: &[String], command: &str) -> Result<(PathBuf, usize)> {
+    let mut output = None;
+    parse_pairs(arguments, |option, value| match option {
+        "--output" => {
+            output = Some(PathBuf::from(value));
+            Ok(())
+        }
+        _ => Err(AppError::InvalidArguments(format!(
+            "error: unexpected {command} option '{option}'"
+        ))),
+    })?;
+    Ok((required_value(output, "--output")?, arguments.len()))
+}
+
+fn parse_input_command(arguments: &[String], command: &str) -> Result<(PathBuf, usize)> {
+    let mut input = None;
+    parse_pairs(arguments, |option, value| match option {
+        "--input" => {
+            input = Some(PathBuf::from(value));
+            Ok(())
+        }
+        _ => Err(AppError::InvalidArguments(format!(
+            "error: unexpected {command} option '{option}'"
+        ))),
+    })?;
+    Ok((required_value(input, "--input")?, arguments.len()))
 }
 
 fn parse_single_identifier(arguments: &[String], option: &str) -> Result<String> {
