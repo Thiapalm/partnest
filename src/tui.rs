@@ -27,6 +27,79 @@ enum Screen {
     Boards,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WizardKind {
+    ReceiveStock,
+    IssueStock,
+    MoveStock,
+    CheckBom,
+    PlanBuild,
+    ReserveBuild,
+    ConsumeBuild,
+    RegisterLoss,
+}
+
+#[derive(Debug)]
+struct Wizard {
+    kind: Option<WizardKind>,
+    step: usize,
+    values: Vec<String>,
+    input: String,
+}
+
+impl Wizard {
+    fn menu() -> Self {
+        Self {
+            kind: None,
+            step: 0,
+            values: Vec::new(),
+            input: String::new(),
+        }
+    }
+
+    fn start(&mut self, kind: WizardKind) {
+        self.kind = Some(kind);
+        self.step = 0;
+        self.values.clear();
+        self.input.clear();
+    }
+
+    fn prompt(&self) -> &'static str {
+        match self.kind {
+            Some(WizardKind::ReceiveStock) => {
+                ["Componente", "Quantidade", "Local", "Lote (opcional)"][self.step]
+            }
+            Some(WizardKind::IssueStock) => {
+                ["Componente", "Quantidade", "Local", "Motivo"][self.step]
+            }
+            Some(WizardKind::MoveStock) => {
+                ["Componente", "Quantidade", "Origem", "Destino"][self.step]
+            }
+            Some(WizardKind::CheckBom | WizardKind::PlanBuild) => ["Placa", "Revisão"][self.step],
+            Some(WizardKind::ReserveBuild) => ["Placa", "Revisão", "Quantidade"][self.step],
+            Some(WizardKind::ConsumeBuild) => ["ID da ordem", "Quantidade"][self.step],
+            Some(WizardKind::RegisterLoss) => {
+                ["ID da ordem", "Componente", "Quantidade", "Motivo"][self.step]
+            }
+            None => "",
+        }
+    }
+
+    fn prompts(&self) -> usize {
+        match self.kind {
+            Some(
+                WizardKind::ReceiveStock
+                | WizardKind::IssueStock
+                | WizardKind::MoveStock
+                | WizardKind::RegisterLoss,
+            ) => 4,
+            Some(WizardKind::CheckBom | WizardKind::PlanBuild | WizardKind::ConsumeBuild) => 2,
+            Some(WizardKind::ReserveBuild) => 3,
+            None => 0,
+        }
+    }
+}
+
 #[derive(Debug)]
 struct App {
     data_dir: PathBuf,
@@ -36,6 +109,7 @@ struct App {
     boards: String,
     status: String,
     command_line: Option<String>,
+    wizard: Option<Wizard>,
 }
 
 impl App {
@@ -49,6 +123,7 @@ impl App {
             status: "Press p for parts, s for stock, b for boards, r to refresh, q to quit."
                 .to_owned(),
             command_line: None,
+            wizard: None,
         }
     }
 
@@ -75,10 +150,19 @@ impl App {
         if self.command_line.is_some() {
             return self.handle_command_key(key);
         }
+        if self.wizard.is_some() {
+            return self.handle_wizard_key(key);
+        }
         match key.code {
             KeyCode::Char('q') | KeyCode::Esc => true,
             KeyCode::Char(':') => {
                 self.command_line = Some(String::new());
+                false
+            }
+            KeyCode::Char('a') => {
+                self.wizard = Some(Wizard::menu());
+                "Choose an action: 1 receive, 2 issue, 3 move, 4 BOM check, 5 plan, 6 reserve, 7 consume, 8 loss."
+                    .clone_into(&mut self.status);
                 false
             }
             KeyCode::Char('p') => {
@@ -86,6 +170,7 @@ impl App {
                 "Parts selected.".clone_into(&mut self.status);
                 false
             }
+
             KeyCode::Char('s') => {
                 self.screen = Screen::Stock;
                 "Stock selected.".clone_into(&mut self.status);
@@ -104,6 +189,55 @@ impl App {
             }
             _ => false,
         }
+    }
+
+    fn handle_wizard_key(&mut self, key: KeyEvent) -> bool {
+        if key.code == KeyCode::Esc {
+            self.wizard = None;
+            "Action cancelled.".clone_into(&mut self.status);
+            return false;
+        }
+        let Some(wizard) = &mut self.wizard else {
+            return false;
+        };
+        if wizard.kind.is_none() {
+            if let KeyCode::Char(choice) = key.code {
+                let kind = match choice {
+                    '1' => Some(WizardKind::ReceiveStock),
+                    '2' => Some(WizardKind::IssueStock),
+                    '3' => Some(WizardKind::MoveStock),
+                    '4' => Some(WizardKind::CheckBom),
+                    '5' => Some(WizardKind::PlanBuild),
+                    '6' => Some(WizardKind::ReserveBuild),
+                    '7' => Some(WizardKind::ConsumeBuild),
+                    '8' => Some(WizardKind::RegisterLoss),
+                    _ => None,
+                };
+                if let Some(kind) = kind {
+                    wizard.start(kind);
+                }
+            }
+            return false;
+        }
+        match key.code {
+            KeyCode::Char(character) => wizard.input.push(character),
+            KeyCode::Backspace => {
+                wizard.input.pop();
+            }
+            KeyCode::Enter => {
+                let value = std::mem::take(&mut wizard.input);
+                wizard.values.push(value);
+                wizard.step += 1;
+                if wizard.step == wizard.prompts() {
+                    let values = std::mem::take(&mut wizard.values);
+                    let kind = wizard.kind.expect("wizard kind should be selected");
+                    self.wizard = None;
+                    self.execute_tokens(wizard_tokens(kind, &values));
+                }
+            }
+            _ => {}
+        }
+        false
     }
 
     fn handle_command_key(&mut self, key: KeyEvent) -> bool {
@@ -144,6 +278,10 @@ impl App {
             "The TUI is already running.".clone_into(&mut self.status);
             return;
         }
+        self.execute_tokens(tokens);
+    }
+
+    fn execute_tokens(&mut self, tokens: Vec<String>) {
         let mut arguments = vec![
             "--data-dir".to_owned(),
             self.data_dir.to_string_lossy().into_owned(),
@@ -225,26 +363,33 @@ fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
         .block(Block::default().borders(Borders::ALL).title("PartNest"));
     frame.render_widget(tabs, layout[0]);
 
-    let content = match app.screen {
-        Screen::Parts => &app.parts,
-        Screen::Stock => &app.stock,
-        Screen::Boards => &app.boards,
+    let (title, content) = if let Some(wizard) = &app.wizard {
+        ("Guided actions", wizard_display(wizard))
+    } else {
+        let content = match app.screen {
+            Screen::Parts => app.parts.clone(),
+            Screen::Stock => app.stock.clone(),
+            Screen::Boards => app.boards.clone(),
+        };
+        let title = match app.screen {
+            Screen::Parts => "Catalog",
+            Screen::Stock => "Stock balances",
+            Screen::Boards => "Boards and BOM revisions",
+        };
+        (title, content)
     };
-    let title = match app.screen {
-        Screen::Parts => "Catalog",
-        Screen::Stock => "Stock balances",
-        Screen::Boards => "Boards and BOM revisions",
-    };
-    let body = Paragraph::new(content.as_str())
+    let body = Paragraph::new(content)
         .block(Block::default().borders(Borders::ALL).title(title))
         .wrap(Wrap { trim: false });
     frame.render_widget(body, layout[1]);
 
     let status_text = if let Some(command) = &app.command_line {
         format!(": {command}")
+    } else if app.wizard.is_some() {
+        " Enter next  Esc cancel".to_owned()
     } else {
         format!(
-            " p parts  s stock  b boards  : command  r refresh  q quit  |  {}",
+            " p parts  s stock  b boards  a actions  : advanced  r refresh  q quit  |  {}",
             app.status
         )
     };
@@ -263,6 +408,131 @@ fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
         Span::raw(status_text),
     ]));
     frame.render_widget(status, layout[2]);
+}
+
+fn wizard_display(wizard: &Wizard) -> String {
+    if wizard.kind.is_none() {
+        return "Ações guiadas\n\n\
+                1  Receber estoque\n\
+                2  Retirar estoque\n\
+                3  Transferir estoque\n\
+                4  Verificar BOM\n\
+                5  Planejar montagem\n\
+                6  Reservar montagem\n\
+                7  Consumir montagem\n\
+                8  Registrar perda\n\n\
+                Escolha uma opção ou pressione Esc."
+            .to_owned();
+    }
+    format!(
+        "Ação: {}\n\nCampo {}/{}\n{}: {}",
+        wizard_title(wizard.kind.expect("wizard kind")),
+        wizard.step + 1,
+        wizard.prompts(),
+        wizard.prompt(),
+        wizard.input
+    )
+}
+
+fn wizard_title(kind: WizardKind) -> &'static str {
+    match kind {
+        WizardKind::ReceiveStock => "Receber estoque",
+        WizardKind::IssueStock => "Retirar estoque",
+        WizardKind::MoveStock => "Transferir estoque",
+        WizardKind::CheckBom => "Verificar BOM",
+        WizardKind::PlanBuild => "Planejar montagem",
+        WizardKind::ReserveBuild => "Reservar montagem",
+        WizardKind::ConsumeBuild => "Consumir montagem",
+        WizardKind::RegisterLoss => "Registrar perda",
+    }
+}
+
+fn wizard_tokens(kind: WizardKind, values: &[String]) -> Vec<String> {
+    match kind {
+        WizardKind::ReceiveStock => {
+            let mut tokens = vec![
+                "stock-in".to_owned(),
+                "--part".to_owned(),
+                values[0].clone(),
+                "--quantity".to_owned(),
+                values[1].clone(),
+                "--location".to_owned(),
+                values[2].clone(),
+            ];
+            if !values[3].is_empty() {
+                tokens.extend(["--lot".to_owned(), values[3].clone()]);
+            }
+            tokens
+        }
+        WizardKind::IssueStock => vec![
+            "stock-out".to_owned(),
+            "--part".to_owned(),
+            values[0].clone(),
+            "--quantity".to_owned(),
+            values[1].clone(),
+            "--location".to_owned(),
+            values[2].clone(),
+            "--reason".to_owned(),
+            values[3].clone(),
+        ],
+        WizardKind::MoveStock => vec![
+            "stock-move".to_owned(),
+            "--part".to_owned(),
+            values[0].clone(),
+            "--quantity".to_owned(),
+            values[1].clone(),
+            "--from".to_owned(),
+            values[2].clone(),
+            "--to".to_owned(),
+            values[3].clone(),
+        ],
+        WizardKind::CheckBom => vec![
+            "bom".to_owned(),
+            "check".to_owned(),
+            "--board".to_owned(),
+            values[0].clone(),
+            "--revision".to_owned(),
+            values[1].clone(),
+        ],
+        WizardKind::PlanBuild => vec![
+            "build".to_owned(),
+            "plan".to_owned(),
+            "--board".to_owned(),
+            values[0].clone(),
+            "--revision".to_owned(),
+            values[1].clone(),
+        ],
+        WizardKind::ReserveBuild => vec![
+            "build".to_owned(),
+            "reserve".to_owned(),
+            "--board".to_owned(),
+            values[0].clone(),
+            "--revision".to_owned(),
+            values[1].clone(),
+            "--quantity".to_owned(),
+            values[2].clone(),
+        ],
+        WizardKind::ConsumeBuild => vec![
+            "build".to_owned(),
+            "consume".to_owned(),
+            "--order".to_owned(),
+            values[0].clone(),
+            "--quantity".to_owned(),
+            values[1].clone(),
+        ],
+        WizardKind::RegisterLoss => vec![
+            "build".to_owned(),
+            "loss".to_owned(),
+            "--order".to_owned(),
+            values[0].clone(),
+            "--part".to_owned(),
+            values[1].clone(),
+            "--quantity".to_owned(),
+            values[2].clone(),
+            "--reason".to_owned(),
+            values[3].clone(),
+        ],
+    }
 }
 
 fn tokenize(command: &str) -> std::result::Result<Vec<String>, String> {
@@ -337,6 +607,30 @@ mod tests {
         app.execute_command("stock-in --part LM7805 --quantity 2 --location Drawer");
         app.execute_command("stock");
         assert!(app.status.contains("PART-1"), "{}", app.status);
+        std::fs::remove_dir_all(data_dir).expect("temporary data should be removed");
+    }
+
+    #[test]
+    fn guided_stock_receipt_avoids_command_syntax() {
+        let data_dir =
+            std::env::temp_dir().join(format!("partnest-tui-guided-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data_dir);
+        let mut app = App::new(data_dir.clone());
+        app.execute_command("init");
+        app.execute_command(
+            "add-part --part-number PART-1 --company-part-number CMP-1 \
+             --manufacturer TI --manufacturer-part-number LM7805 --description Regulator",
+        );
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        app.handle_key(key(KeyCode::Char('a')));
+        app.handle_key(key(KeyCode::Char('1')));
+        for value in ["LM7805", "2", "Drawer", ""] {
+            for character in value.chars() {
+                app.handle_key(key(KeyCode::Char(character)));
+            }
+            app.handle_key(key(KeyCode::Enter));
+        }
+        assert!(app.status.contains("Added 2.000 units"));
         std::fs::remove_dir_all(data_dir).expect("temporary data should be removed");
     }
 }
