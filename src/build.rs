@@ -31,6 +31,82 @@ struct Requirement {
     expected_loss: f64,
 }
 
+pub(crate) fn cancel(connection: &Connection, order_id: i64) -> Result<String> {
+    let transaction = connection
+        .unchecked_transaction()
+        .map_err(operation_error)?;
+    let status: String = transaction
+        .query_row(
+            "SELECT status FROM build_orders
+             WHERE id = ?1 AND status IN ('reserved', 'in_progress')",
+            params![order_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(operation_error)?
+        .ok_or_else(|| AppError::Operation("build order cannot be cancelled".to_owned()))?;
+    if status == "completed" {
+        return Err(AppError::Operation(
+            "completed build orders cannot be cancelled".to_owned(),
+        ));
+    }
+
+    let mut statement = transaction
+        .prepare(
+            "SELECT id, part_id, location_id, quantity_reserved,
+                    quantity_consumed, quantity_released
+             FROM build_reservations
+             WHERE build_order_id = ?1",
+        )
+        .map_err(operation_error)?;
+    let reservations = statement
+        .query_map(params![order_id], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, f64>(3)?,
+                row.get::<_, f64>(4)?,
+                row.get::<_, f64>(5)?,
+            ))
+        })
+        .map_err(operation_error)?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(operation_error)?;
+    for (reservation_id, part_id, location_id, reserved, consumed, released) in reservations {
+        let remaining = reserved - consumed - released;
+        if remaining <= f64::EPSILON {
+            continue;
+        }
+        transaction
+            .execute(
+                "UPDATE stock_balances
+                 SET quantity_reserved = quantity_reserved - ?1,
+                     quantity_available = quantity_available + ?1,
+                     updated_at = CURRENT_TIMESTAMP
+                 WHERE part_id = ?2 AND location_id = ?3",
+                params![remaining, part_id, location_id],
+            )
+            .map_err(operation_error)?;
+        transaction
+            .execute(
+                "UPDATE build_reservations
+                 SET quantity_released = quantity_released + ?1 WHERE id = ?2",
+                params![remaining, reservation_id],
+            )
+            .map_err(operation_error)?;
+    }
+    drop(statement);
+    transaction
+        .execute(
+            "UPDATE build_orders SET status = 'cancelled' WHERE id = ?1",
+            params![order_id],
+        )
+        .map_err(operation_error)?;
+    transaction.commit().map_err(operation_error)?;
+    Ok(format!("Cancelled build order {order_id}"))
+}
+
 pub(crate) fn apply_migration(connection: &Connection) -> Result<()> {
     connection
         .execute_batch(
@@ -390,7 +466,9 @@ fn operation_error(error: impl std::fmt::Display) -> AppError {
 mod tests {
     use rusqlite::Connection;
 
-    use super::{BuildConsumeInput, BuildReserveInput, apply_migration, consume, plan, reserve};
+    use super::{
+        BuildConsumeInput, BuildReserveInput, apply_migration, cancel, consume, plan, reserve,
+    };
     use crate::{
         bom::{
             BoardInput, BomImportInput, apply_migration as apply_bom_migration, create_board,
@@ -485,5 +563,8 @@ mod tests {
         .expect("consume should work");
         let stock = crate::inventory::stock(&connection, None).expect("stock should work");
         assert!(stock.contains("\t2.000\t1.000\t1.000"));
+        cancel(&connection, 1).expect("cancel should work");
+        let stock = crate::inventory::stock(&connection, None).expect("stock should work");
+        assert!(stock.contains("\t2.000\t0.000\t2.000"));
     }
 }

@@ -166,6 +166,11 @@ struct BuildLossForm {
     reason: String,
 }
 
+#[derive(Debug, Deserialize)]
+struct BuildCancelForm {
+    order_id: i64,
+}
+
 pub(crate) fn serve(
     data_dir: PathBuf,
     language: Language,
@@ -225,6 +230,7 @@ fn router(state: Arc<AppState>) -> Router {
         .route("/build/reserve", post(build_reserve))
         .route("/build/consume", post(build_consume))
         .route("/build/loss", post(build_loss))
+        .route("/build/cancel", post(build_cancel))
         .with_state(state)
 }
 
@@ -693,6 +699,11 @@ async fn boards(State(state): State<Arc<AppState>>) -> ResultHtml {
                <input name=\"quantity\" type=\"number\" step=\"any\" min=\"0\" placeholder=\"{}\" required>
                <input name=\"reason\" placeholder=\"{}\" required>
                <button type=\"submit\">{}</button>
+             </form>
+             <h2>{}</h2>
+             <form method=\"post\" action=\"/build/cancel\">
+               <input name=\"order_id\" type=\"number\" min=\"1\" placeholder=\"{}\" required>
+               <button type=\"submit\">{}</button>
              </form>",
             if pt { "Início" } else { "Home" },
             escape_html(&rows),
@@ -740,6 +751,9 @@ async fn boards(State(state): State<Arc<AppState>>) -> ResultHtml {
             if pt { "Quantidade" } else { "Quantity" },
             if pt { "Motivo" } else { "Reason" },
             if pt { "Registrar" } else { "Register" },
+            if pt { "Cancelar montagem" } else { "Cancel build" },
+            if pt { "ID da ordem" } else { "Order ID" },
+            if pt { "Cancelar" } else { "Cancel" },
         ),
     )))
 }
@@ -913,6 +927,22 @@ async fn build_loss(
             reason: form.reason,
         },
     )?;
+    Ok(Html(page(
+        &state,
+        "PartNest",
+        &format!(
+            "<p>{}</p><p><a href=\"/boards\">Back to boards</a></p>",
+            escape_html(&result)
+        ),
+    )))
+}
+
+async fn build_cancel(
+    State(state): State<Arc<AppState>>,
+    Form(form): Form<BuildCancelForm>,
+) -> ResultHtml {
+    let connection = connection(&state)?;
+    let result = build::cancel(&connection, form.order_id)?;
     Ok(Html(page(
         &state,
         "PartNest",

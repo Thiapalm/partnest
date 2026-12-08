@@ -81,6 +81,7 @@ COMMANDS:
     build reserve     Reserve stock for a build
     build consume     Consume stock for a build
     build loss        Register assembly loss
+    build cancel      Cancel a build and release reservations
     export            Export data as JSON
     backup            Create a database backup
     restore           Restore a database backup
@@ -124,6 +125,7 @@ COMANDOS:
     build reserve     Reserva estoque para uma montagem
     build consume     Consome estoque de uma montagem
     build loss        Registra perda durante a montagem
+    build cancel      Cancela montagem e libera reservas
     export            Exporta dados em JSON
     backup            Cria um backup do banco
     restore           Restaura um backup do banco
@@ -225,6 +227,9 @@ enum Command {
     BuildReserve(build::BuildReserveInput),
     BuildConsume(build::BuildConsumeInput),
     BuildLoss(build::BuildLossInput),
+    BuildCancel {
+        order_id: i64,
+    },
     Export {
         format: String,
         output: PathBuf,
@@ -273,6 +278,9 @@ where
         Command::BuildReserve(input) => run_data_command(&options, Command::BuildReserve(input)),
         Command::BuildConsume(input) => run_data_command(&options, Command::BuildConsume(input)),
         Command::BuildLoss(input) => run_data_command(&options, Command::BuildLoss(input)),
+        Command::BuildCancel { order_id } => {
+            run_data_command(&options, Command::BuildCancel { order_id })
+        }
         Command::Export { format, output } => {
             if format == "json" {
                 transfer::export_json(&options.data_dir, &output)
@@ -1019,6 +1027,9 @@ fn parse_build_command(arguments: &[String]) -> Result<(Command, usize)> {
             quantity: required_value(quantity, "--quantity")?,
             reason: required_value(reason, "--reason")?,
         }),
+        "cancel" => Command::BuildCancel {
+            order_id: required_value(order_id, "--order")?,
+        },
         _ => {
             return Err(AppError::InvalidArguments(format!(
                 "error: unsupported build subcommand '{subcommand}'"
@@ -1216,6 +1227,7 @@ fn run_data_command(options: &Options, command: Command) -> Result<String> {
         Command::BuildReserve(input) => build::reserve(&connection, &input),
         Command::BuildConsume(input) => build::consume(&connection, &input),
         Command::BuildLoss(input) => build::loss(&connection, &input),
+        Command::BuildCancel { order_id } => build::cancel(&connection, order_id),
         _ => Err(AppError::InvalidArguments(
             "unsupported catalog command".to_owned(),
         )),

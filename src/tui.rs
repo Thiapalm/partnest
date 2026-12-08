@@ -48,6 +48,7 @@ enum WizardKind {
     Export,
     Backup,
     Restore,
+    CancelBuild,
 }
 
 #[derive(Debug)]
@@ -124,6 +125,7 @@ impl Wizard {
             Some(WizardKind::Export) => ["Arquivo JSON de saída"][self.step],
             Some(WizardKind::Backup) => ["Arquivo de backup de saída"][self.step],
             Some(WizardKind::Restore) => ["Arquivo de backup de entrada"][self.step],
+            Some(WizardKind::CancelBuild) => ["ID da ordem"][self.step],
             None => "",
         }
     }
@@ -147,7 +149,12 @@ impl Wizard {
             Some(WizardKind::ReserveBuild | WizardKind::ImportBom | WizardKind::AddAlias) => 3,
             Some(WizardKind::AddPart | WizardKind::AddReference) => 6,
             Some(WizardKind::AddParameter) => 5,
-            Some(WizardKind::Export | WizardKind::Backup | WizardKind::Restore) => 1,
+            Some(
+                WizardKind::Export
+                | WizardKind::Backup
+                | WizardKind::Restore
+                | WizardKind::CancelBuild,
+            ) => 1,
             None => 0,
         }
     }
@@ -214,7 +221,7 @@ impl App {
             }
             KeyCode::Char('a') => {
                 self.wizard = Some(Wizard::menu());
-                "Ações: 1 receber, 2 retirar, 3 transferir, 4 BOM, 5 planejar, 6 reservar, 7 consumir, 8 perda, 9 componente, 0 placa, i importar, l compras, r referência, y alias, t parâmetro, g tag, e exportar, k backup, z restaurar."
+                "Ações: 1 receber, 2 retirar, 3 transferir, 4 BOM, 5 planejar, 6 reservar, 7 consumir, 8 perda, 9 componente, 0 placa, i importar, l compras, r referência, y alias, t parâmetro, g tag, e exportar, k backup, z restaurar, c cancelar montagem."
                     .clone_into(&mut self.status);
                 false
             }
@@ -275,6 +282,7 @@ impl App {
                     'e' => Some(WizardKind::Export),
                     'k' => Some(WizardKind::Backup),
                     'z' => Some(WizardKind::Restore),
+                    'c' => Some(WizardKind::CancelBuild),
                     _ => None,
                 };
                 if let Some(kind) = kind {
@@ -496,6 +504,7 @@ fn wizard_display(wizard: &Wizard) -> String {
                 e  Exportar JSON\n\n\
                 k  Criar backup\n\
                 z  Restaurar backup\n\n\
+                c  Cancelar montagem\n\n\
                 Escolha uma opção ou pressione Esc."
             .to_owned();
     }
@@ -530,6 +539,7 @@ fn wizard_title(kind: WizardKind) -> &'static str {
         WizardKind::Export => "Exportar JSON",
         WizardKind::Backup => "Criar backup",
         WizardKind::Restore => "Restaurar backup",
+        WizardKind::CancelBuild => "Cancelar montagem",
     }
 }
 
@@ -742,6 +752,12 @@ fn wizard_tokens(kind: WizardKind, values: &[String]) -> Vec<String> {
         WizardKind::Restore => vec![
             "restore".to_owned(),
             "--input".to_owned(),
+            values[0].clone(),
+        ],
+        WizardKind::CancelBuild => vec![
+            "build".to_owned(),
+            "cancel".to_owned(),
+            "--order".to_owned(),
             values[0].clone(),
         ],
     }
