@@ -3,7 +3,7 @@ use std::{fmt::Write as _, net::SocketAddr, path::PathBuf, sync::Arc};
 use axum::{
     Form, Router,
     extract::{Multipart, Query, State},
-    http::StatusCode,
+    http::{StatusCode, header},
     response::{Html, IntoResponse, Json, Response},
     routing::{get, post},
 };
@@ -389,6 +389,8 @@ pub(crate) fn serve(
 fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/", get(index))
+        .route("/assets/app.css", get(asset_css))
+        .route("/assets/app.js", get(asset_js))
         .route("/health", get(health))
         .route("/api/v1/health", get(api_health))
         .route("/api/v1/openapi.json", get(openapi))
@@ -451,6 +453,23 @@ fn router(state: Arc<AppState>) -> Router {
 
 async fn health() -> &'static str {
     "ok"
+}
+
+async fn asset_css() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
+        include_str!("../web/app.css"),
+    )
+}
+
+async fn asset_js() -> impl IntoResponse {
+    (
+        [(
+            header::CONTENT_TYPE,
+            "application/javascript; charset=utf-8",
+        )],
+        include_str!("../web/app.js"),
+    )
 }
 
 async fn api_health() -> Json<Value> {
@@ -3095,7 +3114,7 @@ fn page(state: &AppState, title: &str, body: &str) -> String {
                                        .sidebar a {{ flex: 1 1 140px; }} }}
           @media (max-width: 650px) {{ .shell {{ padding: 13px; }} main {{ padding: 18px; }}
                                        .topbar {{ align-items: flex-start; flex-direction: column; }} }}
-          </style></head><body>
+          </style><link rel=\"stylesheet\" href=\"/assets/app.css\"></head><body>
           <div class=\"shell\">
             <header class=\"topbar\">
               <a class=\"brand\" href=\"/\"><span class=\"brand-mark\">P</span><span><strong>PartNest</strong><small>{}</small></span></a>
@@ -3176,7 +3195,7 @@ fn page(state: &AppState, title: &str, body: &str) -> String {
                 }});
               }}
             }})();
-          </script></body></html>",
+          </script><script src=\"/assets/app.js\"></script></body></html>",
         if pt { "pt-BR" } else { "en" },
         escape_html(title),
          if pt { "offline · banco local" } else { "offline · local database" },
