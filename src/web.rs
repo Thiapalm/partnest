@@ -11,7 +11,8 @@ use serde::Deserialize;
 use tokio::runtime::Builder;
 
 use crate::{
-    AppError, Language, Result, apply_migrations, catalog, database_path, inventory, open_database,
+    AppError, Language, Result, apply_migrations, bom, catalog, database_path, inventory,
+    open_database,
 };
 
 impl IntoResponse for AppError {
@@ -71,6 +72,25 @@ struct StockQuery {
     search: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+struct BoardForm {
+    name: String,
+    description: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct BomImportForm {
+    board: String,
+    revision: String,
+    file: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct BomQuery {
+    board: String,
+    revision: String,
+}
+
 pub(crate) fn serve(
     data_dir: PathBuf,
     language: Language,
@@ -114,6 +134,11 @@ fn router(state: Arc<AppState>) -> Router {
         .route("/stock/in", post(stock_in))
         .route("/stock/out", post(stock_out))
         .route("/stock/move", post(stock_move))
+        .route("/boards", get(boards))
+        .route("/boards/add", post(add_board))
+        .route("/bom/import", post(import_bom))
+        .route("/bom/check", get(check_bom))
+        .route("/bom/purchase-list", post(purchase_list))
         .with_state(state)
 }
 
@@ -128,7 +153,7 @@ async fn index(State(state): State<Arc<AppState>>) -> Html<String> {
         if pt { "Painel" } else { "Dashboard" },
         &format!(
             "<p>{}</p>
-             <nav><a href=\"/parts\">{}</a> · <a href=\"/stock\">{}</a></nav>
+             <nav><a href=\"/parts\">{}</a> · <a href=\"/stock\">{}</a> · <a href=\"/boards\">{}</a></nav>
              <h2>{}</h2>
              <form method=\"post\" action=\"/parts/add\">
                <label>Part number <input name=\"part_number\" required></label>
@@ -146,6 +171,7 @@ async fn index(State(state): State<Arc<AppState>>) -> Html<String> {
             },
             if pt { "Componentes" } else { "Parts" },
             if pt { "Estoque" } else { "Stock" },
+            if pt { "Placas e BOMs" } else { "Boards and BOMs" },
             if pt { "Adicionar componente" } else { "Add component" },
             if pt { "Salvar" } else { "Save" }
         ),
@@ -282,6 +308,163 @@ async fn stock_move(
         &state,
         "PartNest",
         "<p>Stock moved.</p><p><a href=\"/stock\">Back to stock</a></p>",
+    )))
+}
+
+async fn boards(State(state): State<Arc<AppState>>) -> ResultHtml {
+    let connection = connection(&state)?;
+    let rows = bom::list_boards(&connection)?;
+    let pt = matches!(state.language, Language::PortugueseBrazil);
+    Ok(Html(page(
+        &state,
+        if pt {
+            "Placas e BOMs"
+        } else {
+            "Boards and BOMs"
+        },
+        &format!(
+            "<p><a href=\"/\">{}</a></p>
+             <pre>{}</pre>
+             <h2>{}</h2>
+             <form method=\"post\" action=\"/boards/add\">
+               <input name=\"name\" placeholder=\"{}\" required>
+               <input name=\"description\" placeholder=\"{}\">
+               <button type=\"submit\">{}</button>
+             </form>
+             <h2>{}</h2>
+             <form method=\"post\" action=\"/bom/import\">
+               <input name=\"board\" placeholder=\"{}\" required>
+               <input name=\"revision\" placeholder=\"{}\" required>
+               <input name=\"file\" placeholder=\"{}\" required>
+               <button type=\"submit\">{}</button>
+             </form>
+             <h2>{}</h2>
+             <form method=\"get\" action=\"/bom/check\">
+               <input name=\"board\" placeholder=\"{}\" required>
+               <input name=\"revision\" placeholder=\"{}\" required>
+               <button type=\"submit\">{}</button>
+             </form>",
+            if pt { "Início" } else { "Home" },
+            escape_html(&rows),
+            if pt { "Adicionar placa" } else { "Add board" },
+            if pt { "Nome da placa" } else { "Board name" },
+            if pt { "Descrição" } else { "Description" },
+            if pt { "Salvar" } else { "Save" },
+            if pt {
+                "Importar BOM KiCad"
+            } else {
+                "Import KiCad BOM"
+            },
+            if pt { "Placa" } else { "Board" },
+            if pt { "Revisão" } else { "Revision" },
+            if pt {
+                "Caminho local do CSV"
+            } else {
+                "Local CSV path"
+            },
+            if pt { "Importar" } else { "Import" },
+            if pt {
+                "Verificar disponibilidade"
+            } else {
+                "Check availability"
+            },
+            if pt { "Placa" } else { "Board" },
+            if pt { "Revisão" } else { "Revision" },
+            if pt { "Verificar" } else { "Check" },
+        ),
+    )))
+}
+
+async fn add_board(State(state): State<Arc<AppState>>, Form(form): Form<BoardForm>) -> ResultHtml {
+    let connection = connection(&state)?;
+    bom::create_board(
+        &connection,
+        &bom::BoardInput {
+            name: form.name,
+            description: form.description,
+        },
+    )?;
+    Ok(Html(page(
+        &state,
+        "PartNest",
+        "<p>Board saved.</p><p><a href=\"/boards\">Back to boards</a></p>",
+    )))
+}
+
+async fn import_bom(
+    State(state): State<Arc<AppState>>,
+    Form(form): Form<BomImportForm>,
+) -> ResultHtml {
+    let connection = connection(&state)?;
+    let result = bom::import_bom(
+        &connection,
+        &bom::BomImportInput {
+            board: form.board,
+            revision: form.revision,
+            file: form.file.into(),
+        },
+    )?;
+    Ok(Html(page(
+        &state,
+        "PartNest",
+        &format!(
+            "<p>{}</p><p><a href=\"/boards\">Back to boards</a></p>",
+            escape_html(&result)
+        ),
+    )))
+}
+
+async fn check_bom(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<BomQuery>,
+) -> ResultHtml {
+    let connection = connection(&state)?;
+    let result = bom::check_bom(&connection, &query.board, &query.revision)?;
+    let pt = matches!(state.language, Language::PortugueseBrazil);
+    Ok(Html(page(
+        &state,
+        if pt {
+            "Verificação da BOM"
+        } else {
+            "BOM check"
+        },
+        &format!(
+            "<p><a href=\"/boards\">{}</a></p><pre>{}</pre>
+             <form method=\"post\" action=\"/bom/purchase-list\">
+               <input type=\"hidden\" name=\"board\" value=\"{}\">
+               <input type=\"hidden\" name=\"revision\" value=\"{}\">
+               <button type=\"submit\">{}</button>
+             </form>",
+            if pt {
+                "Voltar para placas"
+            } else {
+                "Back to boards"
+            },
+            escape_html(&result),
+            escape_html(&query.board),
+            escape_html(&query.revision),
+            if pt {
+                "Gerar lista de compras"
+            } else {
+                "Create purchase list"
+            },
+        ),
+    )))
+}
+
+async fn purchase_list(
+    State(state): State<Arc<AppState>>,
+    Form(form): Form<BomQuery>,
+) -> ResultHtml {
+    let connection = connection(&state)?;
+    let result = bom::create_purchase_list(&connection, &form.board, &form.revision)?;
+    Ok(Html(page(
+        &state,
+        "PartNest",
+        &format!(
+            "<p>{}</p><p><a href=\"/boards\">Back to boards</a></p>",
+            escape_html(&result)
+        ),
     )))
 }
 

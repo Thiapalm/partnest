@@ -96,6 +96,29 @@ pub(crate) fn create_board(connection: &Connection, input: &BoardInput) -> Resul
     Ok(format!("Created board {}", input.name))
 }
 
+pub(crate) fn list_boards(connection: &Connection) -> Result<String> {
+    let mut statement = connection
+        .prepare(
+            "SELECT b.name, COALESCE(br.name, '-')
+             FROM boards b
+             LEFT JOIN board_revisions br ON br.board_id = b.id
+             ORDER BY b.name, br.name",
+        )
+        .map_err(operation_error)?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok(format!(
+                "{}\t{}",
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?
+            ))
+        })
+        .map_err(operation_error)?;
+    rows.map(|row| row.map_err(operation_error))
+        .collect::<Result<Vec<_>>>()
+        .map(|lines| lines.join("\n"))
+}
+
 pub(crate) fn import_bom(connection: &Connection, input: &BomImportInput) -> Result<String> {
     let board_id = find_board_id(connection, &input.board)?;
     let revision_id = ensure_revision(connection, board_id, &input.revision)?;
