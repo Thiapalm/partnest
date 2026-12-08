@@ -140,6 +140,16 @@ struct BomQuery {
 }
 
 #[derive(Debug, Deserialize)]
+struct PurchaseReceiveForm {
+    list_id: i64,
+    part: String,
+    quantity: f64,
+    location: String,
+    lot: Option<String>,
+    unit_cost: Option<f64>,
+}
+
+#[derive(Debug, Deserialize)]
 struct BuildPlanQuery {
     board: String,
     revision: String,
@@ -226,6 +236,7 @@ fn router(state: Arc<AppState>) -> Router {
         .route("/bom/import", post(import_bom))
         .route("/bom/check", get(check_bom))
         .route("/bom/purchase-list", post(purchase_list))
+        .route("/bom/receive", post(receive_purchase))
         .route("/build/plan", get(build_plan))
         .route("/build/reserve", post(build_reserve))
         .route("/build/consume", post(build_consume))
@@ -674,6 +685,16 @@ async fn boards(State(state): State<Arc<AppState>>) -> ResultHtml {
                <button type=\"submit\">{}</button>
              </form>
              <h2>{}</h2>
+             <form method=\"post\" action=\"/bom/receive\">
+               <input name=\"list_id\" type=\"number\" min=\"1\" placeholder=\"{}\" required>
+               <input name=\"part\" placeholder=\"{}\" required>
+               <input name=\"quantity\" type=\"number\" step=\"any\" min=\"0\" placeholder=\"{}\" required>
+               <input name=\"location\" placeholder=\"{}\" required>
+               <input name=\"lot\" placeholder=\"{}\">
+               <input name=\"unit_cost\" type=\"number\" step=\"any\" min=\"0\" placeholder=\"{}\">
+               <button type=\"submit\">{}</button>
+             </form>
+             <h2>{}</h2>
              <form method=\"get\" action=\"/build/plan\">
                <input name=\"board\" placeholder=\"{}\" required>
                <input name=\"revision\" placeholder=\"{}\" required>
@@ -732,6 +753,14 @@ async fn boards(State(state): State<Arc<AppState>>) -> ResultHtml {
             if pt { "Placa" } else { "Board" },
             if pt { "Revisão" } else { "Revision" },
             if pt { "Verificar" } else { "Check" },
+            if pt { "Receber compra" } else { "Receive purchase" },
+            if pt { "ID da lista" } else { "List ID" },
+            if pt { "Componente" } else { "Part" },
+            if pt { "Quantidade" } else { "Quantity" },
+            if pt { "Local" } else { "Location" },
+            if pt { "Lote (opcional)" } else { "Lot (optional)" },
+            if pt { "Custo unitário (opcional)" } else { "Unit cost (optional)" },
+            if pt { "Receber" } else { "Receive" },
             if pt { "Planejar montagem" } else { "Plan build" },
             if pt { "Placa" } else { "Board" },
             if pt { "Revisão" } else { "Revision" },
@@ -847,6 +876,37 @@ async fn purchase_list(
         &format!(
             "<p>{}</p><p><a href=\"/boards\">Back to boards</a></p>",
             escape_html(&result)
+        ),
+    )))
+}
+
+async fn receive_purchase(
+    State(state): State<Arc<AppState>>,
+    Form(form): Form<PurchaseReceiveForm>,
+) -> ResultHtml {
+    let connection = connection(&state)?;
+    let result = bom::receive_purchase(
+        &connection,
+        &bom::PurchaseReceiptInput {
+            purchase_list_id: form.list_id,
+            part_identifier: form.part,
+            quantity: form.quantity,
+            location: form.location,
+            lot: form.lot,
+            unit_cost: form.unit_cost,
+        },
+    )?;
+    Ok(Html(page(
+        &state,
+        "PartNest",
+        &format!(
+            "<p>{}</p><p><a href=\"/boards\">{}</a></p>",
+            escape_html(&result),
+            if matches!(state.language, Language::PortugueseBrazil) {
+                "Voltar para placas"
+            } else {
+                "Back to boards"
+            }
         ),
     )))
 }

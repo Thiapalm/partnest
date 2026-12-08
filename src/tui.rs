@@ -41,6 +41,7 @@ enum WizardKind {
     CreateBoard,
     ImportBom,
     PurchaseList,
+    PurchaseReceive,
     AddReference,
     AddAlias,
     AddParameter,
@@ -106,6 +107,27 @@ impl Wizard {
                     ["Placa", "Revisão"][self.step]
                 } else {
                     ["Board", "Revision"][self.step]
+                }
+            }
+            Some(WizardKind::PurchaseReceive) => {
+                if pt {
+                    [
+                        "ID da lista",
+                        "Componente",
+                        "Quantidade",
+                        "Local",
+                        "Lote (opcional)",
+                        "Custo unitário (opcional)",
+                    ][self.step]
+                } else {
+                    [
+                        "List ID",
+                        "Part",
+                        "Quantity",
+                        "Location",
+                        "Lot (optional)",
+                        "Unit cost (optional)",
+                    ][self.step]
                 }
             }
             Some(WizardKind::ReserveBuild) => {
@@ -252,8 +274,8 @@ impl Wizard {
                 | WizardKind::CreateBoard
                 | WizardKind::AddTag,
             ) => 2,
+            Some(WizardKind::PurchaseReceive | WizardKind::AddPart | WizardKind::AddReference) => 6,
             Some(WizardKind::ReserveBuild | WizardKind::ImportBom | WizardKind::AddAlias) => 3,
-            Some(WizardKind::AddPart | WizardKind::AddReference) => 6,
             Some(WizardKind::AddParameter) => 5,
             Some(
                 WizardKind::Export
@@ -427,6 +449,7 @@ impl App {
                     '0' => Some(WizardKind::CreateBoard),
                     'i' => Some(WizardKind::ImportBom),
                     'l' => Some(WizardKind::PurchaseList),
+                    'n' => Some(WizardKind::PurchaseReceive),
                     'r' => Some(WizardKind::AddReference),
                     'y' => Some(WizardKind::AddAlias),
                     't' => Some(WizardKind::AddParameter),
@@ -706,6 +729,7 @@ fn wizard_display(wizard: &Wizard, language: Language) -> String {
                 0  Criar placa\n\
                 i  Importar BOM\n\
                 l  Gerar lista de compras\n\n\
+                n  Receber compra\n\n\
                 r  Adicionar referência\n\
                 y  Adicionar alias\n\
                 t  Adicionar parâmetro\n\
@@ -729,6 +753,7 @@ fn wizard_display(wizard: &Wizard, language: Language) -> String {
                 0  Create board\n\
                 i  Import BOM\n\
                 l  Generate purchase list\n\n\
+                n  Receive purchase\n\n\
                 r  Add reference\n\
                 y  Add alias\n\
                 t  Add parameter\n\
@@ -839,6 +864,13 @@ fn wizard_title(kind: WizardKind, language: Language) -> &'static str {
                 "Gerar lista de compras"
             } else {
                 "Generate purchase list"
+            }
+        }
+        WizardKind::PurchaseReceive => {
+            if pt {
+                "Receber compra"
+            } else {
+                "Receive purchase"
             }
         }
         WizardKind::AddReference => {
@@ -1035,6 +1067,27 @@ fn wizard_tokens(kind: WizardKind, values: &[String]) -> Vec<String> {
             "--revision".to_owned(),
             values[1].clone(),
         ],
+        WizardKind::PurchaseReceive => {
+            let mut tokens = vec![
+                "bom".to_owned(),
+                "receive".to_owned(),
+                "--list".to_owned(),
+                values[0].clone(),
+                "--part".to_owned(),
+                values[1].clone(),
+                "--quantity".to_owned(),
+                values[2].clone(),
+                "--location".to_owned(),
+                values[3].clone(),
+            ];
+            if !values[4].is_empty() {
+                tokens.extend(["--lot".to_owned(), values[4].clone()]);
+            }
+            if !values[5].is_empty() {
+                tokens.extend(["--unit-cost".to_owned(), values[5].clone()]);
+            }
+            tokens
+        }
         WizardKind::AddReference => {
             let mut tokens = vec![
                 "reference".to_owned(),

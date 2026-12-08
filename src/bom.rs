@@ -3,7 +3,7 @@ use std::{collections::HashMap, fmt::Write as _, fs::File, path::PathBuf};
 use csv::{ReaderBuilder, StringRecord};
 use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::{AppError, Result, catalog};
+use crate::{AppError, Result, catalog, inventory};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct BoardInput {
@@ -26,6 +26,16 @@ struct BomRequirement {
     expected_loss: f64,
     dnp: bool,
     available: f64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct PurchaseReceiptInput {
+    pub(crate) purchase_list_id: i64,
+    pub(crate) part_identifier: String,
+    pub(crate) quantity: f64,
+    pub(crate) location: String,
+    pub(crate) lot: Option<String>,
+    pub(crate) unit_cost: Option<f64>,
 }
 
 pub(crate) fn apply_migration(connection: &Connection) -> Result<()> {
@@ -76,11 +86,52 @@ pub(crate) fn apply_migration(connection: &Connection) -> Result<()> {
                 required_quantity REAL NOT NULL,
                 available_quantity REAL NOT NULL,
                 missing_quantity REAL NOT NULL,
+                received_quantity REAL NOT NULL DEFAULT 0,
                 reason TEXT
             );
 
             CREATE INDEX IF NOT EXISTS idx_bom_lines_revision ON bom_lines(revision_id);
             CREATE INDEX IF NOT EXISTS idx_purchase_lines_list ON purchase_lines(purchase_list_id);
+            ",
+        )
+        .map_err(operation_error)
+}
+
+pub(crate) fn apply_purchase_receiving_migration(connection: &Connection) -> Result<()> {
+    let has_received_quantity = connection
+        .query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM pragma_table_info('purchase_lines')
+                WHERE name = 'received_quantity'
+            )",
+            [],
+            |row| row.get::<_, bool>(0),
+        )
+        .map_err(operation_error)?;
+    if !has_received_quantity {
+        connection
+            .execute(
+                "ALTER TABLE purchase_lines
+                 ADD COLUMN received_quantity REAL NOT NULL DEFAULT 0",
+                [],
+            )
+            .map_err(operation_error)?;
+    }
+    connection
+        .execute_batch(
+            "CREATE TABLE IF NOT EXISTS purchase_receipts (
+                id INTEGER PRIMARY KEY,
+                purchase_list_id INTEGER NOT NULL REFERENCES purchase_lists(id),
+                purchase_line_id INTEGER NOT NULL REFERENCES purchase_lines(id),
+                part_id INTEGER NOT NULL REFERENCES parts(id),
+                quantity REAL NOT NULL CHECK(quantity > 0),
+                location TEXT NOT NULL,
+                lot_code TEXT,
+                unit_cost REAL CHECK(unit_cost IS NULL OR unit_cost >= 0),
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE INDEX IF NOT EXISTS idx_purchase_receipts_list
+                ON purchase_receipts(purchase_list_id);
             ",
         )
         .map_err(operation_error)
@@ -258,6 +309,7 @@ pub(crate) fn create_purchase_list(
         if requirement.dnp {
             continue;
         }
+
         let required = requirement.quantity + requirement.expected_loss;
         let missing = (required - requirement.available).max(0.0);
         if missing <= 0.0 {
@@ -286,6 +338,115 @@ pub(crate) fn create_purchase_list(
 
     Ok(format!(
         "Created purchase list {list_id} with {lines} line(s)"
+    ))
+}
+
+#[allow(clippy::too_many_lines)]
+pub(crate) fn receive_purchase(
+    connection: &Connection,
+    input: &PurchaseReceiptInput,
+) -> Result<String> {
+    inventory::validate_quantity(input.quantity)?;
+    let transaction = connection
+        .unchecked_transaction()
+        .map_err(operation_error)?;
+    let line = transaction
+        .query_row(
+            "SELECT pl.id, pl.part_id, pl.identifier, pl.missing_quantity,
+                    pl.received_quantity, p.part_number
+             FROM purchase_lines pl
+             LEFT JOIN parts p ON p.id = pl.part_id
+             WHERE pl.purchase_list_id = ?1
+               AND (pl.identifier = ?2 OR p.part_number = ?2)
+             LIMIT 1",
+            params![input.purchase_list_id, input.part_identifier],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, Option<i64>>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, f64>(3)?,
+                    row.get::<_, f64>(4)?,
+                    row.get::<_, Option<String>>(5)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(operation_error)?
+        .ok_or_else(|| {
+            AppError::Operation(format!(
+                "purchase list {} has no line for {}",
+                input.purchase_list_id, input.part_identifier
+            ))
+        })?;
+    let part_id = line.1.ok_or_else(|| {
+        AppError::Operation(format!(
+            "purchase line {} is not linked to a catalog component",
+            line.0
+        ))
+    })?;
+    if input.quantity > line.3 - line.4 {
+        return Err(AppError::Operation(format!(
+            "receipt exceeds missing quantity: {:.3} available",
+            (line.3 - line.4).max(0.0)
+        )));
+    }
+    let canonical = line.5.unwrap_or(line.2);
+    inventory::stock_in_transaction(
+        &transaction,
+        &inventory::StockInInput {
+            part_identifier: canonical.clone(),
+            quantity: input.quantity,
+            location: input.location.clone(),
+            lot: input.lot.clone(),
+            unit_cost: input.unit_cost,
+            source: format!("purchase-list:{}", input.purchase_list_id),
+        },
+    )?;
+    transaction
+        .execute(
+            "INSERT INTO purchase_receipts
+                (purchase_list_id, purchase_line_id, part_id, quantity,
+                 location, lot_code, unit_cost)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                input.purchase_list_id,
+                line.0,
+                part_id,
+                input.quantity,
+                input.location,
+                input.lot,
+                input.unit_cost
+            ],
+        )
+        .map_err(operation_error)?;
+    transaction
+        .execute(
+            "UPDATE purchase_lines
+             SET received_quantity = received_quantity + ?1
+             WHERE id = ?2",
+            params![input.quantity, line.0],
+        )
+        .map_err(operation_error)?;
+    transaction
+        .execute(
+            "UPDATE purchase_lists
+             SET status = CASE
+                 WHEN NOT EXISTS (
+                     SELECT 1 FROM purchase_lines
+                     WHERE purchase_list_id = ?1
+                       AND received_quantity < missing_quantity
+                 ) THEN 'received'
+                 ELSE 'partial'
+             END
+             WHERE id = ?1",
+            params![input.purchase_list_id],
+        )
+        .map_err(operation_error)?;
+    transaction.commit().map_err(operation_error)?;
+    Ok(format!(
+        "Received {:.3} units of {} for purchase list {}",
+        input.quantity, canonical, input.purchase_list_id
     ))
 }
 
@@ -445,8 +606,9 @@ mod tests {
     use rusqlite::Connection;
 
     use super::{
-        BoardInput, BomImportInput, apply_migration, check_bom, create_board, create_purchase_list,
-        import_bom,
+        BoardInput, BomImportInput, PurchaseReceiptInput, apply_migration,
+        apply_purchase_receiving_migration, check_bom, create_board, create_purchase_list,
+        import_bom, receive_purchase,
     };
     use crate::{
         catalog::{PartInput, add_part, apply_migration as apply_catalog_migration},
@@ -458,6 +620,8 @@ mod tests {
         apply_catalog_migration(&connection).expect("catalog schema should exist");
         apply_inventory_migration(&connection).expect("inventory schema should exist");
         apply_migration(&connection).expect("BOM schema should exist");
+        apply_purchase_receiving_migration(&connection)
+            .expect("purchase receiving schema should exist");
         add_part(
             &connection,
             &PartInput {
@@ -555,6 +719,57 @@ mod tests {
         .expect("stock should be received");
         let result = check_bom(&connection, "controller", "A").expect("BOM should check");
         assert!(result.contains("missing=1.000"));
+        fs::remove_file(path).expect("fixture should be removed");
+    }
+
+    #[test]
+    fn receives_purchase_line_into_stock_and_marks_partial() {
+        let connection = connection();
+        create_board(
+            &connection,
+            &BoardInput {
+                name: "controller".to_owned(),
+                description: None,
+            },
+        )
+        .expect("board should be created");
+        let path = fixture();
+        import_bom(
+            &connection,
+            &BomImportInput {
+                board: "controller".to_owned(),
+                revision: "A".to_owned(),
+                file: path.clone(),
+            },
+        )
+        .expect("BOM should import");
+        create_purchase_list(&connection, "controller", "A")
+            .expect("purchase list should be created");
+        let list_id: i64 = connection
+            .query_row("SELECT id FROM purchase_lists", [], |row| row.get(0))
+            .expect("purchase list id should exist");
+        receive_purchase(
+            &connection,
+            &PurchaseReceiptInput {
+                purchase_list_id: list_id,
+                part_identifier: "LM7805".to_owned(),
+                quantity: 1.0,
+                location: "Drawer A1".to_owned(),
+                lot: Some("LOT-1".to_owned()),
+                unit_cost: Some(0.25),
+            },
+        )
+        .expect("purchase should be received");
+        let status: String = connection
+            .query_row(
+                "SELECT status FROM purchase_lists WHERE id = ?1",
+                [list_id],
+                |row| row.get(0),
+            )
+            .expect("purchase status should exist");
+        assert_eq!(status, "partial");
+        let stock = crate::inventory::stock(&connection, None).expect("stock should be listed");
+        assert!(stock.contains("1.000"));
         fs::remove_file(path).expect("fixture should be removed");
     }
 }

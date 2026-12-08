@@ -1,4 +1,4 @@
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 use crate::{AppError, Result, catalog};
 
@@ -86,8 +86,18 @@ pub(crate) fn stock_in(connection: &Connection, input: &StockInInput) -> Result<
     let transaction = connection
         .unchecked_transaction()
         .map_err(operation_error)?;
-    let part_id = catalog::find_part_id(&transaction, &input.part_identifier)?;
-    let location_id = find_or_create_location(&transaction, &input.location)?;
+    let result = stock_in_transaction(&transaction, input)?;
+    transaction.commit().map_err(operation_error)?;
+    Ok(result)
+}
+
+pub(crate) fn stock_in_transaction(
+    transaction: &Transaction<'_>,
+    input: &StockInInput,
+) -> Result<String> {
+    validate_quantity(input.quantity)?;
+    let part_id = catalog::find_part_id(transaction, &input.part_identifier)?;
+    let location_id = find_or_create_location(transaction, &input.location)?;
 
     transaction
         .execute(
@@ -103,7 +113,7 @@ pub(crate) fn stock_in(connection: &Connection, input: &StockInInput) -> Result<
             ],
         )
         .map_err(operation_error)?;
-    upsert_balance(&transaction, part_id, location_id, input.quantity)?;
+    upsert_balance(transaction, part_id, location_id, input.quantity)?;
     transaction
         .execute(
             "INSERT INTO stock_movements
@@ -112,8 +122,6 @@ pub(crate) fn stock_in(connection: &Connection, input: &StockInInput) -> Result<
             params![part_id, location_id, input.quantity, input.source],
         )
         .map_err(operation_error)?;
-    transaction.commit().map_err(operation_error)?;
-
     Ok(format!(
         "Added {:.3} units of {} to {}",
         input.quantity, input.part_identifier, input.location

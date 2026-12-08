@@ -77,6 +77,7 @@ COMMANDS:
     bom import        Import a KiCad BOM
     bom check         Check BOM availability
     bom purchase-list Generate a purchase list
+    bom receive       Receive a purchase list line into stock
     build plan        Check buildable quantity
     build reserve     Reserve stock for a build
     build consume     Consume stock for a build
@@ -121,6 +122,7 @@ COMANDOS:
     bom import        Importa uma BOM do KiCad
     bom check         Verifica a disponibilidade da BOM
     bom purchase-list Gera uma lista de compras
+    bom receive       Recebe uma linha da lista de compras no estoque
     build plan        Verifica a quantidade montável
     build reserve     Reserva estoque para uma montagem
     build consume     Consome estoque de uma montagem
@@ -220,6 +222,7 @@ enum Command {
         board: String,
         revision: String,
     },
+    PurchaseReceive(bom::PurchaseReceiptInput),
     BuildPlan {
         board: String,
         revision: String,
@@ -271,6 +274,9 @@ where
         }
         Command::PurchaseList { board, revision } => {
             run_data_command(&options, Command::PurchaseList { board, revision })
+        }
+        Command::PurchaseReceive(input) => {
+            run_data_command(&options, Command::PurchaseReceive(input))
         }
         Command::BuildPlan { board, revision } => {
             run_data_command(&options, Command::BuildPlan { board, revision })
@@ -897,6 +903,7 @@ fn parse_board_command(arguments: &[String]) -> Result<(Command, usize)> {
     ))
 }
 
+#[allow(clippy::too_many_lines)]
 fn parse_bom_command(arguments: &[String]) -> Result<(Command, usize)> {
     let subcommand = arguments
         .first()
@@ -957,6 +964,56 @@ fn parse_bom_command(arguments: &[String]) -> Result<(Command, usize)> {
                 Command::PurchaseList { board, revision }
             };
             Ok((command, arguments.len()))
+        }
+        "receive" => {
+            let mut list_id = None;
+            let mut part = None;
+            let mut quantity = None;
+            let mut location = None;
+            let mut lot = None;
+            let mut unit_cost = None;
+            parse_pairs(&arguments[1..], |option, value| match option {
+                "--list" => {
+                    list_id = Some(value.parse::<i64>().map_err(|_| {
+                        AppError::InvalidArguments("error: --list must be an integer".to_owned())
+                    })?);
+                    Ok(())
+                }
+                "--part" | "--mpn" => {
+                    part = Some(value);
+                    Ok(())
+                }
+                "--quantity" => {
+                    quantity = Some(parse_number(&value, option)?);
+                    Ok(())
+                }
+                "--location" => {
+                    location = Some(value);
+                    Ok(())
+                }
+                "--lot" => {
+                    lot = Some(value);
+                    Ok(())
+                }
+                "--unit-cost" => {
+                    unit_cost = Some(parse_number(&value, option)?);
+                    Ok(())
+                }
+                _ => Err(AppError::InvalidArguments(format!(
+                    "error: unexpected bom receive option '{option}'"
+                ))),
+            })?;
+            Ok((
+                Command::PurchaseReceive(bom::PurchaseReceiptInput {
+                    purchase_list_id: required_value(list_id, "--list")?,
+                    part_identifier: required_value(part, "--part")?,
+                    quantity: required_value(quantity, "--quantity")?,
+                    location: required_value(location, "--location")?,
+                    lot,
+                    unit_cost,
+                }),
+                arguments.len(),
+            ))
         }
         _ => Err(AppError::InvalidArguments(format!(
             "error: unsupported bom subcommand '{subcommand}'"
@@ -1223,6 +1280,7 @@ fn run_data_command(options: &Options, command: Command) -> Result<String> {
         Command::PurchaseList { board, revision } => {
             bom::create_purchase_list(&connection, &board, &revision)
         }
+        Command::PurchaseReceive(input) => bom::receive_purchase(&connection, &input),
         Command::BuildPlan { board, revision } => build::plan(&connection, &board, &revision),
         Command::BuildReserve(input) => build::reserve(&connection, &input),
         Command::BuildConsume(input) => build::consume(&connection, &input),
@@ -1315,6 +1373,16 @@ fn apply_migrations(connection: &Connection) -> Result<()> {
             .execute(
                 "INSERT INTO _partnest_migrations (version, name) VALUES (?1, ?2)",
                 params![5, "build"],
+            )
+            .map_err(operation_error)?;
+    }
+
+    if !migration_applied(connection, 6)? {
+        bom::apply_purchase_receiving_migration(connection)?;
+        connection
+            .execute(
+                "INSERT INTO _partnest_migrations (version, name) VALUES (?1, ?2)",
+                params![6, "purchase receiving"],
             )
             .map_err(operation_error)?;
     }
@@ -1440,7 +1508,7 @@ mod tests {
                 row.get(0)
             })
             .expect("migration count should be available");
-        assert_eq!(migration_count, 5);
+        assert_eq!(migration_count, 6);
 
         fs::remove_dir_all(data_dir).expect("temporary directory should be removed");
     }
