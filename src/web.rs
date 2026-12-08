@@ -2,7 +2,7 @@ use std::{net::SocketAddr, path::PathBuf, sync::Arc};
 
 use axum::{
     Form, Router,
-    extract::{Query, State},
+    extract::{Multipart, Query, State},
     http::StatusCode,
     response::{Html, IntoResponse, Json, Response},
     routing::{get, post},
@@ -362,6 +362,8 @@ fn router(state: Arc<AppState>) -> Router {
         .route("/boards/add", post(add_board))
         .route("/bom/import", post(import_bom))
         .route("/bom/import-xml", post(import_bom_xml))
+        .route("/bom/import-upload", post(import_bom_upload))
+        .route("/bom/import-xml-upload", post(import_bom_xml_upload))
         .route("/bom/check", get(check_bom))
         .route("/reports/bom", get(bom_report))
         .route(
@@ -1238,17 +1240,17 @@ async fn boards(State(state): State<Arc<AppState>>) -> ResultHtml {
                <button type=\"submit\">{}</button>
              </form>
              <h2>{}</h2>
-             <form method=\"post\" action=\"/bom/import\">
+             <form method=\"post\" action=\"/bom/import-upload\" enctype=\"multipart/form-data\">
                <input name=\"board\" placeholder=\"{}\" required>
                <input name=\"revision\" placeholder=\"{}\" required>
-               <input name=\"file\" placeholder=\"{}\" required>
+               <input name=\"file\" type=\"file\" accept=\".csv\" required>
                <button type=\"submit\">{}</button>
              </form>
              <h2>{}</h2>
-             <form method=\"post\" action=\"/bom/import-xml\">
+             <form method=\"post\" action=\"/bom/import-xml-upload\" enctype=\"multipart/form-data\">
                <input name=\"board\" placeholder=\"{}\" required>
                <input name=\"revision\" placeholder=\"{}\" required>
-               <input name=\"file\" placeholder=\"{}\" required>
+               <input name=\"file\" type=\"file\" accept=\".xml\" required>
                <button type=\"submit\">{}</button>
              </form>
              <h2>{}</h2>
@@ -1324,16 +1326,10 @@ async fn boards(State(state): State<Arc<AppState>>) -> ResultHtml {
             },
             if pt { "Placa" } else { "Board" },
             if pt { "Revisão" } else { "Revision" },
-            if pt {
-                "Caminho local do CSV"
-            } else {
-                "Local CSV path"
-            },
             if pt { "Importar" } else { "Import" },
             if pt { "Importar BOM XML do KiCad" } else { "Import KiCad XML BOM" },
             if pt { "Placa" } else { "Board" },
             if pt { "Revisão" } else { "Revision" },
-            if pt { "Caminho local do XML" } else { "Local XML path" },
             if pt { "Importar XML" } else { "Import XML" },
             if pt {
                 "Verificar disponibilidade"
@@ -1444,6 +1440,107 @@ async fn import_bom_xml(
             "<p>{}</p><p><a href=\"/boards\">{}</a></p>",
             escape_html(&result),
             if matches!(state.language, Language::PortugueseBrazil) {
+                "Voltar para placas"
+            } else {
+                "Back to boards"
+            }
+        ),
+    )))
+}
+
+async fn import_bom_upload(State(state): State<Arc<AppState>>, multipart: Multipart) -> ResultHtml {
+    import_uploaded_bom(state, multipart, false).await
+}
+
+async fn import_bom_xml_upload(
+    State(state): State<Arc<AppState>>,
+    multipart: Multipart,
+) -> ResultHtml {
+    import_uploaded_bom(state, multipart, true).await
+}
+
+async fn import_uploaded_bom(
+    state: Arc<AppState>,
+    mut multipart: Multipart,
+    xml: bool,
+) -> ResultHtml {
+    let mut board = None;
+    let mut revision = None;
+    let mut file_bytes = None;
+    while let Some(field) = multipart.next_field().await.map_err(operation_error)? {
+        match field.name() {
+            Some("board") => board = Some(field.text().await.map_err(operation_error)?),
+            Some("revision") => revision = Some(field.text().await.map_err(operation_error)?),
+            Some("file") => file_bytes = Some(field.bytes().await.map_err(operation_error)?),
+            Some(name) => {
+                return Err(AppError::InvalidArguments(format!(
+                    "unexpected upload field: {name}"
+                )));
+            }
+            None => {
+                return Err(AppError::InvalidArguments(
+                    "upload field has no name".to_owned(),
+                ));
+            }
+        }
+    }
+    let board =
+        board.ok_or_else(|| AppError::InvalidArguments("upload is missing board".to_owned()))?;
+    let revision = revision
+        .ok_or_else(|| AppError::InvalidArguments("upload is missing revision".to_owned()))?;
+    let file_bytes = file_bytes
+        .ok_or_else(|| AppError::InvalidArguments("upload is missing file".to_owned()))?;
+    if file_bytes.is_empty() {
+        return Err(AppError::InvalidArguments(
+            "uploaded file is empty".to_owned(),
+        ));
+    }
+    std::fs::create_dir_all(&state.data_dir).map_err(operation_error)?;
+    let path = state.data_dir.join(format!(
+        ".partnest-upload-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(operation_error)?
+            .as_nanos()
+    ));
+    std::fs::write(&path, file_bytes).map_err(operation_error)?;
+    let connection = connection(&state)?;
+    let result = if xml {
+        bom::import_bom_xml(
+            &connection,
+            &bom::BomXmlImportInput {
+                board,
+                revision,
+                file: path.clone(),
+            },
+        )
+    } else {
+        bom::import_bom(
+            &connection,
+            &bom::BomImportInput {
+                board,
+                revision,
+                file: path.clone(),
+            },
+        )
+    };
+    let message = match result {
+        Ok(message) => message,
+        Err(error) => {
+            let _ = std::fs::remove_file(&path);
+            return Err(error);
+        }
+    };
+    std::fs::remove_file(&path).map_err(operation_error)?;
+    let pt = matches!(state.language, Language::PortugueseBrazil);
+    Ok(Html(page(
+        &state,
+        "PartNest",
+        &format!(
+            "<p>{}</p><p><a href=\"/boards\">{}</a></p>",
+            escape_html(&message),
+            if pt {
                 "Voltar para placas"
             } else {
                 "Back to boards"
