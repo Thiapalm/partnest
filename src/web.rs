@@ -247,6 +247,7 @@ fn router(state: Arc<AppState>) -> Router {
         .route("/boards", get(boards))
         .route("/boards/add", post(add_board))
         .route("/bom/import", post(import_bom))
+        .route("/bom/import-xml", post(import_bom_xml))
         .route("/bom/check", get(check_bom))
         .route(
             "/bom/purchase-list",
@@ -723,6 +724,13 @@ async fn boards(State(state): State<Arc<AppState>>) -> ResultHtml {
                <button type=\"submit\">{}</button>
              </form>
              <h2>{}</h2>
+             <form method=\"post\" action=\"/bom/import-xml\">
+               <input name=\"board\" placeholder=\"{}\" required>
+               <input name=\"revision\" placeholder=\"{}\" required>
+               <input name=\"file\" placeholder=\"{}\" required>
+               <button type=\"submit\">{}</button>
+             </form>
+             <h2>{}</h2>
              <form method=\"get\" action=\"/bom/check\">
                <input name=\"board\" placeholder=\"{}\" required>
                <input name=\"revision\" placeholder=\"{}\" required>
@@ -801,6 +809,11 @@ async fn boards(State(state): State<Arc<AppState>>) -> ResultHtml {
                 "Local CSV path"
             },
             if pt { "Importar" } else { "Import" },
+            if pt { "Importar BOM XML do KiCad" } else { "Import KiCad XML BOM" },
+            if pt { "Placa" } else { "Board" },
+            if pt { "Revisão" } else { "Revision" },
+            if pt { "Caminho local do XML" } else { "Local XML path" },
+            if pt { "Importar XML" } else { "Import XML" },
             if pt {
                 "Verificar disponibilidade"
             } else {
@@ -886,6 +899,34 @@ async fn import_bom(
         &format!(
             "<p>{}</p><p><a href=\"/boards\">Back to boards</a></p>",
             escape_html(&result)
+        ),
+    )))
+}
+
+async fn import_bom_xml(
+    State(state): State<Arc<AppState>>,
+    Form(form): Form<BomImportForm>,
+) -> ResultHtml {
+    let connection = connection(&state)?;
+    let result = bom::import_bom_xml(
+        &connection,
+        &bom::BomXmlImportInput {
+            board: form.board,
+            revision: form.revision,
+            file: form.file.into(),
+        },
+    )?;
+    Ok(Html(page(
+        &state,
+        "PartNest",
+        &format!(
+            "<p>{}</p><p><a href=\"/boards\">{}</a></p>",
+            escape_html(&result),
+            if matches!(state.language, Language::PortugueseBrazil) {
+                "Voltar para placas"
+            } else {
+                "Back to boards"
+            }
         ),
     )))
 }

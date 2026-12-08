@@ -1,6 +1,7 @@
-use std::{collections::HashMap, fmt::Write as _, fs::File, path::PathBuf};
+use std::{borrow::Cow, collections::HashMap, fmt::Write as _, fs::File, path::PathBuf};
 
 use csv::{ReaderBuilder, StringRecord};
+use quick_xml::{Reader, events::Event};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::{AppError, Result, catalog, inventory};
@@ -23,6 +24,21 @@ pub(crate) struct BomImportInput {
     pub(crate) board: String,
     pub(crate) revision: String,
     pub(crate) file: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BomXmlImportInput {
+    pub(crate) board: String,
+    pub(crate) revision: String,
+    pub(crate) file: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct XmlBomLine {
+    reference: String,
+    identifier: String,
+    description: Option<String>,
+    dnp: bool,
 }
 
 pub(crate) fn apply_substitute_migration(connection: &Connection) -> Result<()> {
@@ -253,6 +269,7 @@ pub(crate) fn import_bom(connection: &Connection, input: &BomImportInput) -> Res
                 "BOM quantity must be greater than zero".to_owned(),
             ));
         }
+
         let dnp = header_map
             .value(&record, &["dnp", "donotpopulate", "do_not_populate"])
             .is_some_and(is_true);
@@ -303,6 +320,122 @@ pub(crate) fn import_bom(connection: &Connection, input: &BomImportInput) -> Res
         "Imported {imported} BOM line(s) into {} revision {}",
         input.board, input.revision
     ))
+}
+
+pub(crate) fn import_bom_xml(connection: &Connection, input: &BomXmlImportInput) -> Result<String> {
+    let content = std::fs::read_to_string(&input.file).map_err(operation_error)?;
+    let lines = parse_kicad_xml(&content)?;
+    let board_id = find_board_id(connection, &input.board)?;
+    let revision_id = ensure_revision(connection, board_id, &input.revision)?;
+    let transaction = connection
+        .unchecked_transaction()
+        .map_err(operation_error)?;
+    transaction
+        .execute(
+            "DELETE FROM bom_lines WHERE revision_id = ?1",
+            params![revision_id],
+        )
+        .map_err(operation_error)?;
+    for line in &lines {
+        let part_id = catalog::find_part_id_optional(&transaction, &line.identifier)?;
+        transaction
+            .execute(
+                "INSERT INTO bom_lines
+                    (revision_id, reference, part_id, identifier, description, quantity, dnp)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6)",
+                params![
+                    revision_id,
+                    line.reference,
+                    part_id,
+                    line.identifier,
+                    line.description,
+                    i64::from(line.dnp)
+                ],
+            )
+            .map_err(operation_error)?;
+    }
+    transaction
+        .execute(
+            "UPDATE board_revisions SET source_file = ?1 WHERE id = ?2",
+            params![input.file.to_string_lossy(), revision_id],
+        )
+        .map_err(operation_error)?;
+    transaction.commit().map_err(operation_error)?;
+    Ok(format!(
+        "Imported {} BOM line(s) from XML into {} revision {}",
+        lines.len(),
+        input.board,
+        input.revision
+    ))
+}
+
+fn parse_kicad_xml(content: &str) -> Result<Vec<XmlBomLine>> {
+    let mut reader = Reader::from_str(content);
+    reader.config_mut().trim_text(true);
+    let mut lines = Vec::new();
+    let mut current: Option<(String, HashMap<String, String>)> = None;
+    let mut current_tag = String::new();
+    loop {
+        match reader.read_event().map_err(operation_error)? {
+            Event::Start(event) if event.name().as_ref() == b"comp" => {
+                let reference = xml_attribute(&event, b"ref").ok_or_else(|| {
+                    AppError::Operation("KiCad XML component has no ref".to_owned())
+                })?;
+                current = Some((reference, HashMap::new()));
+            }
+            Event::Start(event) if current.is_some() => {
+                current_tag = if event.name().as_ref() == b"field" {
+                    xml_attribute(&event, b"name").unwrap_or_else(|| "field".to_owned())
+                } else {
+                    String::from_utf8_lossy(event.name().as_ref()).into_owned()
+                };
+            }
+            Event::Text(text) if current.is_some() && !current_tag.is_empty() => {
+                let value = text.unescape().map_err(operation_error)?.into_owned();
+                if let Some((_, fields)) = &mut current {
+                    fields.insert(current_tag.clone(), value);
+                }
+            }
+            Event::End(event) if event.name().as_ref() == b"comp" => {
+                if let Some((reference, fields)) = current.take() {
+                    let identifier = ["mpn", "MPN", "Manufacturer Part Number", "value"]
+                        .iter()
+                        .find_map(|key| fields.get(*key))
+                        .cloned()
+                        .unwrap_or_else(|| "unknown".to_owned());
+                    let dnp = ["dnp", "DNP", "do_not_populate"]
+                        .iter()
+                        .any(|key| fields.get(*key).is_some_and(|value| is_true(value)));
+                    lines.push(XmlBomLine {
+                        reference,
+                        identifier,
+                        description: fields.get("value").cloned(),
+                        dnp,
+                    });
+                }
+                current_tag.clear();
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    if lines.is_empty() {
+        return Err(AppError::Operation(
+            "KiCad XML contains no components".to_owned(),
+        ));
+    }
+    Ok(lines)
+}
+
+fn xml_attribute(event: &quick_xml::events::BytesStart<'_>, name: &[u8]) -> Option<String> {
+    event
+        .attributes()
+        .filter_map(std::result::Result::ok)
+        .find_map(|attribute| {
+            (attribute.key.as_ref() == name)
+                .then(|| attribute.unescape_value().ok().map(Cow::into_owned))
+                .flatten()
+        })
 }
 
 pub(crate) fn check_bom(connection: &Connection, board: &str, revision: &str) -> Result<String> {
@@ -720,9 +853,10 @@ mod tests {
     use rusqlite::Connection;
 
     use super::{
-        BoardInput, BomImportInput, PurchaseReceiptInput, SubstituteInput, add_substitute,
-        apply_migration, apply_purchase_receiving_migration, check_bom, create_board,
-        create_purchase_list, import_bom, receive_purchase, show_purchase_list,
+        BoardInput, BomImportInput, BomXmlImportInput, PurchaseReceiptInput, SubstituteInput,
+        add_substitute, apply_migration, apply_purchase_receiving_migration, check_bom,
+        create_board, create_purchase_list, import_bom, import_bom_xml, receive_purchase,
+        show_purchase_list,
     };
     use crate::{
         catalog::{PartInput, add_part, apply_migration as apply_catalog_migration},
@@ -955,5 +1089,66 @@ mod tests {
         let result = check_bom(&connection, "controller", "A").expect("BOM should check");
         assert!(result.contains("buildable=1"));
         fs::remove_file(path).expect("fixture should be removed");
+    }
+
+    #[test]
+    fn imports_kicad_xml_bom() {
+        let connection = connection();
+        add_part(
+            &connection,
+            &PartInput {
+                part_number: "KNOWN".to_owned(),
+                company_part_number: "KNOWN".to_owned(),
+                manufacturer: "Acme".to_owned(),
+                manufacturer_part_number: "KNOWN".to_owned(),
+                description: "Known part".to_owned(),
+                category: None,
+                value: None,
+                unit: None,
+                footprint: None,
+                symbol: None,
+            },
+        )
+        .expect("known part should be created");
+        create_board(
+            &connection,
+            &BoardInput {
+                name: "xml-board".to_owned(),
+                description: None,
+            },
+        )
+        .expect("board should be created");
+        let path =
+            std::env::temp_dir().join(format!("partnest-bom-xml-{}.xml", std::process::id()));
+        fs::write(
+            &path,
+            r#"<export><components><comp ref="U1"><value>Regulator</value><fields><field name="MPN">KNOWN</field></fields></comp><comp ref="R1"><value>Resistor</value><fields><field name="MPN">UNKNOWN</field><field name="DNP">yes</field></fields></comp></components></export>"#,
+        )
+        .expect("XML fixture should be written");
+        let result = import_bom_xml(
+            &connection,
+            &BomXmlImportInput {
+                board: "xml-board".to_owned(),
+                revision: "A".to_owned(),
+                file: path.clone(),
+            },
+        )
+        .expect("XML BOM should import");
+        assert!(result.contains("2 BOM line"));
+        let rows: Vec<(String, Option<i64>, i64)> = connection
+            .prepare("SELECT identifier, part_id, dnp FROM bom_lines ORDER BY reference")
+            .expect("BOM lines query should prepare")
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .expect("BOM lines query should run")
+            .collect::<rusqlite::Result<_>>()
+            .expect("BOM lines should be readable");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].0, "UNKNOWN");
+        assert!(rows[0].1.is_none());
+        assert_eq!(rows[0].2, 1);
+        assert_eq!(rows[1].0, "KNOWN");
+        assert!(rows[1].1.is_some());
+        assert_eq!(rows[1].2, 0);
+        fs::remove_file(path).expect("XML fixture should be removed");
     }
 }

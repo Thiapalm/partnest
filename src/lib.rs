@@ -76,6 +76,7 @@ COMMANDS:
     tui              Start the terminal interface
     board create      Create a board
     bom import        Import a KiCad BOM
+    bom import-xml    Import a KiCad XML BOM
     bom check         Check BOM availability
     bom purchase-list Generate a purchase list
     bom purchase-show Show purchase list lines
@@ -124,6 +125,7 @@ COMANDOS:
     tui              Inicia a interface de terminal
     board create      Cria uma placa
     bom import        Importa uma BOM do KiCad
+    bom import-xml    Importa uma BOM XML do KiCad
     bom check         Verifica a disponibilidade da BOM
     bom purchase-list Gera uma lista de compras
     bom purchase-show Exibe linhas da lista de compras
@@ -221,6 +223,7 @@ enum Command {
     Tui,
     CreateBoard(bom::BoardInput),
     ImportBom(bom::BomImportInput),
+    ImportBomXml(bom::BomXmlImportInput),
     CheckBom {
         board: String,
         revision: String,
@@ -280,6 +283,7 @@ where
         Command::Tui => tui::run(options.data_dir, options.language),
         Command::CreateBoard(input) => run_data_command(&options, Command::CreateBoard(input)),
         Command::ImportBom(input) => run_data_command(&options, Command::ImportBom(input)),
+        Command::ImportBomXml(input) => run_data_command(&options, Command::ImportBomXml(input)),
         Command::CheckBom { board, revision } => {
             run_data_command(&options, Command::CheckBom { board, revision })
         }
@@ -964,6 +968,36 @@ fn parse_bom_command(arguments: &[String]) -> Result<(Command, usize)> {
                 arguments.len(),
             ))
         }
+        "import-xml" => {
+            let mut board = None;
+            let mut revision = None;
+            let mut file = None;
+            parse_pairs(&arguments[1..], |option, value| match option {
+                "--board" => {
+                    board = Some(value);
+                    Ok(())
+                }
+                "--revision" => {
+                    revision = Some(value);
+                    Ok(())
+                }
+                "--file" => {
+                    file = Some(PathBuf::from(value));
+                    Ok(())
+                }
+                _ => Err(AppError::InvalidArguments(format!(
+                    "error: unexpected bom import-xml option '{option}'"
+                ))),
+            })?;
+            Ok((
+                Command::ImportBomXml(bom::BomXmlImportInput {
+                    board: required_value(board, "--board")?,
+                    revision: required_value(revision, "--revision")?,
+                    file: required_value(file, "--file")?,
+                }),
+                arguments.len(),
+            ))
+        }
         "check" | "purchase-list" => {
             let mut board = None;
             let mut revision = None;
@@ -1353,6 +1387,7 @@ fn run_data_command(options: &Options, command: Command) -> Result<String> {
         Command::StockReconcile => inventory::reconcile(&connection),
         Command::CreateBoard(input) => bom::create_board(&connection, &input),
         Command::ImportBom(input) => bom::import_bom(&connection, &input),
+        Command::ImportBomXml(input) => bom::import_bom_xml(&connection, &input),
         Command::CheckBom { board, revision } => bom::check_bom(&connection, &board, &revision),
         Command::PurchaseList { board, revision } => {
             bom::create_purchase_list(&connection, &board, &revision)

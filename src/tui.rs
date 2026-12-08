@@ -40,6 +40,7 @@ enum WizardKind {
     AddPart,
     CreateBoard,
     ImportBom,
+    ImportBomXml,
     PurchaseList,
     PurchaseShow,
     PurchaseReceive,
@@ -206,6 +207,13 @@ impl Wizard {
                     ["Board", "Revision", "CSV file"][self.step]
                 }
             }
+            Some(WizardKind::ImportBomXml) => {
+                if pt {
+                    ["Placa", "Revisão", "Arquivo XML"][self.step]
+                } else {
+                    ["Board", "Revision", "XML file"][self.step]
+                }
+            }
             Some(WizardKind::AddReference) => [
                 if pt { "Componente" } else { "Part" },
                 if pt { "Tipo" } else { "Kind" },
@@ -300,6 +308,7 @@ impl Wizard {
                 WizardKind::AddSubstitute
                 | WizardKind::ReserveBuild
                 | WizardKind::ImportBom
+                | WizardKind::ImportBomXml
                 | WizardKind::AddAlias,
             ) => 3,
             Some(WizardKind::AddParameter) => 5,
@@ -475,6 +484,7 @@ impl App {
                     '9' => Some(WizardKind::AddPart),
                     '0' => Some(WizardKind::CreateBoard),
                     'i' => Some(WizardKind::ImportBom),
+                    'x' => Some(WizardKind::ImportBomXml),
                     'l' => Some(WizardKind::PurchaseList),
                     'n' => Some(WizardKind::PurchaseReceive),
                     'v' => Some(WizardKind::PurchaseShow),
@@ -763,6 +773,7 @@ fn wizard_display(wizard: &Wizard, language: Language) -> String {
                 9  Adicionar componente\n\
                 0  Criar placa\n\
                 i  Importar BOM\n\
+                x  Importar BOM XML\n\
                 l  Gerar lista de compras\n\n\
                 n  Receber compra\n\n\
                 v  Consultar lista de compras\n\n\
@@ -790,6 +801,7 @@ fn wizard_display(wizard: &Wizard, language: Language) -> String {
                 9  Add part\n\
                 0  Create board\n\
                 i  Import BOM\n\
+                x  Import XML BOM\n\
                 l  Generate purchase list\n\n\
                 n  Receive purchase\n\n\
                 v  Show purchase list\n\n\
@@ -898,6 +910,13 @@ fn wizard_title(kind: WizardKind, language: Language) -> &'static str {
                 "Importar BOM"
             } else {
                 "Import BOM"
+            }
+        }
+        WizardKind::ImportBomXml => {
+            if pt {
+                "Importar BOM XML"
+            } else {
+                "Import XML BOM"
             }
         }
         WizardKind::PurchaseList => {
@@ -1114,6 +1133,16 @@ fn wizard_tokens(kind: WizardKind, values: &[String]) -> Vec<String> {
         WizardKind::ImportBom => vec![
             "bom".to_owned(),
             "import".to_owned(),
+            "--board".to_owned(),
+            values[0].clone(),
+            "--revision".to_owned(),
+            values[1].clone(),
+            "--file".to_owned(),
+            values[2].clone(),
+        ],
+        WizardKind::ImportBomXml => vec![
+            "bom".to_owned(),
+            "import-xml".to_owned(),
             "--board".to_owned(),
             values[0].clone(),
             "--revision".to_owned(),
