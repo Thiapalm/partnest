@@ -18,7 +18,7 @@ use ratatui::{
     widgets::{Block, Borders, Paragraph, Tabs, Wrap},
 };
 
-use crate::{AppError, Result, bom, catalog, database_path, inventory, open_database};
+use crate::{AppError, Language, Result, bom, catalog, database_path, inventory, open_database};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Screen {
@@ -76,56 +76,162 @@ impl Wizard {
         self.input.clear();
     }
 
-    fn prompt(&self) -> &'static str {
+    #[allow(clippy::too_many_lines)]
+    fn prompt(&self, language: Language) -> &'static str {
+        let pt = matches!(language, Language::PortugueseBrazil);
         match self.kind {
             Some(WizardKind::ReceiveStock) => {
-                ["Componente", "Quantidade", "Local", "Lote (opcional)"][self.step]
+                if pt {
+                    ["Componente", "Quantidade", "Local", "Lote (opcional)"][self.step]
+                } else {
+                    ["Part", "Quantity", "Location", "Lot (optional)"][self.step]
+                }
             }
             Some(WizardKind::IssueStock) => {
-                ["Componente", "Quantidade", "Local", "Motivo"][self.step]
+                if pt {
+                    ["Componente", "Quantidade", "Local", "Motivo"][self.step]
+                } else {
+                    ["Part", "Quantity", "Location", "Reason"][self.step]
+                }
             }
             Some(WizardKind::MoveStock) => {
-                ["Componente", "Quantidade", "Origem", "Destino"][self.step]
+                if pt {
+                    ["Componente", "Quantidade", "Origem", "Destino"][self.step]
+                } else {
+                    ["Part", "Quantity", "From", "To"][self.step]
+                }
             }
             Some(WizardKind::CheckBom | WizardKind::PlanBuild | WizardKind::PurchaseList) => {
-                ["Placa", "Revisão"][self.step]
+                if pt {
+                    ["Placa", "Revisão"][self.step]
+                } else {
+                    ["Board", "Revision"][self.step]
+                }
             }
-            Some(WizardKind::ReserveBuild) => ["Placa", "Revisão", "Quantidade"][self.step],
-            Some(WizardKind::ConsumeBuild) => ["ID da ordem", "Quantidade"][self.step],
+            Some(WizardKind::ReserveBuild) => {
+                if pt {
+                    ["Placa", "Revisão", "Quantidade"][self.step]
+                } else {
+                    ["Board", "Revision", "Quantity"][self.step]
+                }
+            }
+            Some(WizardKind::ConsumeBuild) => {
+                if pt {
+                    ["ID da ordem", "Quantidade"][self.step]
+                } else {
+                    ["Order ID", "Quantity"][self.step]
+                }
+            }
             Some(WizardKind::RegisterLoss) => {
-                ["ID da ordem", "Componente", "Quantidade", "Motivo"][self.step]
+                if pt {
+                    ["ID da ordem", "Componente", "Quantidade", "Motivo"][self.step]
+                } else {
+                    ["Order ID", "Part", "Quantity", "Reason"][self.step]
+                }
             }
             Some(WizardKind::AddPart) => [
-                "Part number",
-                "Company part number",
-                "Fabricante",
+                if pt {
+                    "Número da peça"
+                } else {
+                    "Part number"
+                },
+                if pt {
+                    "Código interno"
+                } else {
+                    "Company part number"
+                },
+                if pt { "Fabricante" } else { "Manufacturer" },
                 "MPN",
-                "Descrição",
-                "Categoria (opcional)",
+                if pt { "Descrição" } else { "Description" },
+                if pt {
+                    "Categoria (opcional)"
+                } else {
+                    "Category (optional)"
+                },
             ][self.step],
-            Some(WizardKind::CreateBoard) => ["Nome da placa", "Descrição (opcional)"][self.step],
-            Some(WizardKind::ImportBom) => ["Placa", "Revisão", "Arquivo CSV"][self.step],
+            Some(WizardKind::CreateBoard) => {
+                if pt {
+                    ["Nome da placa", "Descrição (opcional)"][self.step]
+                } else {
+                    ["Board name", "Description (optional)"][self.step]
+                }
+            }
+            Some(WizardKind::ImportBom) => {
+                if pt {
+                    ["Placa", "Revisão", "Arquivo CSV"][self.step]
+                } else {
+                    ["Board", "Revision", "CSV file"][self.step]
+                }
+            }
             Some(WizardKind::AddReference) => [
-                "Componente",
-                "Tipo",
-                "Título",
+                if pt { "Componente" } else { "Part" },
+                if pt { "Tipo" } else { "Kind" },
+                if pt { "Título" } else { "Title" },
                 "URL",
-                "Arquivo local (opcional)",
-                "Descrição (opcional)",
+                if pt {
+                    "Arquivo local (opcional)"
+                } else {
+                    "Local file (optional)"
+                },
+                if pt {
+                    "Descrição (opcional)"
+                } else {
+                    "Description (optional)"
+                },
             ][self.step],
-            Some(WizardKind::AddAlias) => ["Componente", "Alias", "Tipo"][self.step],
+            Some(WizardKind::AddAlias) => {
+                if pt {
+                    ["Componente", "Alias", "Tipo"][self.step]
+                } else {
+                    ["Part", "Alias", "Kind"][self.step]
+                }
+            }
             Some(WizardKind::AddParameter) => [
-                "Componente",
-                "Nome",
-                "Valor",
-                "Unidade",
-                "Tolerância (opcional)",
+                if pt { "Componente" } else { "Part" },
+                if pt { "Nome" } else { "Name" },
+                if pt { "Valor" } else { "Value" },
+                if pt { "Unidade" } else { "Unit" },
+                if pt {
+                    "Tolerância (opcional)"
+                } else {
+                    "Tolerance (optional)"
+                },
             ][self.step],
-            Some(WizardKind::AddTag) => ["Componente", "Tag"][self.step],
-            Some(WizardKind::Export) => ["Arquivo JSON de saída"][self.step],
-            Some(WizardKind::Backup) => ["Arquivo de backup de saída"][self.step],
-            Some(WizardKind::Restore) => ["Arquivo de backup de entrada"][self.step],
-            Some(WizardKind::CancelBuild) => ["ID da ordem"][self.step],
+            Some(WizardKind::AddTag) => {
+                if pt {
+                    ["Componente", "Tag"][self.step]
+                } else {
+                    ["Part", "Tag"][self.step]
+                }
+            }
+            Some(WizardKind::Export) => {
+                if pt {
+                    ["Arquivo JSON de saída"][self.step]
+                } else {
+                    ["Output JSON file"][self.step]
+                }
+            }
+            Some(WizardKind::Backup) => {
+                if pt {
+                    ["Arquivo de backup de saída"][self.step]
+                } else {
+                    ["Output backup file"][self.step]
+                }
+            }
+            Some(WizardKind::Restore) => {
+                if pt {
+                    ["Arquivo de backup de entrada"][self.step]
+                } else {
+                    ["Input backup file"][self.step]
+                }
+            }
+            Some(WizardKind::CancelBuild) => {
+                if pt {
+                    ["ID da ordem"][self.step]
+                } else {
+                    ["Order ID"][self.step]
+                }
+            }
             None => "",
         }
     }
@@ -163,6 +269,7 @@ impl Wizard {
 #[derive(Debug)]
 struct App {
     data_dir: PathBuf,
+    language: Language,
     screen: Screen,
     parts: String,
     stock: String,
@@ -173,15 +280,35 @@ struct App {
 }
 
 impl App {
-    fn new(data_dir: PathBuf) -> Self {
+    fn new(data_dir: PathBuf, language: Language) -> Self {
         Self {
             data_dir,
+            language,
             screen: Screen::Parts,
-            parts: "Loading...".to_owned(),
-            stock: "Loading...".to_owned(),
-            boards: "Loading...".to_owned(),
-            status: "Press p for parts, s for stock, b for boards, r to refresh, q to quit."
-                .to_owned(),
+            parts: if matches!(language, Language::PortugueseBrazil) {
+                "Carregando..."
+            } else {
+                "Loading..."
+            }
+            .to_owned(),
+            stock: if matches!(language, Language::PortugueseBrazil) {
+                "Carregando..."
+            } else {
+                "Loading..."
+            }
+            .to_owned(),
+            boards: if matches!(language, Language::PortugueseBrazil) {
+                "Carregando..."
+            } else {
+                "Loading..."
+            }
+            .to_owned(),
+            status: if matches!(language, Language::PortugueseBrazil) {
+                "Pressione p para componentes, s para estoque, b para placas, r para atualizar, q para sair."
+            } else {
+                "Press p for parts, s for stock, b for boards, r to refresh, q to quit."
+            }
+            .to_owned(),
             command_line: None,
             wizard: None,
         }
@@ -199,7 +326,11 @@ impl App {
         self.parts = catalog::list_parts(&connection)?;
         self.stock = inventory::stock(&connection, None)?;
         self.boards = bom::list_boards(&connection)?;
-        "Data refreshed.".clone_into(&mut self.status);
+        if matches!(self.language, Language::PortugueseBrazil) {
+            "Dados atualizados.".clone_into(&mut self.status);
+        } else {
+            "Data refreshed.".clone_into(&mut self.status);
+        }
         Ok(())
     }
 
@@ -221,24 +352,41 @@ impl App {
             }
             KeyCode::Char('a') => {
                 self.wizard = Some(Wizard::menu());
-                "Ações: 1 receber, 2 retirar, 3 transferir, 4 BOM, 5 planejar, 6 reservar, 7 consumir, 8 perda, 9 componente, 0 placa, i importar, l compras, r referência, y alias, t parâmetro, g tag, e exportar, k backup, z restaurar, c cancelar montagem."
-                    .clone_into(&mut self.status);
+                if matches!(self.language, Language::PortugueseBrazil) {
+                    "Ações: 1 receber, 2 retirar, 3 transferir, 4 BOM, 5 planejar, 6 reservar, 7 consumir, 8 perda, 9 componente, 0 placa, i importar, l compras, r referência, y alias, t parâmetro, g tag, e exportar, k backup, z restaurar, c cancelar montagem."
+                        .clone_into(&mut self.status);
+                } else {
+                    "Actions: 1 receive, 2 issue, 3 move, 4 BOM, 5 plan, 6 reserve, 7 consume, 8 loss, 9 part, 0 board, i import, l purchase list, r reference, y alias, t parameter, g tag, e export, k backup, z restore, c cancel build."
+                        .clone_into(&mut self.status);
+                }
                 false
             }
             KeyCode::Char('p') => {
                 self.screen = Screen::Parts;
-                "Parts selected.".clone_into(&mut self.status);
+                if matches!(self.language, Language::PortugueseBrazil) {
+                    "Componentes selecionados.".clone_into(&mut self.status);
+                } else {
+                    "Parts selected.".clone_into(&mut self.status);
+                }
                 false
             }
 
             KeyCode::Char('s') => {
                 self.screen = Screen::Stock;
-                "Stock selected.".clone_into(&mut self.status);
+                if matches!(self.language, Language::PortugueseBrazil) {
+                    "Estoque selecionado.".clone_into(&mut self.status);
+                } else {
+                    "Stock selected.".clone_into(&mut self.status);
+                }
                 false
             }
             KeyCode::Char('b') => {
                 self.screen = Screen::Boards;
-                "Boards selected.".clone_into(&mut self.status);
+                if matches!(self.language, Language::PortugueseBrazil) {
+                    "Placas selecionadas.".clone_into(&mut self.status);
+                } else {
+                    "Boards selected.".clone_into(&mut self.status);
+                }
                 false
             }
             KeyCode::Char('r') => {
@@ -254,7 +402,11 @@ impl App {
     fn handle_wizard_key(&mut self, key: KeyEvent) -> bool {
         if key.code == KeyCode::Esc {
             self.wizard = None;
-            "Action cancelled.".clone_into(&mut self.status);
+            if matches!(self.language, Language::PortugueseBrazil) {
+                "Ação cancelada.".clone_into(&mut self.status);
+            } else {
+                "Action cancelled.".clone_into(&mut self.status);
+            }
             return false;
         }
         let Some(wizard) = &mut self.wizard else {
@@ -343,11 +495,19 @@ impl App {
             }
         };
         if tokens.is_empty() {
-            "Empty command.".clone_into(&mut self.status);
+            if matches!(self.language, Language::PortugueseBrazil) {
+                "Comando vazio.".clone_into(&mut self.status);
+            } else {
+                "Empty command.".clone_into(&mut self.status);
+            }
             return;
         }
         if tokens.iter().any(|token| token == "tui") {
-            "The TUI is already running.".clone_into(&mut self.status);
+            if matches!(self.language, Language::PortugueseBrazil) {
+                "A TUI já está em execução.".clone_into(&mut self.status);
+            } else {
+                "The TUI is already running.".clone_into(&mut self.status);
+            }
             return;
         }
         self.execute_tokens(tokens);
@@ -355,6 +515,11 @@ impl App {
 
     fn execute_tokens(&mut self, tokens: Vec<String>) {
         let mut arguments = vec![
+            "--lang".to_owned(),
+            match self.language {
+                Language::English => "en".to_owned(),
+                Language::PortugueseBrazil => "pt-BR".to_owned(),
+            },
             "--data-dir".to_owned(),
             self.data_dir.to_string_lossy().into_owned(),
         ];
@@ -372,9 +537,9 @@ impl App {
     }
 }
 
-pub(crate) fn run(data_dir: PathBuf) -> Result<String> {
+pub(crate) fn run(data_dir: PathBuf, language: Language) -> Result<String> {
     let mut terminal = setup_terminal()?;
-    let result = run_loop(&mut terminal, data_dir);
+    let result = run_loop(&mut terminal, data_dir, language);
     restore_terminal(&mut terminal)?;
     result
 }
@@ -395,8 +560,9 @@ fn restore_terminal(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> Result
 fn run_loop(
     terminal: &mut Terminal<CrosstermBackend<Stdout>>,
     data_dir: PathBuf,
+    language: Language,
 ) -> Result<String> {
-    let mut app = App::new(data_dir);
+    let mut app = App::new(data_dir, language);
     app.refresh()?;
 
     loop {
@@ -410,6 +576,7 @@ fn run_loop(
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
     let layout = Layout::default()
         .direction(Direction::Vertical)
@@ -425,18 +592,30 @@ fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
         Screen::Stock => 1,
         Screen::Boards => 2,
     };
-    let tabs = Tabs::new(["Parts", "Stock", "Boards"])
-        .select(selected)
-        .highlight_style(
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        )
-        .block(Block::default().borders(Borders::ALL).title("PartNest"));
+    let pt = matches!(app.language, Language::PortugueseBrazil);
+    let tabs = Tabs::new(if pt {
+        ["Componentes", "Estoque", "Placas"]
+    } else {
+        ["Parts", "Stock", "Boards"]
+    })
+    .select(selected)
+    .highlight_style(
+        Style::default()
+            .fg(Color::Cyan)
+            .add_modifier(Modifier::BOLD),
+    )
+    .block(Block::default().borders(Borders::ALL).title("PartNest"));
     frame.render_widget(tabs, layout[0]);
 
     let (title, content) = if let Some(wizard) = &app.wizard {
-        ("Guided actions", wizard_display(wizard))
+        (
+            if pt {
+                "Ações guiadas"
+            } else {
+                "Guided actions"
+            },
+            wizard_display(wizard, app.language),
+        )
     } else {
         let content = match app.screen {
             Screen::Parts => app.parts.clone(),
@@ -444,9 +623,27 @@ fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
             Screen::Boards => app.boards.clone(),
         };
         let title = match app.screen {
-            Screen::Parts => "Catalog",
-            Screen::Stock => "Stock balances",
-            Screen::Boards => "Boards and BOM revisions",
+            Screen::Parts => {
+                if pt {
+                    "Catálogo"
+                } else {
+                    "Catalog"
+                }
+            }
+            Screen::Stock => {
+                if pt {
+                    "Saldos de estoque"
+                } else {
+                    "Stock balances"
+                }
+            }
+            Screen::Boards => {
+                if pt {
+                    "Placas e revisões de BOM"
+                } else {
+                    "Boards and BOM revisions"
+                }
+            }
         };
         (title, content)
     };
@@ -458,7 +655,17 @@ fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
     let status_text = if let Some(command) = &app.command_line {
         format!(": {command}")
     } else if app.wizard.is_some() {
-        " Enter next  Esc cancel".to_owned()
+        if pt {
+            " Enter próximo  Esc cancelar"
+        } else {
+            " Enter next  Esc cancel"
+        }
+        .to_owned()
+    } else if pt {
+        format!(
+            " p componentes  s estoque  b placas  a ações  : avançado  r atualizar  q sair  |  {}",
+            app.status
+        )
     } else {
         format!(
             " p parts  s stock  b boards  a actions  : advanced  r refresh  q quit  |  {}",
@@ -482,9 +689,11 @@ fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
     frame.render_widget(status, layout[2]);
 }
 
-fn wizard_display(wizard: &Wizard) -> String {
+fn wizard_display(wizard: &Wizard, language: Language) -> String {
+    let pt = matches!(language, Language::PortugueseBrazil);
     if wizard.kind.is_none() {
-        return "Ações guiadas\n\n\
+        return if pt {
+            "Ações guiadas\n\n\
                 1  Receber estoque\n\
                 2  Retirar estoque\n\
                 3  Transferir estoque\n\
@@ -506,40 +715,188 @@ fn wizard_display(wizard: &Wizard) -> String {
                 z  Restaurar backup\n\n\
                 c  Cancelar montagem\n\n\
                 Escolha uma opção ou pressione Esc."
-            .to_owned();
+        } else {
+            "Guided actions\n\n\
+                1  Receive stock\n\
+                2  Issue stock\n\
+                3  Move stock\n\
+                4  Check BOM\n\
+                5  Plan build\n\
+                6  Reserve build\n\
+                7  Consume build\n\
+                8  Register loss\n\
+                9  Add part\n\
+                0  Create board\n\
+                i  Import BOM\n\
+                l  Generate purchase list\n\n\
+                r  Add reference\n\
+                y  Add alias\n\
+                t  Add parameter\n\
+                g  Add tag\n\n\
+                e  Export JSON\n\n\
+                k  Create backup\n\
+                z  Restore backup\n\n\
+                c  Cancel build\n\n\
+                Choose an option or press Esc."
+        }
+        .to_owned();
     }
     format!(
-        "Ação: {}\n\nCampo {}/{}\n{}: {}",
-        wizard_title(wizard.kind.expect("wizard kind")),
+        "{}: {}\n\n{} {}/{}\n{}: {}",
+        if pt { "Ação" } else { "Action" },
+        wizard_title(wizard.kind.expect("wizard kind"), language),
+        if pt { "Campo" } else { "Field" },
         wizard.step + 1,
         wizard.prompts(),
-        wizard.prompt(),
+        wizard.prompt(language),
         wizard.input
     )
 }
 
-fn wizard_title(kind: WizardKind) -> &'static str {
+#[allow(clippy::too_many_lines)]
+fn wizard_title(kind: WizardKind, language: Language) -> &'static str {
+    let pt = matches!(language, Language::PortugueseBrazil);
     match kind {
-        WizardKind::ReceiveStock => "Receber estoque",
-        WizardKind::IssueStock => "Retirar estoque",
-        WizardKind::MoveStock => "Transferir estoque",
-        WizardKind::CheckBom => "Verificar BOM",
-        WizardKind::PlanBuild => "Planejar montagem",
-        WizardKind::ReserveBuild => "Reservar montagem",
-        WizardKind::ConsumeBuild => "Consumir montagem",
-        WizardKind::RegisterLoss => "Registrar perda",
-        WizardKind::AddPart => "Adicionar componente",
-        WizardKind::CreateBoard => "Criar placa",
-        WizardKind::ImportBom => "Importar BOM",
-        WizardKind::PurchaseList => "Gerar lista de compras",
-        WizardKind::AddReference => "Adicionar referência",
-        WizardKind::AddAlias => "Adicionar alias",
-        WizardKind::AddParameter => "Adicionar parâmetro",
-        WizardKind::AddTag => "Adicionar tag",
-        WizardKind::Export => "Exportar JSON",
-        WizardKind::Backup => "Criar backup",
-        WizardKind::Restore => "Restaurar backup",
-        WizardKind::CancelBuild => "Cancelar montagem",
+        WizardKind::ReceiveStock => {
+            if pt {
+                "Receber estoque"
+            } else {
+                "Receive stock"
+            }
+        }
+        WizardKind::IssueStock => {
+            if pt {
+                "Retirar estoque"
+            } else {
+                "Issue stock"
+            }
+        }
+        WizardKind::MoveStock => {
+            if pt {
+                "Transferir estoque"
+            } else {
+                "Move stock"
+            }
+        }
+        WizardKind::CheckBom => {
+            if pt {
+                "Verificar BOM"
+            } else {
+                "Check BOM"
+            }
+        }
+        WizardKind::PlanBuild => {
+            if pt {
+                "Planejar montagem"
+            } else {
+                "Plan build"
+            }
+        }
+        WizardKind::ReserveBuild => {
+            if pt {
+                "Reservar montagem"
+            } else {
+                "Reserve build"
+            }
+        }
+        WizardKind::ConsumeBuild => {
+            if pt {
+                "Consumir montagem"
+            } else {
+                "Consume build"
+            }
+        }
+        WizardKind::RegisterLoss => {
+            if pt {
+                "Registrar perda"
+            } else {
+                "Register loss"
+            }
+        }
+        WizardKind::AddPart => {
+            if pt {
+                "Adicionar componente"
+            } else {
+                "Add part"
+            }
+        }
+        WizardKind::CreateBoard => {
+            if pt {
+                "Criar placa"
+            } else {
+                "Create board"
+            }
+        }
+        WizardKind::ImportBom => {
+            if pt {
+                "Importar BOM"
+            } else {
+                "Import BOM"
+            }
+        }
+        WizardKind::PurchaseList => {
+            if pt {
+                "Gerar lista de compras"
+            } else {
+                "Generate purchase list"
+            }
+        }
+        WizardKind::AddReference => {
+            if pt {
+                "Adicionar referência"
+            } else {
+                "Add reference"
+            }
+        }
+        WizardKind::AddAlias => {
+            if pt {
+                "Adicionar alias"
+            } else {
+                "Add alias"
+            }
+        }
+        WizardKind::AddParameter => {
+            if pt {
+                "Adicionar parâmetro"
+            } else {
+                "Add parameter"
+            }
+        }
+        WizardKind::AddTag => {
+            if pt {
+                "Adicionar tag"
+            } else {
+                "Add tag"
+            }
+        }
+        WizardKind::Export => {
+            if pt {
+                "Exportar JSON"
+            } else {
+                "Export JSON"
+            }
+        }
+        WizardKind::Backup => {
+            if pt {
+                "Criar backup"
+            } else {
+                "Create backup"
+            }
+        }
+        WizardKind::Restore => {
+            if pt {
+                "Restaurar backup"
+            } else {
+                "Restore backup"
+            }
+        }
+        WizardKind::CancelBuild => {
+            if pt {
+                "Cancelar montagem"
+            } else {
+                "Cancel build"
+            }
+        }
     }
 }
 
@@ -796,11 +1153,11 @@ fn io_error(error: impl std::fmt::Display) -> AppError {
 mod tests {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-    use super::{App, Screen};
+    use super::{App, Language, Screen};
 
     #[test]
     fn keyboard_navigation_changes_screen_and_quits() {
-        let mut app = App::new("/tmp/partnest-test".into());
+        let mut app = App::new("/tmp/partnest-test".into(), Language::English);
         assert_eq!(app.screen, Screen::Parts);
 
         assert!(!app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE,)));
@@ -883,7 +1240,7 @@ mod tests {
         let data_dir =
             std::env::temp_dir().join(format!("partnest-tui-command-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&data_dir);
-        let mut app = App::new(data_dir.clone());
+        let mut app = App::new(data_dir.clone(), Language::English);
         app.execute_command("init");
         app.execute_command(
             "add-part --part-number PART-1 --company-part-number CMP-1 \
@@ -900,7 +1257,7 @@ mod tests {
         let data_dir =
             std::env::temp_dir().join(format!("partnest-tui-guided-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&data_dir);
-        let mut app = App::new(data_dir.clone());
+        let mut app = App::new(data_dir.clone(), Language::PortugueseBrazil);
         app.execute_command("init");
         app.execute_command(
             "add-part --part-number PART-1 --company-part-number CMP-1 \

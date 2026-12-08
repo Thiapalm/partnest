@@ -263,7 +263,7 @@ where
         Command::Serve { bind, port } => {
             web::serve(options.data_dir, options.language, &bind, port)
         }
-        Command::Tui => tui::run(options.data_dir),
+        Command::Tui => tui::run(options.data_dir, options.language),
         Command::CreateBoard(input) => run_data_command(&options, Command::CreateBoard(input)),
         Command::ImportBom(input) => run_data_command(&options, Command::ImportBom(input)),
         Command::CheckBom { board, revision } => {
