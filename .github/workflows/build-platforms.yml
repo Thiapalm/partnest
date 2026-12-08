@@ -1,0 +1,76 @@
+name: Build platform artifacts
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows x64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive: zip
+            binary: partnest.exe
+          - name: macOS Intel
+            os: macos-13
+            target: x86_64-apple-darwin
+            archive: tar.gz
+            binary: partnest
+          - name: macOS Apple Silicon
+            os: macos-14
+            target: aarch64-apple-darwin
+            archive: tar.gz
+            binary: partnest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Build release binary
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Package Windows artifact
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $staging = "partnest-${{ matrix.target }}"
+          New-Item -ItemType Directory -Force $staging | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/${{ matrix.binary }}" "$staging/"
+          Copy-Item "installer/install.ps1", "installer/README.md" "$staging/"
+          Compress-Archive -Path "$staging/*" -DestinationPath "$staging.zip"
+
+      - name: Package macOS artifact
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          staging="partnest-${{ matrix.target }}"
+          mkdir -p "$staging"
+          cp "target/${{ matrix.target }}/release/${{ matrix.binary }}" "$staging/"
+          cp installer/install-macos.sh installer/README.md "$staging/"
+          chmod +x "$staging/install-macos.sh"
+          tar -czf "$staging.tar.gz" "$staging"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: partnest-${{ matrix.target }}
+          path: |
+            partnest-${{ matrix.target }}.zip
+            partnest-${{ matrix.target }}.tar.gz
+          if-no-files-found: error

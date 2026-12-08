@@ -37,6 +37,27 @@ interface remains available with:
 partnest --data-dir "$HOME/.local/share/partnest" serve
 ```
 
+## macOS
+
+Extract the macOS artifact and run:
+
+```bash
+./install-macos.sh
+```
+
+The default data directory is
+`~/Library/Application Support/PartNest`.
+
+## Windows
+
+Extract the Windows artifact and run PowerShell:
+
+```powershell
+.\install.ps1
+```
+
+The default data directory is `%LOCALAPPDATA%\PartNest\data`.
+
 ## Uninstall
 
 ```bash
