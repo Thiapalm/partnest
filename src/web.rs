@@ -1004,15 +1004,9 @@ async fn index(State(state): State<Arc<AppState>>) -> ResultHtml {
              <section class=\"card\"><h2>{}</h2><p>{}</p>
                <a href=\"/parts\">{}</a> · <a href=\"/stock\">{}</a> · <a href=\"/boards\">{}</a>
              </section>
-             <section class=\"card\"><h2>{}</h2><form method=\"post\" action=\"/parts/add\">
-               <label>{}<input name=\"part_number\" required></label>
-               <label>{}<input name=\"company_part_number\" required></label>
-               <label>{}<input name=\"manufacturer\" required></label>
-               <label>{}<input name=\"manufacturer_part_number\" required></label>
-               <label>{}<input name=\"description\" required></label>
-               <label>{}<input name=\"category\"></label>
-               <button type=\"submit\">{}</button>
-             </form></section>
+             <section class=\"card\"><h2>{}</h2><p>{}</p>
+               <a class=\"button\" href=\"/parts#new-part\">{}</a>
+             </section>
              <section class=\"card\"><h2>{}</h2><form method=\"post\" action=\"/export\">
                <input type=\"hidden\" name=\"format\" value=\"json\">
                <label>{}<input name=\"output\" required></label>
@@ -1055,24 +1049,15 @@ async fn index(State(state): State<Arc<AppState>>) -> ResultHtml {
                 "New component"
             },
             if pt {
-                "Código interno"
+                "Abra o cadastro completo no módulo de componentes."
             } else {
-                "Internal part number"
+                "Open the complete form in the parts module."
             },
             if pt {
-                "Código da empresa"
+                "Cadastrar componente"
             } else {
-                "Company part number"
+                "Add component"
             },
-            if pt { "Fabricante" } else { "Manufacturer" },
-            if pt {
-                "Código do fabricante"
-            } else {
-                "Manufacturer part number"
-            },
-            if pt { "Descrição" } else { "Description" },
-            if pt { "Categoria" } else { "Category" },
-            if pt { "Salvar" } else { "Save" },
             if pt { "Exportar dados" } else { "Export data" },
             if pt {
                 "Caminho do arquivo JSON"
@@ -2088,6 +2073,29 @@ async fn build_report(State(state): State<Arc<AppState>>) -> ResultHtml {
     let connection = connection(&state)?;
     let report = build::report(&connection)?;
     let pt = matches!(state.language, Language::PortugueseBrazil);
+    let table = report_table(
+        &report,
+        &[
+            if pt { "Ordem" } else { "Order" },
+            if pt { "Placa" } else { "Board" },
+            if pt { "Revisão" } else { "Revision" },
+            "Status",
+            if pt { "Planejado" } else { "Planned" },
+            if pt { "Consumido" } else { "Consumed" },
+            if pt { "Instalado" } else { "Installed" },
+            if pt { "Perdido" } else { "Lost" },
+            if pt {
+                "Custo estimado"
+            } else {
+                "Estimated cost"
+            },
+        ],
+        if pt {
+            "Nenhuma montagem registrada."
+        } else {
+            "No build orders found."
+        },
+    );
     Ok(Html(page(
         &state,
         if pt {
@@ -2096,10 +2104,10 @@ async fn build_report(State(state): State<Arc<AppState>>) -> ResultHtml {
             "Build report"
         },
         &format!(
-            "<p><a href=\"/\">{}</a> · <a href=\"/reports/stock\">{}</a></p><pre>{}</pre>",
+            "<div class=\"toolbar\"><p><a href=\"/\">{}</a> · <a href=\"/reports/stock\">{}</a></p></div>{}",
             if pt { "Início" } else { "Home" },
             if pt { "Estoque" } else { "Stock" },
-            escape_html(&report)
+            table
         ),
     )))
 }
@@ -3022,6 +3030,23 @@ fn page(state: &AppState, title: &str, body: &str) -> String {
           details.panel summary::before {{ content: '+ '; color: var(--primary-strong); }}
           details.panel[open] summary::before {{ content: '− '; }}
           details.panel form {{ padding: 0 15px 15px; }}
+          .page-actions {{ display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
+                           margin: 0 0 16px; padding: 10px; border: 1px solid var(--border);
+                           border-radius: 12px; background: var(--surface-alt); }}
+          .action-label {{ color: var(--muted); font-size: .72rem; font-weight: 800;
+                           letter-spacing: .08em; text-transform: uppercase; margin-right: 4px; }}
+          .page-actions button {{ min-width: 0; padding: 7px 11px; }}
+          dialog.modal {{ width: min(760px, calc(100vw - 28px)); max-height: min(860px, calc(100vh - 28px));
+                          padding: 0; border: 1px solid var(--border); border-radius: 16px;
+                          color: var(--text); background: var(--surface); box-shadow: var(--shadow); }}
+          dialog.modal::backdrop {{ background: rgba(15, 23, 42, .56); backdrop-filter: blur(3px); }}
+          .modal-header {{ display: flex; align-items: center; justify-content: space-between;
+                           gap: 16px; padding: 15px 18px; border-bottom: 1px solid var(--border); }}
+          .modal-header h2 {{ margin: 0; font-size: 1rem; }}
+          .modal-close {{ min-width: 34px; width: 34px; height: 34px; padding: 0;
+                          border: 1px solid var(--border); color: var(--muted); background: var(--surface-alt); }}
+          dialog.modal form {{ padding: 18px; max-height: calc(100vh - 110px); overflow: auto; }}
+          dialog.modal form button[type=submit] {{ grid-column: 1 / -1; justify-self: start; }}
           form {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
                  gap: 10px; align-items: end; }}
           form.inline {{ display: flex; flex-wrap: wrap; align-items: center; }}
@@ -3044,7 +3069,7 @@ fn page(state: &AppState, title: &str, body: &str) -> String {
           pre {{ overflow: auto; max-height: 480px; padding: 16px; border: 1px solid var(--border); border-radius: 13px;
                  color: var(--text); background: var(--surface-alt); white-space: pre-wrap; }}
           .table-wrap {{ overflow-x: auto; border: 1px solid var(--border); border-radius: 12px; }}
-          table {{ width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }}
+          table {{ width: 100%; border-collapse: collapse; table-layout: auto; font-variant-numeric: tabular-nums; }}
           th, td {{ padding: 8px 10px; border-bottom: 1px solid var(--border); text-align: left; white-space: nowrap; }}
           th {{ color: var(--muted); background: var(--surface-alt); font-size: .68rem; letter-spacing: .06em; text-transform: uppercase; }}
           th:last-child, td:last-child {{ text-align: right; }}
@@ -3059,6 +3084,11 @@ fn page(state: &AppState, title: &str, body: &str) -> String {
           .toolbar {{ display: flex; justify-content: space-between; flex-wrap: wrap; gap: 9px;
                       align-items: center; margin-bottom: 18px; }}
           .toolbar p {{ margin: 0; }}
+          .table-wrap table {{ min-width: 680px; }}
+          .table-wrap td:nth-child(n+3), .table-wrap th:nth-child(n+3) {{ font-variant-numeric: tabular-nums; }}
+          .table-wrap td:last-child, .table-wrap th:last-child {{ width: 1%; white-space: nowrap; }}
+          .inline-form {{ display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }}
+          .inline-form input {{ width: auto; min-width: 110px; }}
           @media (max-width: 800px) {{ .app-layout {{ grid-template-columns: 1fr; }}
                                        .sidebar {{ position: static; display: flex; flex-wrap: wrap; gap: 4px; }}
                                        .sidebar-section, .sidebar .status {{ width: 100%; }}
@@ -3105,6 +3135,46 @@ fn page(state: &AppState, title: &str, body: &str) -> String {
               document.querySelectorAll('.sidebar a').forEach(link => {{
                 link.classList.toggle('active', link.pathname === window.location.pathname);
               }});
+              const main = document.querySelector('main');
+              const panels = [...document.querySelectorAll('details.panel')];
+              if (main && panels.length) {{
+                const actions = document.createElement('div');
+                actions.className = 'page-actions';
+                const label = document.createElement('span');
+                label.className = 'action-label';
+                label.textContent = document.documentElement.lang === 'pt-BR' ? 'Ações' : 'Actions';
+                actions.append(label);
+                main.insertBefore(actions, main.firstElementChild);
+                panels.forEach((panel, index) => {{
+                  const summary = panel.querySelector('summary');
+                  const form = panel.querySelector('form');
+                  if (!summary || !form) return;
+                  const modal = document.createElement('dialog');
+                  modal.className = 'modal';
+                  modal.id = `modal-${{panel.id || index}}`;
+                  const header = document.createElement('div');
+                  header.className = 'modal-header';
+                  const title = document.createElement('h2');
+                  title.textContent = summary.textContent.trim();
+                  const close = document.createElement('button');
+                  close.className = 'modal-close';
+                  close.type = 'button';
+                  close.setAttribute('aria-label', 'Close');
+                  close.textContent = '×';
+                  close.addEventListener('click', () => modal.close());
+                  header.append(title, close);
+                  modal.append(header, form);
+                  document.body.append(modal);
+                  const open = document.createElement('button');
+                  open.type = 'button';
+                  open.className = 'button secondary';
+                  open.textContent = summary.textContent.trim();
+                  open.addEventListener('click', () => modal.showModal());
+                  actions.append(open);
+                  panel.remove();
+                  if (window.location.hash === `#${{panel.id}}`) modal.showModal();
+                }});
+              }}
             }})();
           </script></body></html>",
         if pt { "pt-BR" } else { "en" },
