@@ -84,6 +84,7 @@ COMMANDS:
     bom substitute-add Add an approved BOM substitute
     bom receive       Receive a purchase list line into stock
     build plan        Check buildable quantity
+    build report      Show build orders, consumption and estimated cost
     build reserve     Reserve stock for a build
     build consume     Consume stock for a build
     build loss        Register assembly loss
@@ -134,6 +135,7 @@ COMANDOS:
     bom substitute-add Adiciona um substituto aprovado à BOM
     bom receive       Recebe uma linha da lista de compras no estoque
     build plan        Verifica a quantidade montável
+    build report      Exibe montagens, consumo e custo estimado
     build reserve     Reserva estoque para uma montagem
     build consume     Consome estoque de uma montagem
     build loss        Registra perda durante a montagem
@@ -244,6 +246,7 @@ enum Command {
         board: String,
         revision: String,
     },
+    BuildReport,
     BuildReserve(build::BuildReserveInput),
     BuildConsume(build::BuildConsumeInput),
     BuildLoss(build::BuildLossInput),
@@ -303,6 +306,7 @@ where
         Command::BuildPlan { board, revision } => {
             run_data_command(&options, Command::BuildPlan { board, revision })
         }
+        Command::BuildReport => run_data_command(&options, Command::BuildReport),
         Command::BuildReserve(input) => run_data_command(&options, Command::BuildReserve(input)),
         Command::BuildConsume(input) => run_data_command(&options, Command::BuildConsume(input)),
         Command::BuildLoss(input) => run_data_command(&options, Command::BuildLoss(input)),
@@ -1191,6 +1195,7 @@ fn parse_build_command(arguments: &[String]) -> Result<(Command, usize)> {
             board: required_value(board, "--board")?,
             revision: required_value(revision, "--revision")?,
         },
+        "report" => Command::BuildReport,
         "reserve" => Command::BuildReserve(build::BuildReserveInput {
             board: required_value(board, "--board")?,
             revision: required_value(revision, "--revision")?,
@@ -1409,6 +1414,7 @@ fn run_data_command(options: &Options, command: Command) -> Result<String> {
         Command::PurchaseShow { list_id } => bom::show_purchase_list(&connection, list_id),
         Command::AddSubstitute(input) => bom::add_substitute(&connection, &input),
         Command::BuildPlan { board, revision } => build::plan(&connection, &board, &revision),
+        Command::BuildReport => build::report(&connection),
         Command::BuildReserve(input) => build::reserve(&connection, &input),
         Command::BuildConsume(input) => build::consume(&connection, &input),
         Command::BuildLoss(input) => build::loss(&connection, &input),

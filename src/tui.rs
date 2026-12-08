@@ -55,6 +55,7 @@ enum WizardKind {
     CancelBuild,
     ReconcileStock,
     StockReport,
+    BuildReport,
 }
 
 #[derive(Debug)]
@@ -284,7 +285,10 @@ impl Wizard {
                     ["Order ID"][self.step]
                 }
             }
-            Some(WizardKind::ReconcileStock | WizardKind::StockReport) | None => "",
+            Some(
+                WizardKind::ReconcileStock | WizardKind::StockReport | WizardKind::BuildReport,
+            )
+            | None => "",
         }
     }
 
@@ -320,7 +324,10 @@ impl Wizard {
                 | WizardKind::Restore
                 | WizardKind::CancelBuild,
             ) => 1,
-            Some(WizardKind::ReconcileStock | WizardKind::StockReport) | None => 0,
+            Some(
+                WizardKind::ReconcileStock | WizardKind::StockReport | WizardKind::BuildReport,
+            )
+            | None => 0,
         }
     }
 }
@@ -500,10 +507,16 @@ impl App {
                     'c' => Some(WizardKind::CancelBuild),
                     'h' => Some(WizardKind::ReconcileStock),
                     'j' => Some(WizardKind::StockReport),
+                    'm' => Some(WizardKind::BuildReport),
                     _ => None,
                 };
                 if let Some(kind) = kind {
-                    if matches!(kind, WizardKind::ReconcileStock | WizardKind::StockReport) {
+                    if matches!(
+                        kind,
+                        WizardKind::ReconcileStock
+                            | WizardKind::StockReport
+                            | WizardKind::BuildReport
+                    ) {
                         self.wizard = None;
                         self.execute_tokens(wizard_tokens(kind, &[]));
                     } else {
@@ -782,6 +795,7 @@ fn wizard_display(wizard: &Wizard, language: Language) -> String {
                 u  Adicionar substituto aprovado\n\n\
                 h  Conferir saldos\n\n\
                 j  Relatório de estoque\n\n\
+                m  Relatório de montagem\n\n\
                 r  Adicionar referência\n\
                 y  Adicionar alias\n\
                 t  Adicionar parâmetro\n\
@@ -811,6 +825,7 @@ fn wizard_display(wizard: &Wizard, language: Language) -> String {
                 u  Add approved substitute\n\n\
                 h  Reconcile balances\n\n\
                 j  Stock report\n\n\
+                m  Build report\n\n\
                 r  Add reference\n\
                 y  Add alias\n\
                 t  Add parameter\n\
@@ -1019,6 +1034,13 @@ fn wizard_title(kind: WizardKind, language: Language) -> &'static str {
                 "Relatório de estoque"
             } else {
                 "Stock report"
+            }
+        }
+        WizardKind::BuildReport => {
+            if pt {
+                "Relatório de montagem"
+            } else {
+                "Build report"
             }
         }
     }
@@ -1294,6 +1316,7 @@ fn wizard_tokens(kind: WizardKind, values: &[String]) -> Vec<String> {
         ],
         WizardKind::ReconcileStock => vec!["stock-reconcile".to_owned()],
         WizardKind::StockReport => vec!["stock-report".to_owned()],
+        WizardKind::BuildReport => vec!["build".to_owned(), "report".to_owned()],
     }
 }
 

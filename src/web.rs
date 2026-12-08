@@ -245,6 +245,7 @@ fn router(state: Arc<AppState>) -> Router {
         .route("/stock/move", post(stock_move))
         .route("/stock/reconcile", get(reconcile_stock))
         .route("/reports/stock", get(stock_report))
+        .route("/reports/build", get(build_report))
         .route("/boards", get(boards))
         .route("/boards/add", post(add_board))
         .route("/bom/import", post(import_bom))
@@ -624,7 +625,28 @@ async fn stock_report(State(state): State<Arc<AppState>>) -> ResultHtml {
             "Stock report"
         },
         &format!(
-            "<p><a href=\"/\">{}</a> · <a href=\"/stock\">{}</a></p><pre>{}</pre>",
+            "            <p><a href=\"/\">{}</a> · <a href=\"/stock\">{}</a> · <a href=\"/reports/build\">{}</a></p><pre>{}</pre>",
+            if pt { "Início" } else { "Home" },
+            if pt { "Estoque" } else { "Stock" },
+            if pt { "Montagens" } else { "Builds" },
+            escape_html(&report)
+        ),
+    )))
+}
+
+async fn build_report(State(state): State<Arc<AppState>>) -> ResultHtml {
+    let connection = connection(&state)?;
+    let report = build::report(&connection)?;
+    let pt = matches!(state.language, Language::PortugueseBrazil);
+    Ok(Html(page(
+        &state,
+        if pt {
+            "Relatório de montagem"
+        } else {
+            "Build report"
+        },
+        &format!(
+            "<p><a href=\"/\">{}</a> · <a href=\"/reports/stock\">{}</a></p><pre>{}</pre>",
             if pt { "Início" } else { "Home" },
             if pt { "Estoque" } else { "Stock" },
             escape_html(&report)

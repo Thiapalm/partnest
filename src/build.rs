@@ -1,3 +1,5 @@
+use std::fmt::Write as _;
+
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::{AppError, Result, inventory};
@@ -175,6 +177,65 @@ pub(crate) fn plan(connection: &Connection, board: &str, revision: &str) -> Resu
     Ok(format!(
         "board={board}\trevision={revision}\tbuildable={buildable:.0}"
     ))
+}
+
+pub(crate) fn report(connection: &Connection) -> Result<String> {
+    let mut statement = connection
+        .prepare(
+            "SELECT bo.id, b.name, br.name, bo.status,
+                    bo.quantity_planned, bo.quantity_consumed,
+                    COALESCE(SUM(bc.quantity_installed), 0),
+                    COALESCE(SUM(bc.quantity_lost), 0),
+                    COALESCE(SUM(
+                        (bc.quantity_installed + bc.quantity_lost) * COALESCE((
+                            SELECT SUM(sl.quantity_on_hand * COALESCE(sl.unit_cost, 0))
+                                   / NULLIF(SUM(sl.quantity_on_hand), 0)
+                            FROM stock_lots sl
+                            WHERE sl.part_id = bc.part_id
+                        ), 0)
+                    ), 0)
+             FROM build_orders bo
+             JOIN board_revisions br ON br.id = bo.revision_id
+             JOIN boards b ON b.id = br.board_id
+             LEFT JOIN build_consumptions bc ON bc.build_order_id = bo.id
+             GROUP BY bo.id, b.name, br.name, bo.status,
+                      bo.quantity_planned, bo.quantity_consumed
+             ORDER BY bo.id",
+        )
+        .map_err(operation_error)?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, f64>(4)?,
+                row.get::<_, f64>(5)?,
+                row.get::<_, f64>(6)?,
+                row.get::<_, f64>(7)?,
+                row.get::<_, f64>(8)?,
+            ))
+        })
+        .map_err(operation_error)?;
+    let mut output = String::from(
+        "order\tboard\trevision\tstatus\tplanned\tconsumed\tinstalled\tlost\testimated_cost\n",
+    );
+    let mut count = 0;
+    for row in rows {
+        let (id, board, revision, status, planned, consumed, installed, lost, cost) =
+            row.map_err(operation_error)?;
+        count += 1;
+        writeln!(
+            output,
+            "{id}\t{board}\t{revision}\t{status}\t{planned:.3}\t{consumed:.3}\t{installed:.3}\t{lost:.3}\t{cost:.2}"
+        )
+        .map_err(operation_error)?;
+    }
+    if count == 0 {
+        return Ok("No build orders to report".to_owned());
+    }
+    Ok(output.trim_end().to_owned())
 }
 
 pub(crate) fn reserve(connection: &Connection, input: &BuildReserveInput) -> Result<String> {
@@ -467,7 +528,8 @@ mod tests {
     use rusqlite::Connection;
 
     use super::{
-        BuildConsumeInput, BuildReserveInput, apply_migration, cancel, consume, plan, reserve,
+        BuildConsumeInput, BuildReserveInput, apply_migration, cancel, consume, plan, report,
+        reserve,
     };
     use crate::{
         bom::{
@@ -561,6 +623,10 @@ mod tests {
             },
         )
         .expect("consume should work");
+        let report = report(&connection).expect("build report should work");
+        assert!(report.contains("order\tboard\trevision\tstatus"));
+        assert!(report.contains("1\tcontroller\tA\tin_progress"));
+        assert!(report.contains("\t1.000\t0.000\t0.00"));
         let stock = crate::inventory::stock(&connection, None).expect("stock should work");
         assert!(stock.contains("\t2.000\t1.000\t1.000"));
         cancel(&connection, 1).expect("cancel should work");
