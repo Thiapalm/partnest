@@ -269,13 +269,32 @@ async fn stock(State(state): State<Arc<AppState>>, Query(query): Query<StockQuer
                <input name=\"location\" placeholder=\"Location\" required>
                <input name=\"lot\" placeholder=\"Lot\">
                <button type=\"submit\">{}</button>
+             </form>
+             <h2>{}</h2>
+             <form method=\"post\" action=\"/stock/out\">
+               <input name=\"part\" placeholder=\"Part number\" required>
+               <input name=\"quantity\" type=\"number\" step=\"any\" min=\"0\" placeholder=\"Quantity\" required>
+               <input name=\"location\" placeholder=\"Location\" required>
+               <button type=\"submit\">{}</button>
+             </form>
+             <h2>{}</h2>
+             <form method=\"post\" action=\"/stock/move\">
+               <input name=\"part\" placeholder=\"Part number\" required>
+               <input name=\"quantity\" type=\"number\" step=\"any\" min=\"0\" placeholder=\"Quantity\" required>
+               <input name=\"from\" placeholder=\"From location\" required>
+               <input name=\"to\" placeholder=\"To location\" required>
+               <button type=\"submit\">{}</button>
              </form>",
             if pt { "Início" } else { "Home" },
             if pt { "Pesquisar" } else { "Search" },
             if pt { "Pesquisar" } else { "Search" },
             escape_html(&rows),
             if pt { "Entrada de estoque" } else { "Stock receipt" },
-            if pt { "Receber" } else { "Receive" }
+            if pt { "Receber" } else { "Receive" },
+            if pt { "Saída de estoque" } else { "Stock issue" },
+            if pt { "Retirar" } else { "Issue" },
+            if pt { "Transferência de estoque" } else { "Stock transfer" },
+            if pt { "Transferir" } else { "Transfer" },
         ),
     )))
 }
