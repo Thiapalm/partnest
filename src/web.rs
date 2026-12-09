@@ -4,6 +4,7 @@ use axum::{
     Form, Router,
     extract::{Multipart, Query, State},
     http::{StatusCode, header},
+    response::Redirect,
     response::{Html, IntoResponse, Json, Response},
     routing::{get, post},
 };
@@ -44,6 +45,9 @@ struct PartForm {
     manufacturer_part_number: String,
     description: String,
     category: Option<String>,
+    value: Option<String>,
+    unit: Option<String>,
+    currency: Option<String>,
     alias_value: Option<String>,
     alias_kind: Option<String>,
     reference_type: Option<String>,
@@ -99,6 +103,9 @@ struct PartUpdateForm {
     manufacturer_part_number: String,
     description: String,
     category: Option<String>,
+    value: Option<String>,
+    unit: Option<String>,
+    currency: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -145,6 +152,9 @@ struct ApiPart {
     manufacturer_part_number: String,
     description: String,
     category: Option<String>,
+    value: Option<String>,
+    unit: Option<String>,
+    currency: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -299,6 +309,7 @@ struct BomImportForm {
 struct BomQuery {
     board: String,
     revision: String,
+    quantity: Option<f64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -334,6 +345,12 @@ struct PurchaseReceiveForm {
 struct BuildPlanQuery {
     board: String,
     revision: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct BuildsQuery {
+    board: Option<String>,
+    revision: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -618,7 +635,8 @@ async fn api_parts(
     let mut statement = connection
         .prepare(
             "SELECT p.part_number, p.company_part_number, m.name,
-                    p.manufacturer_part_number, p.description, p.category
+                    p.manufacturer_part_number, p.description, p.category,
+                    p.value, p.unit, p.currency
              FROM parts p
              JOIN manufacturers m ON m.id = p.manufacturer_id
              WHERE (?1 IS NULL OR p.part_number LIKE ?1
@@ -637,6 +655,9 @@ async fn api_parts(
                 manufacturer_part_number: row.get(3)?,
                 description: row.get(4)?,
                 category: row.get(5)?,
+                value: row.get(6)?,
+                unit: row.get(7)?,
+                currency: row.get(8)?,
             })
         })
         .map_err(operation_error)?;
@@ -931,7 +952,8 @@ fn parts_table(connection: &rusqlite::Connection, pt: bool) -> Result<String> {
     let mut statement = connection
         .prepare(
             "SELECT p.part_number, p.company_part_number, m.name,
-                    p.manufacturer_part_number, p.description
+                    p.manufacturer_part_number, p.description,
+                    p.value, p.unit, p.currency
              FROM parts p
              JOIN manufacturers m ON m.id = p.manufacturer_id
              ORDER BY p.part_number",
@@ -945,6 +967,9 @@ fn parts_table(connection: &rusqlite::Connection, pt: bool) -> Result<String> {
                 row.get::<_, String>(2)?,
                 row.get::<_, String>(3)?,
                 row.get::<_, String>(4)?,
+                row.get::<_, Option<String>>(5)?,
+                row.get::<_, Option<String>>(6)?,
+                row.get::<_, String>(7)?,
             ))
         })
         .map_err(operation_error)?;
@@ -963,6 +988,8 @@ fn parts_table(connection: &rusqlite::Connection, pt: bool) -> Result<String> {
             "Manufacturer code"
         },
         if pt { "Descrição" } else { "Description" },
+        if pt { "Valor" } else { "Value" },
+        if pt { "Moeda" } else { "Currency" },
         if pt { "Ações" } else { "Actions" },
     ] {
         let _ = write!(html, "<th>{header}</th>");
@@ -970,19 +997,26 @@ fn parts_table(connection: &rusqlite::Connection, pt: bool) -> Result<String> {
     html.push_str("</tr></thead><tbody>");
     let mut count = 0;
     for row in rows {
-        let (part, company, manufacturer, mpn, description) = row.map_err(operation_error)?;
+        let (part, company, manufacturer, mpn, description, value, unit, currency) =
+            row.map_err(operation_error)?;
         count += 1;
         let _ = write!(
             html,
-            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td>\
-             <td><a class=\"button secondary\" href=\"/parts/view?part={}\">{}</a></td></tr>",
+            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{} {}</td><td>{}</td>\
+             <td><a class=\"button secondary\" href=\"/parts/view?part={}\">{}</a>\
+             <a class=\"button secondary\" href=\"/parts/view?part={}#component-edit\">{}</a></td></tr>",
             escape_html(&part),
             escape_html(&company),
             escape_html(&manufacturer),
             escape_html(&mpn),
             escape_html(&description),
+            escape_html(value.as_deref().unwrap_or("")),
+            escape_html(unit.as_deref().unwrap_or("")),
+            escape_html(&currency),
             escape_html(&part),
-            if pt { "Abrir" } else { "Open" }
+            if pt { "Abrir" } else { "Open" },
+            escape_html(&part),
+            if pt { "Editar" } else { "Edit" }
         );
     }
     if count == 0 {
@@ -1151,6 +1185,9 @@ async fn parts(State(state): State<Arc<AppState>>) -> ResultHtml {
            <label>{}<input name=\"manufacturer_part_number\" required></label>
            <label>{}<input name=\"description\" required></label>
            <label>{}<input name=\"category\"></label>
+           <label>{}<input name=\"value\"></label>
+           <label>{}<input name=\"unit\"></label>
+           <label>{}<input name=\"currency\" value=\"BRL\" maxlength=\"3\"></label>
            <label>{}<input name=\"alias_value\"></label>
            <label>{}<input name=\"alias_kind\" value=\"datasheet\"></label>
            <label>{}<input name=\"reference_type\"></label>
@@ -1188,6 +1225,9 @@ async fn parts(State(state): State<Arc<AppState>>) -> ResultHtml {
         },
         if pt { "Descrição" } else { "Description" },
         if pt { "Categoria" } else { "Category" },
+        if pt { "Valor" } else { "Value" },
+        if pt { "Unidade do valor" } else { "Value unit" },
+        if pt { "Moeda" } else { "Currency" },
         if pt {
             "Alias (opcional)"
         } else {
@@ -1279,15 +1319,19 @@ async fn part_view(
                     row.get::<_, String>(3)?,
                     row.get::<_, String>(4)?,
                     row.get::<_, Option<String>>(5)?,
+                    row.get::<_, Option<String>>(6)?,
+                    row.get::<_, Option<String>>(7)?,
+                    row.get::<_, String>(8)?,
                 ))
             },
         )
         .map_err(operation_error)?;
     let pt = matches!(state.language, Language::PortugueseBrazil);
-    let (part_number, company, manufacturer, mpn, description, category) = part;
+    let (part_number, company, manufacturer, mpn, description, category, value, unit, currency) =
+        part;
     let mut body = format!(
         "<p><a href=\"/parts\">← {}</a></p>
-         <section class=\"card\"><h2>{}</h2>
+         <section class=\"card\" id=\"component-edit\"><h2>{}</h2>
          <form method=\"post\" action=\"/parts/update\">
            <input type=\"hidden\" name=\"part\" value=\"{}\">
            <label>{}<input name=\"company_part_number\" value=\"{}\" required></label>
@@ -1295,6 +1339,9 @@ async fn part_view(
            <label>{}<input name=\"manufacturer_part_number\" value=\"{}\" required></label>
            <label>{}<input name=\"description\" value=\"{}\" required></label>
            <label>{}<input name=\"category\" value=\"{}\"></label>
+           <label>{}<input name=\"value\" value=\"{}\"></label>
+           <label>{}<input name=\"unit\" value=\"{}\"></label>
+           <label>{}<input name=\"currency\" value=\"{}\" maxlength=\"3\" required></label>
            <button type=\"submit\">{}</button>
          </form></section>",
         if pt {
@@ -1322,6 +1369,12 @@ async fn part_view(
         escape_html(&description),
         if pt { "Categoria" } else { "Category" },
         escape_html(category.as_deref().unwrap_or("")),
+        if pt { "Valor" } else { "Value" },
+        escape_html(value.as_deref().unwrap_or("")),
+        if pt { "Unidade do valor" } else { "Value unit" },
+        escape_html(unit.as_deref().unwrap_or("")),
+        if pt { "Moeda" } else { "Currency" },
+        escape_html(&currency),
         if pt {
             "Salvar componente"
         } else {
@@ -1577,11 +1630,15 @@ async fn add_part(State(state): State<Arc<AppState>>, Form(form): Form<PartForm>
                 manufacturer_part_number: form.manufacturer_part_number,
                 description: form.description,
                 category: form.category,
-                value: None,
-                unit: None,
+                value: form.value,
+                unit: form.unit,
                 footprint: None,
                 symbol: None,
             },
+            currency: form
+                .currency
+                .filter(|value| !value.trim().is_empty())
+                .map(|value| value.to_uppercase()),
             alias,
             reference,
             parameter,
@@ -1618,14 +1675,18 @@ async fn update_part(
         .execute(
             "UPDATE parts SET company_part_number = ?1, manufacturer_id = ?2,
                     manufacturer_part_number = ?3, description = ?4, category = ?5,
+                    value = ?6, unit = ?7, currency = ?8,
                     updated_at = CURRENT_TIMESTAMP
-             WHERE part_number = ?6",
+             WHERE part_number = ?9",
             params![
                 form.company_part_number,
                 manufacturer_id,
                 form.manufacturer_part_number,
                 form.description,
                 form.category,
+                form.value,
+                form.unit,
+                form.currency.as_deref().unwrap_or("BRL").to_uppercase(),
                 form.part
             ],
         )
@@ -2481,17 +2542,16 @@ async fn bom_report(
 async fn purchase_list(
     State(state): State<Arc<AppState>>,
     Form(form): Form<BomQuery>,
-) -> ResultHtml {
+) -> ResultResponse {
     let connection = connection(&state)?;
-    let result = bom::create_purchase_list(&connection, &form.board, &form.revision)?;
-    Ok(Html(page(
-        &state,
-        "PartNest",
-        &format!(
-            "<p>{}</p><p><a href=\"/boards\">Back to boards</a></p>",
-            escape_html(&result)
-        ),
-    )))
+    let result = bom::create_purchase_list_for_quantity(
+        &connection,
+        &form.board,
+        &form.revision,
+        form.quantity.unwrap_or(1.0),
+    )?;
+    let _ = (state, result);
+    Ok(Redirect::to("/builds").into_response())
 }
 
 async fn show_purchase_list(
@@ -2597,7 +2657,7 @@ async fn show_purchase_list(
 async fn update_purchase_line(
     State(state): State<Arc<AppState>>,
     Form(form): Form<PurchaseLineUpdateForm>,
-) -> ResultHtml {
+) -> ResultResponse {
     inventory::validate_quantity(form.required_quantity)?;
     let mut connection = connection(&state)?;
     let transaction = connection.transaction().map_err(operation_error)?;
@@ -2641,24 +2701,8 @@ async fn update_purchase_line(
         )
         .map_err(operation_error)?;
     transaction.commit().map_err(operation_error)?;
-    Ok(Html(page(
-        &state,
-        "PartNest",
-        &format!(
-            "<p>{}</p><p><a href=\"/bom/purchase-list?list_id={}\">{}</a></p>",
-            if matches!(state.language, Language::PortugueseBrazil) {
-                "Linha de compra atualizada."
-            } else {
-                "Purchase line updated."
-            },
-            form.list_id,
-            if matches!(state.language, Language::PortugueseBrazil) {
-                "Voltar para a lista"
-            } else {
-                "Back to purchase list"
-            }
-        ),
-    )))
+    let _ = (state, form);
+    Ok(Redirect::to("/builds").into_response())
 }
 
 async fn add_substitute(
@@ -2692,7 +2736,7 @@ async fn add_substitute(
 async fn receive_purchase(
     State(state): State<Arc<AppState>>,
     Form(form): Form<PurchaseReceiveForm>,
-) -> ResultHtml {
+) -> ResultResponse {
     let connection = connection(&state)?;
     let result = bom::receive_purchase(
         &connection,
@@ -2705,23 +2749,179 @@ async fn receive_purchase(
             unit_cost: form.unit_cost,
         },
     )?;
-    Ok(Html(page(
-        &state,
-        "PartNest",
-        &format!(
-            "<p>{}</p><p><a href=\"/boards\">{}</a></p>",
-            escape_html(&result),
-            if matches!(state.language, Language::PortugueseBrazil) {
-                "Voltar para placas"
+    let _ = (state, result);
+    Ok(Redirect::to("/builds").into_response())
+}
+
+fn selected_select_field(
+    name: &str,
+    label: &str,
+    options: &str,
+    required: bool,
+    selected: Option<&str>,
+) -> String {
+    let mut field = select_field(name, label, options, required);
+    if let Some(selected) = selected {
+        let value = format!("value=\"{}\"", escape_html(selected));
+        field = field.replace(&value, &format!("{value} selected"));
+    }
+    field
+}
+
+fn build_orders_table(connection: &rusqlite::Connection, pt: bool) -> Result<String> {
+    let mut statement = connection
+        .prepare(
+            "SELECT bo.id, b.name, br.name, bo.status,
+                    bo.quantity_planned, bo.quantity_consumed, bo.created_at
+             FROM build_orders bo
+             JOIN board_revisions br ON br.id = bo.revision_id
+             JOIN boards b ON b.id = br.board_id
+             ORDER BY bo.id DESC",
+        )
+        .map_err(operation_error)?;
+    let mut rows_html = String::new();
+    for row in statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, f64>(4)?,
+                row.get::<_, f64>(5)?,
+                row.get::<_, String>(6)?,
+            ))
+        })
+        .map_err(operation_error)?
+    {
+        let (id, board, revision, status, planned, consumed, created_at) =
+            row.map_err(operation_error)?;
+        let _ = write!(
+            rows_html,
+            "<tr><td>{}</td><td>{}</td><td>{}</td><td><span class=\"badge\">{}</span></td>
+             <td>{:.0}</td><td>{:.0}</td><td>{}</td></tr>",
+            id,
+            escape_html(&board),
+            escape_html(&revision),
+            escape_html(&status),
+            planned,
+            consumed,
+            escape_html(&created_at)
+        );
+    }
+    if rows_html.is_empty() {
+        return Ok(format!(
+            "<div class=\"empty\">{}</div>",
+            if pt {
+                "Nenhuma montagem planejada ou executada."
             } else {
-                "Back to boards"
+                "No planned or executed builds."
             }
-        ),
-    )))
+        ));
+    }
+    Ok(format!(
+        "<div class=\"table-wrap\"><table><thead><tr>
+         <th>ID</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th>
+         </tr></thead><tbody>{}</tbody></table></div>",
+        if pt { "Placa" } else { "Board" },
+        if pt { "Revisão" } else { "Revision" },
+        "Status",
+        if pt { "Planejado" } else { "Planned" },
+        if pt { "Executado" } else { "Executed" },
+        if pt { "Criado em" } else { "Created" },
+        rows_html
+    ))
+}
+
+fn bom_contents_table(
+    connection: &rusqlite::Connection,
+    board: Option<&str>,
+    revision: Option<&str>,
+    pt: bool,
+) -> Result<String> {
+    let (Some(board), Some(revision)) = (board, revision) else {
+        return Ok(format!(
+            "<div class=\"empty\">{}</div>",
+            if pt {
+                "Selecione uma placa e uma revisão para visualizar a BOM."
+            } else {
+                "Select a board and revision to view the BOM."
+            }
+        ));
+    };
+    let mut statement = connection
+        .prepare(
+            "SELECT bl.reference, bl.identifier, COALESCE(p.part_number, ''),
+                    COALESCE(bl.description, ''), bl.quantity, bl.dnp,
+                    bl.expected_loss
+             FROM bom_lines bl
+             JOIN board_revisions br ON br.id = bl.revision_id
+             JOIN boards b ON b.id = br.board_id
+             LEFT JOIN parts p ON p.id = bl.part_id
+             WHERE b.name = ?1 AND br.name = ?2
+             ORDER BY bl.reference",
+        )
+        .map_err(operation_error)?;
+    let mut rows_html = String::new();
+    for row in statement
+        .query_map(params![board, revision], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, f64>(4)?,
+                row.get::<_, bool>(5)?,
+                row.get::<_, f64>(6)?,
+            ))
+        })
+        .map_err(operation_error)?
+    {
+        let (reference, identifier, part, description, quantity, dnp, loss) =
+            row.map_err(operation_error)?;
+        let _ = write!(
+            rows_html,
+            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{:.0}</td><td>{}</td><td>{:.0}</td></tr>",
+            escape_html(&reference),
+            escape_html(&identifier),
+            escape_html(&part),
+            escape_html(&description),
+            quantity,
+            if dnp { "DNP" } else { "—" },
+            loss
+        );
+    }
+    if rows_html.is_empty() {
+        return Ok(format!(
+            "<div class=\"empty\">{}</div>",
+            if pt {
+                "A BOM selecionada não possui linhas."
+            } else {
+                "The selected BOM has no lines."
+            }
+        ));
+    }
+    Ok(format!(
+        "<div class=\"table-wrap\"><table><thead><tr>
+         <th>Ref</th><th>Identifier</th><th>{}</th><th>{}</th><th>{}</th><th>DNP</th><th>{}</th>
+         </tr></thead><tbody>{}</tbody></table></div>",
+        if pt { "Componente" } else { "Component" },
+        if pt { "Descrição" } else { "Description" },
+        if pt { "Quantidade" } else { "Quantity" },
+        if pt {
+            "Perda esperada"
+        } else {
+            "Expected loss"
+        },
+        rows_html
+    ))
 }
 
 #[allow(clippy::too_many_lines)]
-async fn builds(State(state): State<Arc<AppState>>) -> ResultHtml {
+async fn builds(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<BuildsQuery>,
+) -> ResultHtml {
     let connection = connection(&state)?;
     let boards = board_options(&connection)?;
     let revisions = revision_options(&connection)?;
@@ -2730,13 +2930,42 @@ async fn builds(State(state): State<Arc<AppState>>) -> ResultHtml {
     let purchase_lists = purchase_list_options(&connection)?;
     let build_orders = build_order_options(&connection)?;
     let pt = matches!(state.language, Language::PortugueseBrazil);
-    let board_select = select_field("board", if pt { "Placa" } else { "Board" }, &boards, true);
-    let revision_select = select_field(
+    let board_select = selected_select_field(
+        "board",
+        if pt { "Placa" } else { "Board" },
+        &boards,
+        true,
+        query.board.as_deref(),
+    );
+    let revision_select = selected_select_field(
         "revision",
         if pt { "Revisão" } else { "Revision" },
         &revisions,
         true,
+        query.revision.as_deref(),
     );
+    let orders_table = build_orders_table(&connection, pt)?;
+    let bom_table = bom_contents_table(
+        &connection,
+        query.board.as_deref(),
+        query.revision.as_deref(),
+        pt,
+    )?;
+    let availability = match (query.board.as_deref(), query.revision.as_deref()) {
+        (Some(board), Some(revision)) => {
+            let buildable = build::available_quantity(&connection, board, revision)?;
+            format!(
+                "<span class=\"badge\">{}: {:.0}</span>",
+                if pt {
+                    "Montagens possíveis"
+                } else {
+                    "Buildable units"
+                },
+                buildable
+            )
+        }
+        _ => String::new(),
+    };
     let part_select = select_field(
         "part",
         if pt { "Componente" } else { "Component" },
@@ -2787,12 +3016,23 @@ async fn builds(State(state): State<Arc<AppState>>) -> ResultHtml {
         },
         build_orders
     );
+    let purchase_request_fields = format!(
+        "<input type=\"hidden\" name=\"board\" value=\"{}\">
+         <input type=\"hidden\" name=\"revision\" value=\"{}\">",
+        escape_html(query.board.as_deref().unwrap_or("")),
+        escape_html(query.revision.as_deref().unwrap_or(""))
+    );
     Ok(Html(page(
         &state,
         if pt { "Montagens" } else { "Builds" },
         &format!(
             "<div class=\"toolbar\"><p>{}</p>
              <a class=\"button secondary\" href=\"/reports/build\">{}</a></div>
+             <section class=\"card\"><form class=\"inline\" method=\"get\" action=\"/builds\">
+               {}{}<button type=\"submit\">{}</button>
+             </form><div class=\"toolbar\"><span>{}</span></div></section>
+             <h2>{}</h2>{}
+             <h2>{}</h2>{}
              <section class=\"card workflow-summary\">
                <h2>{}</h2>
                <p>{}</p>
@@ -2801,6 +3041,10 @@ async fn builds(State(state): State<Arc<AppState>>) -> ResultHtml {
              <div class=\"grid\">
              <details class=\"panel\"><summary>{}</summary><form method=\"post\" action=\"/build/prepare\">
                {}{}<label>{}<input name=\"quantity\" type=\"number\" step=\"1\" min=\"1\" required></label>
+               <button type=\"submit\">{}</button>
+             </form></details>
+             <details class=\"panel\"><summary>{}</summary><form method=\"post\" action=\"/bom/purchase-list\">
+               {}<label>{}<input name=\"quantity\" type=\"number\" step=\"1\" min=\"1\" value=\"1\" required></label>
                <button type=\"submit\">{}</button>
              </form></details>
              <details class=\"panel\"><summary>{}</summary><form method=\"get\" action=\"/bom/purchase-list\">
@@ -2834,6 +3078,14 @@ async fn builds(State(state): State<Arc<AppState>>) -> ResultHtml {
                 "Plan the build, buy shortages and record consumption"
             },
             if pt { "Relatório de montagens" } else { "Build report" },
+            board_select,
+            revision_select,
+            if pt { "Mostrar BOM" } else { "Show BOM" },
+            availability,
+            if pt { "Montagens planejadas e executadas" } else { "Planned and executed builds" },
+            orders_table,
+            if pt { "Conteúdo da BOM selecionada" } else { "Selected BOM contents" },
+            bom_table,
             if pt { "Fluxo operacional" } else { "Operational workflow" },
             if pt {
                 "O sistema reserva automaticamente quando o estoque atende a BOM. Caso contrário, cria uma lista de compras."
@@ -2849,6 +3101,10 @@ async fn builds(State(state): State<Arc<AppState>>) -> ResultHtml {
             revision_select,
             if pt { "Quantidade de placas" } else { "Board quantity" },
             if pt { "Reservar ou criar compra" } else { "Reserve or create purchase" },
+            if pt { "Gerar ordem de compra para a BOM" } else { "Generate purchase order for BOM" },
+            purchase_request_fields,
+            if pt { "Quantidade de montagens" } else { "Build quantity" },
+            if pt { "Gerar ordem de compra" } else { "Generate purchase order" },
             if pt { "Consultar lista de compras" } else { "Show purchase list" },
             purchase_list_select.clone(),
             if pt { "Consultar" } else { "Show" },
@@ -2887,7 +3143,7 @@ async fn builds(State(state): State<Arc<AppState>>) -> ResultHtml {
 async fn build_prepare(
     State(state): State<Arc<AppState>>,
     Form(form): Form<BuildPrepareForm>,
-) -> ResultHtml {
+) -> ResultResponse {
     inventory::validate_quantity(form.quantity)?;
     let connection = connection(&state)?;
     let available = build::available_quantity(&connection, &form.board, &form.revision)?;
@@ -2908,25 +3164,14 @@ async fn build_prepare(
             form.quantity,
         )?
     };
-    Ok(Html(page(
-        &state,
-        "PartNest",
-        &format!(
-            "<p>{}</p><p><a href=\"/builds\">{}</a></p>",
-            escape_html(&message),
-            if matches!(state.language, Language::PortugueseBrazil) {
-                "Voltar para montagens"
-            } else {
-                "Back to builds"
-            }
-        ),
-    )))
+    let _ = (state, message);
+    Ok(Redirect::to("/builds").into_response())
 }
 
 async fn manual_purchase(
     State(state): State<Arc<AppState>>,
     Form(form): Form<ManualPurchaseForm>,
-) -> ResultHtml {
+) -> ResultResponse {
     let connection = connection(&state)?;
     let message = bom::create_manual_purchase_list(
         &connection,
@@ -2936,19 +3181,8 @@ async fn manual_purchase(
             .as_deref()
             .filter(|value| !value.trim().is_empty()),
     )?;
-    Ok(Html(page(
-        &state,
-        "PartNest",
-        &format!(
-            "<p>{}</p><p><a href=\"/builds\">{}</a></p>",
-            escape_html(&message),
-            if matches!(state.language, Language::PortugueseBrazil) {
-                "Voltar para montagens"
-            } else {
-                "Back to builds"
-            }
-        ),
-    )))
+    let _ = (state, message);
+    Ok(Redirect::to("/builds").into_response())
 }
 
 async fn build_plan(
@@ -2994,7 +3228,7 @@ async fn build_reserve(
 async fn build_consume(
     State(state): State<Arc<AppState>>,
     Form(form): Form<BuildConsumeForm>,
-) -> ResultHtml {
+) -> ResultResponse {
     let connection = connection(&state)?;
     let result = build::consume(
         &connection,
@@ -3007,25 +3241,14 @@ async fn build_consume(
                 .filter(|value| !value.trim().is_empty()),
         },
     )?;
-    Ok(Html(page(
-        &state,
-        "PartNest",
-        &format!(
-            "<p>{}</p><p><a href=\"/builds\">{}</a></p>",
-            escape_html(&result),
-            if matches!(state.language, Language::PortugueseBrazil) {
-                "Voltar para montagens"
-            } else {
-                "Back to builds"
-            },
-        ),
-    )))
+    let _ = (state, result);
+    Ok(Redirect::to("/builds").into_response())
 }
 
 async fn build_loss(
     State(state): State<Arc<AppState>>,
     Form(form): Form<BuildLossForm>,
-) -> ResultHtml {
+) -> ResultResponse {
     let connection = connection(&state)?;
     let result = build::loss(
         &connection,
@@ -3036,33 +3259,22 @@ async fn build_loss(
             reason: form.reason,
         },
     )?;
-    Ok(Html(page(
-        &state,
-        "PartNest",
-        &format!(
-            "<p>{}</p><p><a href=\"/boards\">Back to boards</a></p>",
-            escape_html(&result)
-        ),
-    )))
+    let _ = (state, result);
+    Ok(Redirect::to("/builds").into_response())
 }
 
 async fn build_cancel(
     State(state): State<Arc<AppState>>,
     Form(form): Form<BuildCancelForm>,
-) -> ResultHtml {
+) -> ResultResponse {
     let connection = connection(&state)?;
     let result = build::cancel(&connection, form.order_id)?;
-    Ok(Html(page(
-        &state,
-        "PartNest",
-        &format!(
-            "<p>{}</p><p><a href=\"/boards\">Back to boards</a></p>",
-            escape_html(&result)
-        ),
-    )))
+    let _ = (state, result);
+    Ok(Redirect::to("/builds").into_response())
 }
 
 type ResultHtml = Result<Html<String>>;
+type ResultResponse = Result<Response>;
 
 fn operation_error(error: impl std::fmt::Display) -> AppError {
     AppError::Operation(error.to_string())

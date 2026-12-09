@@ -1554,6 +1554,16 @@ fn apply_migrations(connection: &Connection) -> Result<()> {
             .map_err(operation_error)?;
     }
 
+    if !migration_applied(connection, 9)? {
+        catalog::apply_currency_migration(connection)?;
+        connection
+            .execute(
+                "INSERT INTO _partnest_migrations (version, name) VALUES (?1, ?2)",
+                params![9, "part currency"],
+            )
+            .map_err(operation_error)?;
+    }
+
     Ok(())
 }
 
@@ -1675,7 +1685,7 @@ mod tests {
                 row.get(0)
             })
             .expect("migration count should be available");
-        assert_eq!(migration_count, 8);
+        assert_eq!(migration_count, 9);
 
         fs::remove_dir_all(data_dir).expect("temporary directory should be removed");
     }

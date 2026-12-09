@@ -28,6 +28,7 @@ pub(crate) struct PartInput {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PartBundleInput {
     pub(crate) part: PartInput,
+    pub(crate) currency: Option<String>,
     pub(crate) alias: Option<(String, String)>,
     pub(crate) reference: Option<ReferenceBundle>,
     pub(crate) parameter: Option<ParameterBundle>,
@@ -96,6 +97,7 @@ pub(crate) fn apply_migration(connection: &Connection) -> Result<()> {
                 category TEXT,
                 value TEXT,
                 unit TEXT,
+                currency TEXT NOT NULL DEFAULT 'BRL',
                 footprint TEXT,
                 symbol TEXT,
                 created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -157,12 +159,35 @@ pub(crate) fn apply_migration(connection: &Connection) -> Result<()> {
         .map_err(operation_error)
 }
 
+pub(crate) fn apply_currency_migration(connection: &Connection) -> Result<()> {
+    let has_currency: bool = connection
+        .query_row(
+            "SELECT EXISTS(
+               SELECT 1 FROM pragma_table_info('parts') WHERE name = 'currency'
+             )",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(operation_error)?;
+    if has_currency {
+        return Ok(());
+    }
+    connection
+        .execute(
+            "ALTER TABLE parts ADD COLUMN currency TEXT NOT NULL DEFAULT 'BRL'",
+            [],
+        )
+        .map(|_| ())
+        .map_err(operation_error)
+}
+
 pub(crate) fn add_part(connection: &Connection, input: &PartInput) -> Result<String> {
     add_part_bundle(
         connection,
         &PartBundleInput {
             part: input.clone(),
             alias: None,
+            currency: None,
             reference: None,
             parameter: None,
             tag: None,
@@ -194,8 +219,8 @@ pub(crate) fn add_part_bundle(connection: &Connection, input: &PartBundleInput) 
             "INSERT INTO parts (
                 part_number, company_part_number, manufacturer_id,
                 manufacturer_part_number, description, category, value, unit,
-                footprint, symbol
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                currency, footprint, symbol
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, COALESCE(?9, 'BRL'), ?10, ?11)",
             params![
                 input.part.part_number,
                 input.part.company_part_number,
@@ -205,6 +230,7 @@ pub(crate) fn add_part_bundle(connection: &Connection, input: &PartBundleInput) 
                 input.part.category,
                 input.part.value,
                 input.part.unit,
+                input.currency,
                 input.part.footprint,
                 input.part.symbol
             ],
