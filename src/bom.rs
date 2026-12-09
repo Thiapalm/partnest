@@ -590,9 +590,6 @@ pub(crate) fn create_purchase_list_for_order(
 
         let required = (requirement.quantity + requirement.expected_loss) * quantity;
         let missing = (required - requirement.available).max(0.0);
-        if missing <= 0.0 {
-            continue;
-        }
         transaction
             .execute(
                 "INSERT INTO purchase_lines
@@ -606,7 +603,11 @@ pub(crate) fn create_purchase_list_for_order(
                     required,
                     requirement.available,
                     missing,
-                    "shortage"
+                    if missing > 0.0 {
+                        "shortage"
+                    } else {
+                        "already available"
+                    }
                 ],
             )
             .map_err(operation_error)?;

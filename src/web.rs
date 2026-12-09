@@ -2601,14 +2601,14 @@ async fn show_purchase_list(
                <input name=\"required_quantity\" type=\"number\" step=\"any\" min=\"{}\" value=\"{}\" required>
                <button type=\"submit\">{}</button>
              </form>
-             <form class=\"inline-form\" method=\"post\" action=\"/bom/receive\">
+             <form class=\"inline-form purchase-actions\" method=\"post\" action=\"/bom/receive\">
                <input type=\"hidden\" name=\"list_id\" value=\"{}\">
                <input type=\"hidden\" name=\"part\" value=\"{}\">
                <input name=\"quantity\" type=\"number\" step=\"any\" min=\"0\" max=\"{}\" value=\"{}\" required>
                <select name=\"location\" required><option value=\"\">—</option>{}</select>
                <input name=\"lot\" placeholder=\"{}\">
                <input name=\"unit_cost\" type=\"number\" step=\"any\" min=\"0\" placeholder=\"{}\">
-               <button type=\"submit\">{}</button>
+               <button type=\"submit\" {}>{}</button>
              </form></td></tr>",
             escape_html(&identifier),
             required,
@@ -2627,6 +2627,7 @@ async fn show_purchase_list(
             locations,
             if pt { "Lote" } else { "Lot" },
             if pt { "Custo unitário" } else { "Unit cost" },
+            if missing <= f64::EPSILON { "disabled" } else { "" },
             if pt { "Receber" } else { "Receive" }
         );
     }
@@ -2822,11 +2823,21 @@ fn build_orders_table(connection: &rusqlite::Connection, pt: bool) -> Result<Str
     {
         let (id, board, revision, status, planned, consumed, created_at, purchase_list_id) =
             row.map_err(operation_error)?;
-        let purchase_link = purchase_list_id.map_or_else(
+        let purchase_action = purchase_list_id.map_or_else(
             || "—".to_owned(),
             |list_id| {
                 format!(
-                    "<a class=\"button secondary\" href=\"/bom/purchase-list?list_id={list_id}\">{}</a>",
+                    "<form class=\"inline-form\" method=\"get\" action=\"/bom/purchase-list\">
+                       <select name=\"list_id\" aria-label=\"{}\">
+                         <option value=\"{list_id}\">#{list_id}</option>
+                       </select>
+                       <button type=\"submit\">{}</button>
+                     </form>",
+                    if pt {
+                        "Lista de compras"
+                    } else {
+                        "Purchase list"
+                    },
                     if pt { "Abrir compra" } else { "Open purchase" }
                 )
             },
@@ -2834,7 +2845,7 @@ fn build_orders_table(connection: &rusqlite::Connection, pt: bool) -> Result<Str
         let _ = write!(
             rows_html,
             "<tr><td>{}</td><td>{}</td><td>{}</td><td><span class=\"badge\">{}</span></td>
-             <td>{:.0}</td><td>{:.0}</td><td>{}</td><td>{}</td></tr>",
+             <td>{:.0}</td>             <td>{:.0}</td><td>{}</td><td>{}</td></tr>",
             id,
             escape_html(&board),
             escape_html(&revision),
@@ -2842,7 +2853,7 @@ fn build_orders_table(connection: &rusqlite::Connection, pt: bool) -> Result<Str
             planned,
             consumed,
             escape_html(&created_at),
-            purchase_link
+            purchase_action
         );
     }
     if rows_html.is_empty() {
@@ -3631,6 +3642,9 @@ fn page(state: &AppState, title: &str, body: &str) -> String {
           .table-wrap td:last-child, .table-wrap th:last-child {{ width: 1%; white-space: nowrap; }}
           .inline-form {{ display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }}
           .inline-form input {{ width: auto; min-width: 110px; }}
+          .purchase-actions {{ display: grid; grid-template-columns: repeat(4, minmax(100px, 1fr)) auto;
+                               align-items: center; }}
+          .purchase-actions input, .purchase-actions select {{ width: 100%; min-width: 0; }}
           @media (max-width: 800px) {{ .app-layout {{ grid-template-columns: 1fr; }}
                                        .sidebar {{ position: static; display: flex; flex-wrap: wrap; gap: 4px; }}
                                        .sidebar-section, .sidebar .status {{ width: 100%; }}
