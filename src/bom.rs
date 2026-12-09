@@ -239,7 +239,8 @@ pub(crate) fn create_board(connection: &Connection, input: &BoardInput) -> Resul
 pub(crate) fn list_boards(connection: &Connection) -> Result<String> {
     let mut statement = connection
         .prepare(
-            "SELECT b.name, COALESCE(br.name, '-')
+            "SELECT b.name, COALESCE(br.name, '-'),
+                    COALESCE(b.description, ''), COALESCE(br.source_file, '')
              FROM boards b
              LEFT JOIN board_revisions br ON br.board_id = b.id
              WHERE b.name <> '__manual_purchasing__'
@@ -249,9 +250,11 @@ pub(crate) fn list_boards(connection: &Connection) -> Result<String> {
     let rows = statement
         .query_map([], |row| {
             Ok(format!(
-                "{}\t{}",
+                "{}\t{}\t{}\t{}",
                 row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?
             ))
         })
         .map_err(operation_error)?;
@@ -812,6 +815,72 @@ pub(crate) fn show_purchase_list(connection: &Connection, list_id: i64) -> Resul
     ))
 }
 
+pub(crate) fn update_purchase_line(
+    connection: &Connection,
+    list_id: i64,
+    line_id: i64,
+    required_quantity: f64,
+) -> Result<String> {
+    inventory::validate_quantity(required_quantity)?;
+    let transaction = connection
+        .unchecked_transaction()
+        .map_err(operation_error)?;
+    let received: f64 = transaction
+        .query_row(
+            "SELECT received_quantity
+             FROM purchase_lines
+             WHERE id = ?1 AND purchase_list_id = ?2",
+            params![line_id, list_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(operation_error)?
+        .ok_or_else(|| {
+            AppError::Operation(format!(
+                "purchase line {line_id} not found in purchase list {list_id}"
+            ))
+        })?;
+    if required_quantity + f64::EPSILON < received {
+        return Err(AppError::Operation(
+            "required quantity cannot be lower than received quantity".to_owned(),
+        ));
+    }
+    let changed = transaction
+        .execute(
+            "UPDATE purchase_lines
+             SET required_quantity = ?1,
+                 missing_quantity = MAX(?1 - available_quantity, 0)
+             WHERE id = ?2 AND purchase_list_id = ?3",
+            params![required_quantity, line_id, list_id],
+        )
+        .map_err(operation_error)?;
+    if changed == 0 {
+        return Err(AppError::Operation(
+            "purchase line was not updated".to_owned(),
+        ));
+    }
+    transaction
+        .execute(
+            "UPDATE purchase_lists SET status = CASE
+                WHEN NOT EXISTS (
+                    SELECT 1 FROM purchase_lines
+                    WHERE purchase_list_id = ?1
+                      AND received_quantity < missing_quantity
+                ) THEN 'received'
+                WHEN EXISTS (
+                    SELECT 1 FROM purchase_lines
+                    WHERE purchase_list_id = ?1 AND received_quantity > 0
+                ) THEN 'partial'
+                ELSE 'open'
+              END
+             WHERE id = ?1",
+            params![list_id],
+        )
+        .map_err(operation_error)?;
+    transaction.commit().map_err(operation_error)?;
+    Ok(format!("Updated purchase line {line_id} in list {list_id}"))
+}
+
 #[allow(clippy::too_many_lines)]
 pub(crate) fn receive_purchase(
     connection: &Connection,
@@ -1133,7 +1202,7 @@ mod tests {
         BoardInput, BomImportInput, BomXmlImportInput, PurchaseReceiptInput, SubstituteInput,
         add_substitute, apply_migration, apply_purchase_receiving_migration, check_bom,
         create_board, create_purchase_list, import_bom, import_bom_xml, receive_purchase, report,
-        show_purchase_list,
+        show_purchase_list, update_purchase_line,
     };
     use crate::{
         catalog::{PartInput, add_part, apply_migration as apply_catalog_migration},
@@ -1347,6 +1416,23 @@ mod tests {
         assert!(stock.contains("1.000"));
         let details = show_purchase_list(&connection, list_id).expect("list should be shown");
         assert!(details.contains("received=1.000"));
+        let line_id: i64 = connection
+            .query_row(
+                "SELECT id FROM purchase_lines WHERE purchase_list_id = ?1",
+                [list_id],
+                |row| row.get(0),
+            )
+            .expect("purchase line id should exist");
+        update_purchase_line(&connection, list_id, line_id, 4.0)
+            .expect("purchase line should be updated");
+        let required: f64 = connection
+            .query_row(
+                "SELECT required_quantity FROM purchase_lines WHERE id = ?1",
+                [line_id],
+                |row| row.get(0),
+            )
+            .expect("updated quantity should exist");
+        assert!((required - 4.0).abs() < f64::EPSILON);
         fs::remove_file(path).expect("fixture should be removed");
     }
 

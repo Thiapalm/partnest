@@ -40,7 +40,12 @@ with purchase lists. Its guided actions include component details and master
 data editing, inline updates for aliases/parameters/tags/references, BOM
 contents, manual purchases, full purchase-list display and receiving, build
 planning/reservation/consumption/loss/cancellation, reports, and data
-transfer operations.
+transfer operations. The parts, stock, and boards views use selectable
+Ratatui tables; `Up`/`Down` moves the selection, `Enter` opens the contextual
+detail/action, `/` filters the current table, and `Left`/`Right` move across
+columns. The builds view has separate build-order and purchase-list tables,
+switches with `Tab`, and exposes contextual actions with `Enter`, `v`, `n`,
+`U`, `C`, `L`, `X`, and `P`.
 
 ## Architecture
 
@@ -73,9 +78,9 @@ binary with `include_str!`; do not add a Node/Webpack runtime unless the
 architecture is intentionally changed.
 
 `src/tui.rs` contains the Ratatui/Crossterm application. It uses guided
-wizard flows and keyboard shortcuts, refreshes the same database used by the
-Web and CLI, and restores terminal state when exiting. New operations need a
-clear TUI flow as well as a Web flow.
+wizard flows, selectable tables, and keyboard shortcuts, refreshes the same
+database used by the Web and CLI, and restores terminal state when exiting.
+New operations need a clear TUI flow as well as a Web flow.
 
 Database bootstrap is centralized in `src/lib.rs`. `open_database` enables
 foreign keys and SQLite WAL mode. `apply_migrations` creates the migration
@@ -91,6 +96,10 @@ new migration version; do not edit an already-applied migration in place.
   domain module functions. Handlers and TUI code should gather input,
   translate it into an input struct, call the domain operation, and present
   the result.
+- Keep Web workflows that combine domain operations available through shared
+  CLI commands when they are also needed by the TUI; currently `build prepare`
+  reserves available stock or creates a purchase-backed planned order, and
+  `bom purchase-line-update` updates a purchase line transactionally.
 - Inventory writes must preserve the audit model: update persisted balances
   and append the corresponding movement in the same SQLite transaction.
   Reservations, consumption, losses, and transfers must use the existing

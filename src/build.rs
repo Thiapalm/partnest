@@ -2,7 +2,7 @@ use std::fmt::Write as _;
 
 use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::{AppError, Result, inventory};
+use crate::{AppError, Result, bom, inventory};
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct BuildReserveInput {
@@ -159,6 +159,36 @@ pub(crate) fn plan(connection: &Connection, board: &str, revision: &str) -> Resu
     Ok(format!(
         "board={board}\trevision={revision}\tbuildable={buildable:.0}"
     ))
+}
+
+pub(crate) fn prepare(
+    connection: &Connection,
+    board: &str,
+    revision: &str,
+    quantity: f64,
+) -> Result<String> {
+    inventory::validate_quantity(quantity)?;
+    let available = available_quantity(connection, board, revision)?;
+    if available + f64::EPSILON >= quantity {
+        reserve(
+            connection,
+            &BuildReserveInput {
+                board: board.to_owned(),
+                revision: revision.to_owned(),
+                quantity,
+            },
+        )
+    } else {
+        let order_id = create_planned_order_id(connection, board, revision, quantity)?;
+        let purchase_message = bom::create_purchase_list_for_order(
+            connection,
+            board,
+            revision,
+            quantity,
+            Some(order_id),
+        )?;
+        Ok(format!("planned order {order_id}; {purchase_message}"))
+    }
 }
 
 pub(crate) fn create_planned_order_id(
@@ -579,7 +609,7 @@ mod tests {
 
     use super::{
         BuildConsumeInput, BuildReserveInput, apply_migration, cancel, consume,
-        create_planned_order_id, plan, report, reserve,
+        create_planned_order_id, plan, prepare, report, reserve,
     };
     use crate::{
         bom::{
@@ -695,6 +725,18 @@ mod tests {
 
     #[test]
     fn creates_planned_order_when_stock_is_insufficient() {
+        let connection = connection();
+        let message = prepare(&connection, "controller", "A", 10.0)
+            .expect("prepare should create a purchase-backed order");
+        assert!(message.contains("planned order 1"));
+        let purchase_count: i64 = connection
+            .query_row("SELECT COUNT(*) FROM purchase_lists", [], |row| row.get(0))
+            .expect("purchase list should be created");
+        assert_eq!(purchase_count, 1);
+    }
+
+    #[test]
+    fn creates_planned_order_directly() {
         let connection = connection();
         let order_id = create_planned_order_id(&connection, "controller", "A", 10.0)
             .expect("planned order should be created");

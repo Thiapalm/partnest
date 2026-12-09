@@ -238,7 +238,8 @@ pub(crate) fn stock(connection: &Connection, search: Option<&str>) -> Result<Str
     let mut statement = connection
         .prepare(
             "SELECT p.part_number, l.name, b.quantity_on_hand,
-                    b.quantity_reserved, b.quantity_available
+                    b.quantity_reserved, b.quantity_available,
+                    p.company_part_number, p.manufacturer_part_number
              FROM stock_balances b
              JOIN parts p ON p.id = b.part_id
              JOIN locations l ON l.id = b.location_id
@@ -251,12 +252,14 @@ pub(crate) fn stock(connection: &Connection, search: Option<&str>) -> Result<Str
     let rows = statement
         .query_map(params![pattern], |row| {
             Ok(format!(
-                "{}\t{}\t{:.3}\t{:.3}\t{:.3}",
+                "{}\t{}\t{:.3}\t{:.3}\t{:.3}\t{}\t{}",
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
                 row.get::<_, f64>(2)?,
                 row.get::<_, f64>(3)?,
-                row.get::<_, f64>(4)?
+                row.get::<_, f64>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, String>(6)?
             ))
         })
         .map_err(operation_error)?;

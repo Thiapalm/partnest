@@ -447,7 +447,9 @@ pub(crate) fn list_parts(connection: &Connection) -> Result<String> {
     let mut statement = connection
         .prepare(
             "SELECT p.part_number, p.company_part_number, m.name,
-                    p.manufacturer_part_number, p.description
+                    p.manufacturer_part_number, p.description,
+                    COALESCE(p.category, ''), COALESCE(p.value, ''),
+                    COALESCE(p.unit, ''), p.currency
              FROM parts p
              JOIN manufacturers m ON m.id = p.manufacturer_id
              ORDER BY p.part_number",
@@ -456,12 +458,16 @@ pub(crate) fn list_parts(connection: &Connection) -> Result<String> {
     let rows = statement
         .query_map([], |row| {
             Ok(format!(
-                "{}\t{}\t{}\t{}\t{}",
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
                 row.get::<_, String>(2)?,
                 row.get::<_, String>(3)?,
-                row.get::<_, String>(4)?
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, String>(6)?,
+                row.get::<_, String>(7)?,
+                row.get::<_, String>(8)?
             ))
         })
         .map_err(operation_error)?;
@@ -826,7 +832,7 @@ mod tests {
 
     use super::{
         AliasInput, ParameterInput, PartInput, ReferenceInput, SearchField, SearchQuery, add_alias,
-        add_parameter, add_part, add_reference, add_tag, apply_migration, search_parts,
+        add_parameter, add_part, add_reference, add_tag, apply_migration, list_parts, search_parts,
     };
 
     fn connection() -> Connection {
@@ -860,6 +866,22 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM parts", [], |row| row.get(0))
             .expect("part count should be available");
         assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn lists_all_component_fields() {
+        let connection = connection();
+        add_part(&connection, &part()).expect("part should be created");
+        let listed = list_parts(&connection).expect("parts should be listed");
+        let cells = listed
+            .lines()
+            .next()
+            .expect("one part should be listed")
+            .split('\t')
+            .collect::<Vec<_>>();
+        assert_eq!(cells.len(), 9);
+        assert_eq!(cells[5], "regulator");
+        assert_eq!(cells[8], "BRL");
     }
 
     #[test]

@@ -87,9 +87,11 @@ COMMANDS:
     bom purchase-list Generate a purchase list
     bom purchase-manual Create a manual purchase list
     bom purchase-show Show purchase list lines
+    bom purchase-line-update Update a purchase line quantity
     bom substitute-add Add an approved BOM substitute
     bom receive       Receive a purchase list line into stock
     build plan        Check buildable quantity
+    build prepare     Reserve stock or create a purchase-backed build
     build report      Show build orders, consumption and estimated cost
     build reserve     Reserve stock for a build
     build consume     Consume stock for a build
@@ -144,9 +146,11 @@ COMANDOS:
     bom purchase-list Gera uma lista de compras
     bom purchase-manual Cria uma lista de compras manual
     bom purchase-show Exibe linhas da lista de compras
+    bom purchase-line-update Atualiza a quantidade de uma linha de compra
     bom substitute-add Adiciona um substituto aprovado à BOM
     bom receive       Recebe uma linha da lista de compras no estoque
     build plan        Verifica a quantidade montável
+    build prepare     Reserva estoque ou cria compra para uma montagem
     build report      Exibe montagens, consumo e custo estimado
     build reserve     Reserva estoque para uma montagem
     build consume     Consome estoque de uma montagem
@@ -282,10 +286,20 @@ enum Command {
     PurchaseShow {
         list_id: i64,
     },
+    PurchaseLineUpdate {
+        list_id: i64,
+        line_id: i64,
+        required_quantity: f64,
+    },
     AddSubstitute(bom::SubstituteInput),
     BuildPlan {
         board: String,
         revision: String,
+    },
+    BuildPrepare {
+        board: String,
+        revision: String,
+        quantity: f64,
     },
     BuildReport,
     BuildReserve(build::BuildReserveInput),
@@ -1363,6 +1377,40 @@ fn parse_bom_command(arguments: &[String]) -> Result<(Command, usize)> {
                 arguments.len(),
             ))
         }
+        "purchase-line-update" => {
+            let mut list_id = None;
+            let mut line_id = None;
+            let mut required_quantity = None;
+            parse_pairs(&arguments[1..], |option, value| match option {
+                "--list" => {
+                    list_id = Some(value.parse::<i64>().map_err(|_| {
+                        AppError::InvalidArguments("error: --list must be an integer".to_owned())
+                    })?);
+                    Ok(())
+                }
+                "--line" => {
+                    line_id = Some(value.parse::<i64>().map_err(|_| {
+                        AppError::InvalidArguments("error: --line must be an integer".to_owned())
+                    })?);
+                    Ok(())
+                }
+                "--quantity" => {
+                    required_quantity = Some(parse_number(&value, option)?);
+                    Ok(())
+                }
+                _ => Err(AppError::InvalidArguments(format!(
+                    "error: unexpected bom purchase-line-update option '{option}'"
+                ))),
+            })?;
+            Ok((
+                Command::PurchaseLineUpdate {
+                    list_id: required_value(list_id, "--list")?,
+                    line_id: required_value(line_id, "--line")?,
+                    required_quantity: required_value(required_quantity, "--quantity")?,
+                },
+                arguments.len(),
+            ))
+        }
         "substitute-add" => {
             let mut line_id = None;
             let mut part = None;
@@ -1448,6 +1496,11 @@ fn parse_build_command(arguments: &[String]) -> Result<(Command, usize)> {
         "plan" => Command::BuildPlan {
             board: required_value(board, "--board")?,
             revision: required_value(revision, "--revision")?,
+        },
+        "prepare" => Command::BuildPrepare {
+            board: required_value(board, "--board")?,
+            revision: required_value(revision, "--revision")?,
+            quantity: required_value(quantity, "--quantity")?,
         },
         "report" => Command::BuildReport,
         "reserve" => Command::BuildReserve(build::BuildReserveInput {
@@ -1685,8 +1738,18 @@ fn run_data_command(options: &Options, command: Command) -> Result<String> {
         } => bom::create_manual_purchase_list(&connection, &part, quantity, reason.as_deref()),
         Command::PurchaseReceive(input) => bom::receive_purchase(&connection, &input),
         Command::PurchaseShow { list_id } => bom::show_purchase_list(&connection, list_id),
+        Command::PurchaseLineUpdate {
+            list_id,
+            line_id,
+            required_quantity,
+        } => bom::update_purchase_line(&connection, list_id, line_id, required_quantity),
         Command::AddSubstitute(input) => bom::add_substitute(&connection, &input),
         Command::BuildPlan { board, revision } => build::plan(&connection, &board, &revision),
+        Command::BuildPrepare {
+            board,
+            revision,
+            quantity,
+        } => build::prepare(&connection, &board, &revision, quantity),
         Command::BuildReport => build::report(&connection),
         Command::BuildReserve(input) => build::reserve(&connection, &input),
         Command::BuildConsume(input) => build::consume(&connection, &input),
