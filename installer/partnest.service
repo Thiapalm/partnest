@@ -1,0 +1,12 @@
+[Unit]
+Description=PartNest local inventory service
+After=default.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/partnest --data-dir %h/.local/share/partnest daemon --bind 127.0.0.1 --port 8080
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target

@@ -73,6 +73,7 @@ COMMANDS:
     stock-report     Show stock quantities and estimated value
     stock-history    Show stock movements for a component
     stock-reconcile  Check persisted balances against stock lots
+    daemon           Run the local service for the web and TUI clients
     serve            Start the local web interface
     tui              Start the terminal interface
     board create      Create a board
@@ -125,6 +126,7 @@ COMANDOS:
     stock-report     Exibe quantidades e valor estimado do estoque
     stock-history    Exibe o histórico de um componente
     stock-reconcile  Confere saldos persistidos contra lotes de estoque
+    daemon           Executa o serviço local para os clientes Web e TUI
     serve            Inicia a interface web local
     tui              Inicia a interface de terminal
     board create      Cria uma placa
@@ -223,6 +225,10 @@ enum Command {
         part_identifier: String,
     },
     StockReconcile,
+    Daemon {
+        bind: String,
+        port: u16,
+    },
     Serve {
         bind: String,
         port: u16,
@@ -289,7 +295,8 @@ where
         Command::Version => Ok(version_text()),
         Command::Init => initialize_database(&options),
         Command::Doctor => inspect_database(&options),
-        Command::Serve { bind, port } => {
+        Command::Daemon { bind, port } | Command::Serve { bind, port } => {
+            initialize_database(&options)?;
             web::serve(options.data_dir, options.language, &bind, port)
         }
         Command::Tui => tui::run(options.data_dir, options.language),
@@ -486,6 +493,11 @@ where
             "serve" => {
                 let (bind, port) = parse_serve_options(&arguments[index + 1..])?;
                 command = Some(Command::Serve { bind, port });
+                break;
+            }
+            "daemon" => {
+                let (bind, port) = parse_serve_options(&arguments[index + 1..])?;
+                command = Some(Command::Daemon { bind, port });
                 break;
             }
             "tui" => {

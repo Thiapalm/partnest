@@ -4,10 +4,11 @@ set -euo pipefail
 prefix="${PREFIX:-${HOME}/.local}"
 data_dir="${PARTNEST_DATA_DIR:-${HOME}/.local/share/partnest}"
 purge_data=false
+remove_service=false
 
 usage() {
     cat <<'EOF'
-Usage: installer/uninstall.sh [--prefix DIR] [--data-dir DIR] [--purge-data]
+Usage: installer/uninstall.sh [--prefix DIR] [--data-dir DIR] [--purge-data] [--service]
 
 Removes the PartNest executable and desktop entry.
 The database and application data are preserved unless --purge-data is used.
@@ -30,6 +31,10 @@ while (($# > 0)); do
             purge_data=true
             shift
             ;;
+        --service)
+            remove_service=true
+            shift
+            ;;
         -h|--help)
             usage
             exit 0
@@ -43,6 +48,13 @@ while (($# > 0)); do
 done
 
 rm -f "${prefix}/bin/partnest" "${prefix}/share/applications/partnest.desktop"
+
+if [[ "$remove_service" == true ]]; then
+    if command -v systemctl >/dev/null 2>&1; then
+        systemctl --user disable --now partnest.service 2>/dev/null || true
+    fi
+    rm -f "${XDG_CONFIG_HOME:-${HOME}/.config}/systemd/user/partnest.service"
+fi
 
 if [[ "$purge_data" == true ]]; then
     if [[ -d "$data_dir" ]]; then
