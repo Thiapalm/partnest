@@ -1111,7 +1111,6 @@ async fn parts(State(state): State<Arc<AppState>>) -> ResultHtml {
     let connection = connection(&state)?;
     let pt = matches!(state.language, Language::PortugueseBrazil);
     let table = parts_table(&connection, pt)?;
-    let part_options = part_options(&connection)?;
     let new_component_panel = format!(
         "<details class=\"panel\" id=\"new-part\" open><summary>{}</summary>
          <form method=\"post\" action=\"/parts/add\">
@@ -1211,79 +1210,19 @@ async fn parts(State(state): State<Arc<AppState>>) -> ResultHtml {
             "<div class=\"toolbar\"><p>{}</p></div>
              {}
              {}
-             <h2 id=\"actions\">{}</h2>
-             <div class=\"toolbar\">
-               <a class=\"button secondary\" href=\"#reference\">{}</a>
-               <a class=\"button secondary\" href=\"#alias\">{}</a>
-               <a class=\"button secondary\" href=\"#parameter\">{}</a>
-               <a class=\"button secondary\" href=\"#tag\">{}</a>
-             </div>
-             <h2>{}</h2>
-             <form id=\"reference\" method=\"post\" action=\"/references/add\">
-               <label>{}<select name=\"part\" required><option value=\"\">—</option>{}</select></label>
-               <input name=\"reference_type\" placeholder=\"Type\" required>
-               <input name=\"title\" placeholder=\"Title\" required>
-               <input name=\"url\" placeholder=\"URL\">
-               <input name=\"local_path\" placeholder=\"Local file path\">
-               <input name=\"description\" placeholder=\"Description\">
-               <button type=\"submit\">{}</button>
-             </form>
-             <h2>{}</h2>
-             <form method=\"post\" action=\"/aliases/add\">
-               <input name=\"part\" placeholder=\"Part number\" required>
-               <input name=\"value\" placeholder=\"Alias\" required>
-               <input name=\"kind\" placeholder=\"Kind\">
-               <button type=\"submit\">{}</button>
-             </form>
-             <h2>{}</h2>
-             <form method=\"post\" action=\"/parameters/add\">
-               <input name=\"part\" placeholder=\"Part number\" required>
-               <input name=\"name\" placeholder=\"Parameter\" required>
-               <input name=\"value\" placeholder=\"Value\" required>
-               <input name=\"unit\" placeholder=\"Unit\">
-               <input name=\"tolerance\" type=\"number\" step=\"any\" placeholder=\"Tolerance\">
-               <button type=\"submit\">{}</button>
-             </form>
-             <h2>{}</h2>
-             <form method=\"post\" action=\"/tags/add\">
-               <input name=\"part\" placeholder=\"Part number\" required>
-               <input name=\"tag\" placeholder=\"Tag\" required>
-               <button type=\"submit\">{}</button>
-             </form>",
-            if pt { "Catálogo de componentes" } else { "Component catalog" },
+             <p class=\"muted\">{}</p>",
+            if pt {
+                "Catálogo de componentes"
+            } else {
+                "Component catalog"
+            },
             table,
             new_component_panel,
-            if pt { "Ações do catálogo" } else { "Catalog actions" },
-            if pt { "Referência" } else { "Reference" },
-            "Alias",
-            if pt { "Parâmetro" } else { "Parameter" },
-            "Tag",
             if pt {
-                "Adicionar referência"
+                "Use Abrir na tabela para consultar e editar aliases, referências, parâmetros e tags."
             } else {
-                "Add reference"
+                "Use Open in the table to view and edit aliases, references, parameters and tags."
             },
-            if pt { "Componente" } else { "Component" },
-            part_options,
-            if pt {
-                "Salvar referência"
-            } else {
-                "Save reference"
-            },
-            if pt { "Adicionar alias" } else { "Add alias" },
-            if pt { "Salvar alias" } else { "Save alias" },
-            if pt {
-                "Adicionar parâmetro"
-            } else {
-                "Add parameter"
-            },
-            if pt {
-                "Salvar parâmetro"
-            } else {
-                "Save parameter"
-            },
-            if pt { "Adicionar tag" } else { "Add tag" },
-            if pt { "Salvar tag" } else { "Save tag" },
         ),
     )))
 }
