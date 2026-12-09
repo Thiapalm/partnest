@@ -1215,6 +1215,8 @@ fn parse_build_command(arguments: &[String]) -> Result<(Command, usize)> {
         "consume" => Command::BuildConsume(build::BuildConsumeInput {
             order_id: required_value(order_id, "--order")?,
             quantity: required_value(quantity, "--quantity")?,
+            output_part: None,
+            output_location: None,
         }),
         "loss" => Command::BuildLoss(build::BuildLossInput {
             order_id: required_value(order_id, "--order")?,

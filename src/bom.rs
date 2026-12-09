@@ -218,6 +218,7 @@ pub(crate) fn list_boards(connection: &Connection) -> Result<String> {
             "SELECT b.name, COALESCE(br.name, '-')
              FROM boards b
              LEFT JOIN board_revisions br ON br.board_id = b.id
+             WHERE b.name <> '__manual_purchasing__'
              ORDER BY b.name, br.name",
         )
         .map_err(operation_error)?;
@@ -524,6 +525,16 @@ pub(crate) fn create_purchase_list(
     board: &str,
     revision: &str,
 ) -> Result<String> {
+    create_purchase_list_for_quantity(connection, board, revision, 1.0)
+}
+
+pub(crate) fn create_purchase_list_for_quantity(
+    connection: &Connection,
+    board: &str,
+    revision: &str,
+    quantity: f64,
+) -> Result<String> {
+    inventory::validate_quantity(quantity)?;
     let revision_id = find_revision_id(connection, board, revision)?;
     let requirements = requirements(connection, board, revision)?;
     let transaction = connection
@@ -542,7 +553,7 @@ pub(crate) fn create_purchase_list(
             continue;
         }
 
-        let required = requirement.quantity + requirement.expected_loss;
+        let required = (requirement.quantity + requirement.expected_loss) * quantity;
         let missing = (required - requirement.available).max(0.0);
         if missing <= 0.0 {
             continue;
@@ -571,6 +582,69 @@ pub(crate) fn create_purchase_list(
     Ok(format!(
         "Created purchase list {list_id} with {lines} line(s)"
     ))
+}
+
+pub(crate) fn create_manual_purchase_list(
+    connection: &Connection,
+    part_identifier: &str,
+    quantity: f64,
+    reason: Option<&str>,
+) -> Result<String> {
+    inventory::validate_quantity(quantity)?;
+    let part_id = catalog::find_part_id(connection, part_identifier)?;
+    let transaction = connection
+        .unchecked_transaction()
+        .map_err(operation_error)?;
+    transaction
+        .execute(
+            "INSERT INTO boards (name, description)
+             VALUES ('__manual_purchasing__', 'Internal container for manual purchase lists')
+             ON CONFLICT(name) DO NOTHING",
+            [],
+        )
+        .map_err(operation_error)?;
+    let board_id: i64 = transaction
+        .query_row(
+            "SELECT id FROM boards WHERE name = '__manual_purchasing__'",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(operation_error)?;
+    transaction
+        .execute(
+            "INSERT INTO board_revisions (board_id, name, source_file)
+             VALUES (?1, '__manual__', 'manual purchase list')
+             ON CONFLICT(board_id, name) DO NOTHING",
+            params![board_id],
+        )
+        .map_err(operation_error)?;
+    let revision_id: i64 = transaction
+        .query_row(
+            "SELECT id FROM board_revisions
+             WHERE board_id = ?1 AND name = '__manual__'",
+            params![board_id],
+            |row| row.get(0),
+        )
+        .map_err(operation_error)?;
+    let list_id: i64 = transaction
+        .query_row(
+            "INSERT INTO purchase_lists (revision_id) VALUES (?1) RETURNING id",
+            params![revision_id],
+            |row| row.get(0),
+        )
+        .map_err(operation_error)?;
+    transaction
+        .execute(
+            "INSERT INTO purchase_lines
+                (purchase_list_id, part_id, identifier, required_quantity,
+                 available_quantity, missing_quantity, reason)
+             SELECT ?1, id, part_number, ?2, 0, ?2, ?3
+             FROM parts WHERE id = ?4",
+            params![list_id, quantity, reason.unwrap_or("manual"), part_id],
+        )
+        .map_err(operation_error)?;
+    transaction.commit().map_err(operation_error)?;
+    Ok(format!("Created manual purchase list {list_id}"))
 }
 
 pub(crate) fn show_purchase_list(connection: &Connection, list_id: i64) -> Result<String> {

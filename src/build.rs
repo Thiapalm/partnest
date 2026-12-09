@@ -15,6 +15,8 @@ pub(crate) struct BuildReserveInput {
 pub(crate) struct BuildConsumeInput {
     pub(crate) order_id: i64,
     pub(crate) quantity: f64,
+    pub(crate) output_part: Option<String>,
+    pub(crate) output_location: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -153,6 +155,17 @@ pub(crate) fn apply_migration(connection: &Connection) -> Result<()> {
 }
 
 pub(crate) fn plan(connection: &Connection, board: &str, revision: &str) -> Result<String> {
+    let buildable = available_quantity(connection, board, revision)?;
+    Ok(format!(
+        "board={board}\trevision={revision}\tbuildable={buildable:.0}"
+    ))
+}
+
+pub(crate) fn available_quantity(
+    connection: &Connection,
+    board: &str,
+    revision: &str,
+) -> Result<f64> {
     let revision_id = find_revision_id(connection, board, revision)?;
     let requirements = requirements(connection, revision_id)?;
     let mut buildable = f64::INFINITY;
@@ -174,9 +187,7 @@ pub(crate) fn plan(connection: &Connection, board: &str, revision: &str) -> Resu
     if buildable.is_infinite() {
         buildable = 0.0;
     }
-    Ok(format!(
-        "board={board}\trevision={revision}\tbuildable={buildable:.0}"
-    ))
+    Ok(buildable)
 }
 
 pub(crate) fn report(connection: &Connection) -> Result<String> {
@@ -372,6 +383,27 @@ pub(crate) fn consume(connection: &Connection, input: &BuildConsumeInput) -> Res
             params![new_consumed, status, input.order_id],
         )
         .map_err(operation_error)?;
+    match (&input.output_part, &input.output_location) {
+        (Some(part), Some(location)) => {
+            inventory::stock_in_transaction(
+                &transaction,
+                &inventory::StockInInput {
+                    part_identifier: part.clone(),
+                    quantity: input.quantity,
+                    location: location.clone(),
+                    lot: None,
+                    unit_cost: None,
+                    source: format!("build-order:{}", input.order_id),
+                },
+            )?;
+        }
+        (None, None) => {}
+        _ => {
+            return Err(AppError::InvalidArguments(
+                "assembled board and output location must be provided together".to_owned(),
+            ));
+        }
+    }
     transaction.commit().map_err(operation_error)?;
     Ok(format!(
         "Consumed {:.3} board(s) from build order {}",
@@ -619,6 +651,8 @@ mod tests {
             &BuildConsumeInput {
                 order_id: 1,
                 quantity: 1.0,
+                output_part: None,
+                output_location: None,
             },
         )
         .expect("consume should work");

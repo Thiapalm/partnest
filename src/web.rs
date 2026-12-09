@@ -217,6 +217,8 @@ struct ApiBuildReserveRequest {
 struct ApiBuildConsumeRequest {
     order_id: i64,
     quantity: f64,
+    output_part: Option<String>,
+    output_location: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -305,6 +307,13 @@ struct PurchaseListQuery {
 }
 
 #[derive(Debug, Deserialize)]
+struct PurchaseLineUpdateForm {
+    list_id: i64,
+    line_id: i64,
+    required_quantity: f64,
+}
+
+#[derive(Debug, Deserialize)]
 struct SubstituteForm {
     line_id: i64,
     part: String,
@@ -335,9 +344,25 @@ struct BuildReserveForm {
 }
 
 #[derive(Debug, Deserialize)]
+struct BuildPrepareForm {
+    board: String,
+    revision: String,
+    quantity: f64,
+}
+
+#[derive(Debug, Deserialize)]
+struct ManualPurchaseForm {
+    part: String,
+    quantity: f64,
+    reason: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
 struct BuildConsumeForm {
     order_id: i64,
     quantity: f64,
+    output_part: Option<String>,
+    output_location: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -429,6 +454,7 @@ fn router(state: Arc<AppState>) -> Router {
         .route("/stock/reconcile", get(reconcile_stock))
         .route("/reports/stock", get(stock_report))
         .route("/reports/build", get(build_report))
+        .route("/builds", get(builds))
         .route("/boards", get(boards))
         .route("/boards/add", post(add_board))
         .route("/bom/import", post(import_bom))
@@ -441,13 +467,16 @@ fn router(state: Arc<AppState>) -> Router {
             "/bom/purchase-list",
             get(show_purchase_list).post(purchase_list),
         )
+        .route("/bom/purchase-line/update", post(update_purchase_line))
         .route("/bom/substitute", post(add_substitute))
         .route("/bom/receive", post(receive_purchase))
         .route("/build/plan", get(build_plan))
+        .route("/build/prepare", post(build_prepare))
         .route("/build/reserve", post(build_reserve))
         .route("/build/consume", post(build_consume))
         .route("/build/loss", post(build_loss))
         .route("/build/cancel", post(build_cancel))
+        .route("/purchase/manual", post(manual_purchase))
         .with_state(state)
 }
 
@@ -805,6 +834,8 @@ async fn api_build_consume(
         &build::BuildConsumeInput {
             order_id: request.order_id,
             quantity: request.quantity,
+            output_part: request.output_part,
+            output_location: request.output_location,
         },
     )?;
     Ok(Json(json!({ "message": message })))
@@ -2155,7 +2186,6 @@ async fn reconcile_stock(State(state): State<Arc<AppState>>) -> ResultHtml {
     )))
 }
 
-#[allow(clippy::too_many_lines)]
 async fn boards(State(state): State<Arc<AppState>>) -> ResultHtml {
     let connection = connection(&state)?;
     let rows = bom::list_boards(&connection)?;
@@ -2169,41 +2199,8 @@ async fn boards(State(state): State<Arc<AppState>>) -> ResultHtml {
         },
     );
     let boards = board_options(&connection)?;
-    let revisions = revision_options(&connection)?;
-    let parts = part_options(&connection)?;
-    let locations = location_options(&connection)?;
-    let purchase_lists = purchase_list_options(&connection)?;
-    let bom_lines = bom_line_options(&connection)?;
-    let build_orders = build_order_options(&connection)?;
     let pt = matches!(state.language, Language::PortugueseBrazil);
     let board_select = select_field("board", if pt { "Placa" } else { "Board" }, &boards, true);
-    let revision_select = select_field(
-        "revision",
-        if pt { "Revisão" } else { "Revision" },
-        &revisions,
-        true,
-    );
-    let part_select = select_field(
-        "part",
-        if pt { "Componente" } else { "Component" },
-        &parts,
-        true,
-    );
-    let location_select = select_field(
-        "location",
-        if pt { "Local" } else { "Location" },
-        &locations,
-        true,
-    );
-    let purchase_list_select = format!(
-        "<label>{}<select name=\"list_id\" required><option value=\"\">—</option>{}</select></label>",
-        if pt {
-            "Lista de compras"
-        } else {
-            "Purchase list"
-        },
-        purchase_lists.clone()
-    );
     Ok(Html(page(
         &state,
         if pt {
@@ -2213,7 +2210,7 @@ async fn boards(State(state): State<Arc<AppState>>) -> ResultHtml {
         },
         &format!(
             "<div class=\"toolbar\"><p>{}</p><a href=\"/\">{}</a></div>
-             <div class=\"card\"><pre>{}</pre></div>
+             {}
              <div class=\"grid\">
              <details class=\"panel\"><summary>{}</summary><form method=\"post\" action=\"/boards/add\">
                <label>{}<input name=\"name\" required></label>
@@ -2226,46 +2223,8 @@ async fn boards(State(state): State<Arc<AppState>>) -> ResultHtml {
              <details class=\"panel\"><summary>{}</summary><form method=\"post\" action=\"/bom/import-xml-upload\" enctype=\"multipart/form-data\">
                {}<label>{}<input name=\"revision\" required></label>
                <label>{}<input name=\"file\" type=\"file\" accept=\".xml\" required></label><button type=\"submit\">{}</button>
-             </form></details>
-             <details class=\"panel\"><summary>{}</summary><form method=\"get\" action=\"/bom/check\">
-               {}{}<button type=\"submit\">{}</button>
-             </form></details>
-             <details class=\"panel\"><summary>{}</summary><form method=\"post\" action=\"/bom/receive\">
-               {}{}<label>{}<input name=\"quantity\" type=\"number\" step=\"any\" min=\"0\" required></label>
-               {}<label>{}<input name=\"lot\"></label>
-               <label>{}<input name=\"unit_cost\" type=\"number\" step=\"any\" min=\"0\"></label>
-               <button type=\"submit\">{}</button>
-             </form></details>
-             <details class=\"panel\"><summary>{}</summary><form method=\"get\" action=\"/bom/purchase-list\">
-               <label>{}<select name=\"list_id\" required><option value=\"\">—</option>{}</select></label>
-               <button type=\"submit\">{}</button>
-             </form></details>
-             <details class=\"panel\"><summary>{}</summary><form method=\"post\" action=\"/bom/substitute\">
-               <label>{}<select name=\"line_id\" required><option value=\"\">—</option>{}</select></label>
-               {}<label>{}<input name=\"note\"></label><button type=\"submit\">{}</button>
-             </form></details>
-             <details class=\"panel\"><summary>{}</summary><form method=\"get\" action=\"/build/plan\">
-               {}{}<button type=\"submit\">{}</button>
-             </form></details>
-             <details class=\"panel\"><summary>{}</summary><form method=\"post\" action=\"/build/reserve\">
-               {}{}<label>{}<input name=\"quantity\" type=\"number\" step=\"any\" min=\"0\" required></label>
-               <button type=\"submit\">{}</button>
-             </form></details>
-             <details class=\"panel\"><summary>{}</summary><form method=\"post\" action=\"/build/consume\">
-               <label>{}<select name=\"order_id\" required><option value=\"\">—</option>{}</select></label>
-               <label>{}<input name=\"quantity\" type=\"number\" step=\"any\" min=\"0\" required></label>
-               <button type=\"submit\">{}</button>
-             </form></details>
-             <details class=\"panel\"><summary>{}</summary><form method=\"post\" action=\"/build/loss\">
-               <label>{}<select name=\"order_id\" required><option value=\"\">—</option>{}</select></label>
-               {}<label>{}<input name=\"quantity\" type=\"number\" step=\"any\" min=\"0\" required></label>
-               <label>{}<input name=\"reason\" required></label><button type=\"submit\">{}</button>
-             </form></details>
-             <details class=\"panel\"><summary>{}</summary><form method=\"post\" action=\"/build/cancel\">
-               <label>{}<select name=\"order_id\" required><option value=\"\">—</option>{}</select></label>
-               <button type=\"submit\">{}</button>
              </form></details></div>",
-            if pt { "Fluxos de placas, BOMs, compras e montagens" } else { "Boards, BOMs, purchasing and builds" },
+            if pt { "Cadastro e importação de placas e BOMs" } else { "Board and BOM registration and import" },
             if pt { "Voltar ao painel" } else { "Back to dashboard" },
             table,
             if pt { "Adicionar placa" } else { "Add board" },
@@ -2277,7 +2236,7 @@ async fn boards(State(state): State<Arc<AppState>>) -> ResultHtml {
             } else {
                 "Import KiCad BOM"
             },
-            board_select,
+            board_select.clone(),
             if pt { "Nova revisão" } else { "New revision" },
             if pt { "Arquivo CSV" } else { "CSV file" },
             if pt { "Importar" } else { "Import" },
@@ -2286,57 +2245,6 @@ async fn boards(State(state): State<Arc<AppState>>) -> ResultHtml {
             if pt { "Nova revisão" } else { "New revision" },
             if pt { "Arquivo XML" } else { "XML file" },
             if pt { "Importar XML" } else { "Import XML" },
-            if pt {
-                "Verificar disponibilidade"
-            } else {
-                "Check availability"
-            },
-            board_select,
-            revision_select,
-            if pt { "Verificar" } else { "Check" },
-            if pt { "Receber compra" } else { "Receive purchase" },
-            purchase_list_select,
-            part_select,
-            if pt { "Quantidade" } else { "Quantity" },
-            location_select,
-            if pt { "Lote (opcional)" } else { "Lot (optional)" },
-            if pt { "Custo unitário (opcional)" } else { "Unit cost (optional)" },
-            if pt { "Receber" } else { "Receive" },
-            if pt { "Consultar lista de compras" } else { "Show purchase list" },
-            if pt { "Lista de compras" } else { "Purchase list" },
-            purchase_lists,
-            if pt { "Consultar" } else { "Show" },
-            if pt { "Adicionar substituto aprovado" } else { "Add approved substitute" },
-            if pt { "Linha da BOM" } else { "BOM line" },
-            bom_lines,
-            part_select,
-            if pt { "Observação (opcional)" } else { "Note (optional)" },
-            if pt { "Adicionar" } else { "Add" },
-            if pt { "Planejar montagem" } else { "Plan build" },
-            board_select,
-            revision_select,
-            if pt { "Verificar" } else { "Check" },
-            if pt { "Reservar estoque" } else { "Reserve stock" },
-            board_select,
-            revision_select,
-            if pt { "Quantidade" } else { "Quantity" },
-            if pt { "Reservar" } else { "Reserve" },
-            if pt { "Consumir montagem" } else { "Consume build" },
-            if pt { "Ordem de montagem" } else { "Build order" },
-            build_orders,
-            if pt { "Quantidade de placas" } else { "Board quantity" },
-            if pt { "Consumir" } else { "Consume" },
-            if pt { "Registrar perda" } else { "Register loss" },
-            if pt { "Ordem de montagem" } else { "Build order" },
-            build_orders,
-            part_select,
-            if pt { "Quantidade" } else { "Quantity" },
-            if pt { "Motivo" } else { "Reason" },
-            if pt { "Registrar" } else { "Register" },
-            if pt { "Cancelar montagem" } else { "Cancel build" },
-            if pt { "Ordem de montagem" } else { "Build order" },
-            build_orders,
-            if pt { "Cancelar" } else { "Cancel" },
         ),
     )))
 }
@@ -2591,8 +2499,81 @@ async fn show_purchase_list(
     Query(query): Query<PurchaseListQuery>,
 ) -> ResultHtml {
     let connection = connection(&state)?;
-    let result = bom::show_purchase_list(&connection, query.list_id)?;
     let pt = matches!(state.language, Language::PortugueseBrazil);
+    let status: String = connection
+        .query_row(
+            "SELECT status FROM purchase_lists WHERE id = ?1",
+            params![query.list_id],
+            |row| row.get(0),
+        )
+        .map_err(operation_error)?;
+    let mut statement = connection
+        .prepare(
+            "SELECT id, identifier, required_quantity, available_quantity,
+                    missing_quantity, received_quantity
+             FROM purchase_lines WHERE purchase_list_id = ?1 ORDER BY id",
+        )
+        .map_err(operation_error)?;
+    let mut rows_html = String::new();
+    for row in statement
+        .query_map(params![query.list_id], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, f64>(2)?,
+                row.get::<_, f64>(3)?,
+                row.get::<_, f64>(4)?,
+                row.get::<_, f64>(5)?,
+            ))
+        })
+        .map_err(operation_error)?
+    {
+        let (line_id, identifier, required, available, missing, received) =
+            row.map_err(operation_error)?;
+        let _ = write!(
+            rows_html,
+            "<tr><td>{}</td><td>{:.0}</td><td>{:.0}</td><td>{:.0}</td><td>{:.0}</td>
+             <td><form class=\"inline-form\" method=\"post\" action=\"/bom/purchase-line/update\">
+               <input type=\"hidden\" name=\"list_id\" value=\"{}\">
+               <input type=\"hidden\" name=\"line_id\" value=\"{}\">
+               <input name=\"required_quantity\" type=\"number\" step=\"any\" min=\"{}\" value=\"{}\" required>
+               <button type=\"submit\">{}</button>
+             </form></td></tr>",
+            escape_html(&identifier),
+            required,
+            available,
+            missing,
+            received,
+            query.list_id,
+            line_id,
+            received,
+            required,
+            if pt { "Salvar" } else { "Save" }
+        );
+    }
+    let table = if rows_html.is_empty() {
+        format!(
+            "<div class=\"empty\">{}</div>",
+            if pt {
+                "A lista não possui linhas."
+            } else {
+                "This purchase list has no lines."
+            }
+        )
+    } else {
+        format!(
+            "<div class=\"table-wrap\"><table><thead><tr>
+             <th>{}</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th>
+             </tr></thead><tbody>{}</tbody></table></div>",
+            if pt { "Componente" } else { "Component" },
+            if pt { "Necessário" } else { "Required" },
+            if pt { "Disponível" } else { "Available" },
+            if pt { "Faltante" } else { "Missing" },
+            if pt { "Recebido" } else { "Received" },
+            if pt { "Editar" } else { "Edit" },
+            rows_html
+        )
+    };
     Ok(Html(page(
         &state,
         if pt {
@@ -2601,13 +2582,81 @@ async fn show_purchase_list(
             "Purchase list"
         },
         &format!(
-            "<p><a href=\"/boards\">{}</a></p><pre>{}</pre>",
+            "<div class=\"toolbar\"><p><a href=\"/builds\">{}</a></p><span class=\"badge\">{}</span></div>{}",
             if pt {
-                "Voltar para placas"
+                "Voltar para montagens"
             } else {
-                "Back to boards"
+                "Back to builds"
             },
-            escape_html(&result)
+            escape_html(&status),
+            table
+        ),
+    )))
+}
+
+async fn update_purchase_line(
+    State(state): State<Arc<AppState>>,
+    Form(form): Form<PurchaseLineUpdateForm>,
+) -> ResultHtml {
+    inventory::validate_quantity(form.required_quantity)?;
+    let mut connection = connection(&state)?;
+    let transaction = connection.transaction().map_err(operation_error)?;
+    let received: f64 = transaction
+        .query_row(
+            "SELECT received_quantity FROM purchase_lines
+             WHERE id = ?1 AND purchase_list_id = ?2",
+            params![form.line_id, form.list_id],
+            |row| row.get(0),
+        )
+        .map_err(operation_error)?;
+    if form.required_quantity + f64::EPSILON < received {
+        return Err(AppError::InvalidArguments(
+            "required quantity cannot be lower than received quantity".to_owned(),
+        ));
+    }
+    transaction
+        .execute(
+            "UPDATE purchase_lines
+             SET required_quantity = ?1,
+                 missing_quantity = MAX(?1 - available_quantity, 0)
+             WHERE id = ?2 AND purchase_list_id = ?3",
+            params![form.required_quantity, form.line_id, form.list_id],
+        )
+        .map_err(operation_error)?;
+    transaction
+        .execute(
+            "UPDATE purchase_lists SET status = CASE
+               WHEN NOT EXISTS (
+                 SELECT 1 FROM purchase_lines
+                 WHERE purchase_list_id = ?1
+                   AND received_quantity < missing_quantity
+               ) THEN 'received'
+               WHEN EXISTS (
+                 SELECT 1 FROM purchase_lines
+                 WHERE purchase_list_id = ?1 AND received_quantity > 0
+               ) THEN 'partial'
+               ELSE 'open'
+             END WHERE id = ?1",
+            params![form.list_id],
+        )
+        .map_err(operation_error)?;
+    transaction.commit().map_err(operation_error)?;
+    Ok(Html(page(
+        &state,
+        "PartNest",
+        &format!(
+            "<p>{}</p><p><a href=\"/bom/purchase-list?list_id={}\">{}</a></p>",
+            if matches!(state.language, Language::PortugueseBrazil) {
+                "Linha de compra atualizada."
+            } else {
+                "Purchase line updated."
+            },
+            form.list_id,
+            if matches!(state.language, Language::PortugueseBrazil) {
+                "Voltar para a lista"
+            } else {
+                "Back to purchase list"
+            }
         ),
     )))
 }
@@ -2671,6 +2720,237 @@ async fn receive_purchase(
     )))
 }
 
+#[allow(clippy::too_many_lines)]
+async fn builds(State(state): State<Arc<AppState>>) -> ResultHtml {
+    let connection = connection(&state)?;
+    let boards = board_options(&connection)?;
+    let revisions = revision_options(&connection)?;
+    let parts = part_options(&connection)?;
+    let locations = location_options(&connection)?;
+    let purchase_lists = purchase_list_options(&connection)?;
+    let build_orders = build_order_options(&connection)?;
+    let pt = matches!(state.language, Language::PortugueseBrazil);
+    let board_select = select_field("board", if pt { "Placa" } else { "Board" }, &boards, true);
+    let revision_select = select_field(
+        "revision",
+        if pt { "Revisão" } else { "Revision" },
+        &revisions,
+        true,
+    );
+    let part_select = select_field(
+        "part",
+        if pt { "Componente" } else { "Component" },
+        &parts,
+        true,
+    );
+    let output_part_select = select_field(
+        "output_part",
+        if pt {
+            "Placa montada"
+        } else {
+            "Assembled board"
+        },
+        &parts,
+        true,
+    );
+    let output_location_select = select_field(
+        "output_location",
+        if pt {
+            "Local da placa"
+        } else {
+            "Board location"
+        },
+        &locations,
+        true,
+    );
+    let location_select = select_field(
+        "location",
+        if pt { "Local" } else { "Location" },
+        &locations,
+        true,
+    );
+    let purchase_list_select = format!(
+        "<label>{}<select name=\"list_id\" required><option value=\"\">—</option>{}</select></label>",
+        if pt {
+            "Lista de compras"
+        } else {
+            "Purchase list"
+        },
+        purchase_lists
+    );
+    let build_order_select = format!(
+        "<label>{}<select name=\"order_id\" required><option value=\"\">—</option>{}</select></label>",
+        if pt {
+            "Ordem de montagem"
+        } else {
+            "Build order"
+        },
+        build_orders
+    );
+    Ok(Html(page(
+        &state,
+        if pt { "Montagens" } else { "Builds" },
+        &format!(
+            "<div class=\"toolbar\"><p>{}</p>
+             <a class=\"button secondary\" href=\"/reports/build\">{}</a></div>
+             <section class=\"card workflow-summary\">
+               <h2>{}</h2>
+               <p>{}</p>
+               <ol><li>{}</li><li>{}</li><li>{}</li><li>{}</li></ol>
+             </section>
+             <div class=\"grid\">
+             <details class=\"panel\"><summary>{}</summary><form method=\"post\" action=\"/build/prepare\">
+               {}{}<label>{}<input name=\"quantity\" type=\"number\" step=\"1\" min=\"1\" required></label>
+               <button type=\"submit\">{}</button>
+             </form></details>
+             <details class=\"panel\"><summary>{}</summary><form method=\"get\" action=\"/bom/purchase-list\">
+               {}<button type=\"submit\">{}</button>
+             </form></details>
+             <details class=\"panel\"><summary>{}</summary><form method=\"post\" action=\"/bom/receive\">
+               {}{}<label>{}<input name=\"quantity\" type=\"number\" step=\"any\" min=\"0\" required></label>
+               {}<label>{}<input name=\"lot\"></label>
+               <label>{}<input name=\"unit_cost\" type=\"number\" step=\"any\" min=\"0\"></label>
+               <button type=\"submit\">{}</button>
+             </form></details>
+             <details class=\"panel\"><summary>{}</summary><form method=\"post\" action=\"/purchase/manual\">
+               {}<label>{}<input name=\"quantity\" type=\"number\" step=\"any\" min=\"0\" required></label>
+               <label>{}<input name=\"reason\"></label><button type=\"submit\">{}</button>
+             </form></details>
+             <details class=\"panel\"><summary>{}</summary><form method=\"post\" action=\"/build/consume\">
+               {}<label>{}<input name=\"quantity\" type=\"number\" step=\"1\" min=\"1\" required></label>
+               {}{}
+               <button type=\"submit\">{}</button>
+             </form></details>
+             <details class=\"panel\"><summary>{}</summary><form method=\"post\" action=\"/build/loss\">
+               {}{}<label>{}<input name=\"quantity\" type=\"number\" step=\"any\" min=\"0\" required></label>
+               <label>{}<input name=\"reason\" required></label><button type=\"submit\">{}</button>
+             </form></details>
+             <details class=\"panel\"><summary>{}</summary><form method=\"post\" action=\"/build/cancel\">
+               {}<button type=\"submit\">{}</button>
+             </form></details></div>",
+            if pt {
+                "Planeje a montagem, compre o que faltar e registre o consumo"
+            } else {
+                "Plan the build, buy shortages and record consumption"
+            },
+            if pt { "Relatório de montagens" } else { "Build report" },
+            if pt { "Fluxo operacional" } else { "Operational workflow" },
+            if pt {
+                "O sistema reserva automaticamente quando o estoque atende a BOM. Caso contrário, cria uma lista de compras."
+            } else {
+                "The system reserves automatically when stock covers the BOM. Otherwise it creates a purchase list."
+            },
+            if pt { "Selecione a BOM e a quantidade." } else { "Select the BOM and quantity." },
+            if pt { "Receba a lista de compras; os itens entram no estoque." } else { "Receive the purchase list; items enter stock." },
+            if pt { "Consuma os componentes da ordem." } else { "Consume the order components." },
+            if pt { "Ao concluir, a placa montada é adicionada ao estoque." } else { "When complete, the assembled board is added to stock." },
+            if pt { "Planejar montagem" } else { "Plan build" },
+            board_select,
+            revision_select,
+            if pt { "Quantidade de placas" } else { "Board quantity" },
+            if pt { "Reservar ou criar compra" } else { "Reserve or create purchase" },
+            if pt { "Consultar lista de compras" } else { "Show purchase list" },
+            purchase_list_select.clone(),
+            if pt { "Consultar" } else { "Show" },
+            if pt { "Receber compra e adicionar ao estoque" } else { "Receive purchase into stock" },
+            purchase_list_select,
+            part_select.clone(),
+            if pt { "Quantidade recebida" } else { "Received quantity" },
+            location_select.clone(),
+            if pt { "Lote (opcional)" } else { "Lot (optional)" },
+            if pt { "Custo unitário (opcional)" } else { "Unit cost (optional)" },
+            if pt { "Completar recebimento" } else { "Complete receipt" },
+            if pt { "Criar lista de compras manual" } else { "Create manual purchase list" },
+            part_select.clone(),
+            if pt { "Quantidade" } else { "Quantity" },
+            if pt { "Motivo (opcional)" } else { "Reason (optional)" },
+            if pt { "Criar lista" } else { "Create list" },
+            if pt { "Consumir componentes da montagem" } else { "Consume build components" },
+            build_order_select.clone(),
+            if pt { "Quantidade montada" } else { "Built quantity" },
+            output_part_select,
+            output_location_select,
+            if pt { "Consumir e adicionar placa ao estoque" } else { "Consume and add board to stock" },
+            if pt { "Registrar perda" } else { "Register loss" },
+            build_order_select,
+            part_select,
+            if pt { "Quantidade perdida" } else { "Lost quantity" },
+            if pt { "Motivo" } else { "Reason" },
+            if pt { "Registrar perda" } else { "Register loss" },
+            if pt { "Cancelar reserva" } else { "Cancel reservation" },
+            build_order_select,
+            if pt { "Cancelar montagem" } else { "Cancel build" },
+        ),
+    )))
+}
+
+async fn build_prepare(
+    State(state): State<Arc<AppState>>,
+    Form(form): Form<BuildPrepareForm>,
+) -> ResultHtml {
+    inventory::validate_quantity(form.quantity)?;
+    let connection = connection(&state)?;
+    let available = build::available_quantity(&connection, &form.board, &form.revision)?;
+    let message = if available + f64::EPSILON >= form.quantity {
+        build::reserve(
+            &connection,
+            &build::BuildReserveInput {
+                board: form.board,
+                revision: form.revision,
+                quantity: form.quantity,
+            },
+        )?
+    } else {
+        bom::create_purchase_list_for_quantity(
+            &connection,
+            &form.board,
+            &form.revision,
+            form.quantity,
+        )?
+    };
+    Ok(Html(page(
+        &state,
+        "PartNest",
+        &format!(
+            "<p>{}</p><p><a href=\"/builds\">{}</a></p>",
+            escape_html(&message),
+            if matches!(state.language, Language::PortugueseBrazil) {
+                "Voltar para montagens"
+            } else {
+                "Back to builds"
+            }
+        ),
+    )))
+}
+
+async fn manual_purchase(
+    State(state): State<Arc<AppState>>,
+    Form(form): Form<ManualPurchaseForm>,
+) -> ResultHtml {
+    let connection = connection(&state)?;
+    let message = bom::create_manual_purchase_list(
+        &connection,
+        &form.part,
+        form.quantity,
+        form.reason
+            .as_deref()
+            .filter(|value| !value.trim().is_empty()),
+    )?;
+    Ok(Html(page(
+        &state,
+        "PartNest",
+        &format!(
+            "<p>{}</p><p><a href=\"/builds\">{}</a></p>",
+            escape_html(&message),
+            if matches!(state.language, Language::PortugueseBrazil) {
+                "Voltar para montagens"
+            } else {
+                "Back to builds"
+            }
+        ),
+    )))
+}
+
 async fn build_plan(
     State(state): State<Arc<AppState>>,
     Query(query): Query<BuildPlanQuery>,
@@ -2721,14 +3001,23 @@ async fn build_consume(
         &build::BuildConsumeInput {
             order_id: form.order_id,
             quantity: form.quantity,
+            output_part: form.output_part.filter(|value| !value.trim().is_empty()),
+            output_location: form
+                .output_location
+                .filter(|value| !value.trim().is_empty()),
         },
     )?;
     Ok(Html(page(
         &state,
         "PartNest",
         &format!(
-            "<p>{}</p><p><a href=\"/boards\">Back to boards</a></p>",
-            escape_html(&result)
+            "<p>{}</p><p><a href=\"/builds\">{}</a></p>",
+            escape_html(&result),
+            if matches!(state.language, Language::PortugueseBrazil) {
+                "Voltar para montagens"
+            } else {
+                "Back to builds"
+            },
         ),
     )))
 }
@@ -2851,6 +3140,7 @@ fn board_options(connection: &rusqlite::Connection) -> Result<String> {
         connection,
         "SELECT name, name || COALESCE(' · ' || description, '')
           FROM boards
+          WHERE name <> '__manual_purchasing__'
           ORDER BY name",
         false,
     )
@@ -2862,6 +3152,7 @@ fn revision_options(connection: &rusqlite::Connection) -> Result<String> {
         "SELECT br.name, b.name || ' · revisão ' || br.name
           FROM board_revisions br
           JOIN boards b ON b.id = br.board_id
+          WHERE b.name <> '__manual_purchasing__'
           ORDER BY b.name, br.name",
         false,
     )
@@ -2877,20 +3168,6 @@ fn purchase_list_options(connection: &rusqlite::Connection) -> Result<String> {
           JOIN board_revisions br ON br.id = pl.revision_id
           JOIN boards b ON b.id = br.board_id
           ORDER BY pl.id DESC",
-        true,
-    )
-}
-
-fn bom_line_options(connection: &rusqlite::Connection) -> Result<String> {
-    select_options(
-        connection,
-        "SELECT bl.id,
-                 '#' || bl.id || ' · ' || b.name || ' · ' || bl.reference ||
-                 ' · ' || bl.identifier
-          FROM bom_lines bl
-          JOIN board_revisions br ON br.id = bl.revision_id
-          JOIN boards b ON b.id = br.board_id
-          ORDER BY b.name, br.name, bl.reference",
         true,
     )
 }
@@ -3071,6 +3348,7 @@ fn page(state: &AppState, title: &str, body: &str) -> String {
                 <a href=\"/stock\">▣ <span>{}</span></a>
                 <div class=\"sidebar-section\">{}</div>
                 <a href=\"/boards\">▤ <span>{}</span></a>
+                <a href=\"/builds\">⚙ <span>{}</span></a>
                 <div class=\"sidebar-section\">{}</div>
                 <a href=\"/reports/stock\">◒ <span>{}</span></a>
                 <a href=\"/reports/build\">◴ <span>{}</span></a>
@@ -3147,6 +3425,7 @@ fn page(state: &AppState, title: &str, body: &str) -> String {
          if pt { "Estoque" } else { "Stock" },
          if pt { "Engenharia" } else { "Engineering" },
          if pt { "Placas e BOMs" } else { "Boards and BOMs" },
+         if pt { "Montagens" } else { "Builds" },
          if pt { "Relatórios" } else { "Reports" },
          if pt { "Estoque" } else { "Stock" },
          if pt { "Montagens" } else { "Builds" },
