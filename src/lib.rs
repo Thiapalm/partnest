@@ -64,10 +64,10 @@ COMMANDS:
     search           Search catalog components
     part-show        Show component details and related records
     part-update      Update component master data
-    reference add    Add a document or web reference
-    alias add        Add an alternate identifier
-    parameter add    Add a technical parameter
-    tag add          Add a catalog tag
+    reference add/update Add or update a document or web reference
+    alias add/update Add or update an alternate identifier
+    parameter add/update Add or update a technical parameter
+    tag add/update   Add or update a catalog tag
     stock-in         Receive stock manually or from a purchase
     stock-out        Issue stock
     stock-move       Transfer stock between locations
@@ -121,10 +121,10 @@ COMANDOS:
     search           Pesquisa componentes do catálogo
     part-show        Exibe detalhes e relacionamentos do componente
     part-update      Atualiza os dados principais do componente
-    reference add    Adiciona um documento ou referência web
-    alias add        Adiciona um identificador alternativo
-    parameter add    Adiciona um parâmetro técnico
-    tag add          Adiciona uma tag ao catálogo
+    reference add/update Adiciona ou atualiza uma referência
+    alias add/update Atualiza ou adiciona um identificador alternativo
+    parameter add/update Adiciona ou atualiza um parâmetro
+    tag add/update   Adiciona ou atualiza uma tag
     stock-in         Recebe estoque manualmente ou por compra
     stock-out        Retira estoque
     stock-move       Transfere estoque entre locais
@@ -220,10 +220,18 @@ enum Command {
     },
     UpdatePart(catalog::PartUpdateInput),
     AddReference(catalog::ReferenceInput),
+    UpdateReference(catalog::ReferenceUpdateInput),
     AddAlias(catalog::AliasInput),
+    UpdateAlias(catalog::AliasUpdateInput),
     AddParameter(catalog::ParameterInput),
+    UpdateParameter(catalog::ParameterUpdateInput),
     AddTag {
         part_identifier: String,
+        tag: String,
+    },
+    UpdateTag {
+        part_identifier: String,
+        old_tag: String,
         tag: String,
     },
     StockIn(inventory::StockInInput),
@@ -691,11 +699,15 @@ fn parse_search_query(arguments: &[String]) -> Result<catalog::SearchQuery> {
 }
 
 fn parse_reference_command(arguments: &[String]) -> Result<(Command, usize)> {
-    if arguments.first().map(String::as_str) != Some("add") {
+    let action = arguments.first().map(String::as_str).ok_or_else(|| {
+        AppError::InvalidArguments("error: reference requires add or update".to_owned())
+    })?;
+    if !matches!(action, "add" | "update") {
         return Err(AppError::InvalidArguments(
-            "error: reference supports only 'add'".to_owned(),
+            "error: reference supports only 'add' or 'update'".to_owned(),
         ));
     }
+    let mut id = None;
     let mut part_identifier = None;
     let mut reference_type = None;
     let mut title = None;
@@ -706,6 +718,11 @@ fn parse_reference_command(arguments: &[String]) -> Result<(Command, usize)> {
     while index < arguments.len() {
         let (option, value) = required_option_value(arguments, index)?;
         match option {
+            "--id" => {
+                id = Some(value.parse::<i64>().map_err(|_| {
+                    AppError::InvalidArguments("error: --id must be an integer".to_owned())
+                })?);
+            }
             "--part" => part_identifier = Some(value),
             "--type" => reference_type = Some(value),
             "--title" => title = Some(value),
@@ -726,24 +743,40 @@ fn parse_reference_command(arguments: &[String]) -> Result<(Command, usize)> {
         ));
     }
     Ok((
-        Command::AddReference(catalog::ReferenceInput {
-            part_identifier: required_value(part_identifier, "--part")?,
-            reference_type: required_value(reference_type, "--type")?,
-            title: required_value(title, "--title")?,
-            url,
-            local_path,
-            description,
-        }),
+        if action == "add" {
+            Command::AddReference(catalog::ReferenceInput {
+                part_identifier: required_value(part_identifier, "--part")?,
+                reference_type: required_value(reference_type, "--type")?,
+                title: required_value(title, "--title")?,
+                url,
+                local_path,
+                description,
+            })
+        } else {
+            Command::UpdateReference(catalog::ReferenceUpdateInput {
+                id: required_value(id, "--id")?,
+                part_identifier: required_value(part_identifier, "--part")?,
+                reference_type: required_value(reference_type, "--type")?,
+                title: required_value(title, "--title")?,
+                url,
+                local_path,
+                description,
+            })
+        },
         arguments.len(),
     ))
 }
 
 fn parse_alias_command(arguments: &[String]) -> Result<(Command, usize)> {
-    if arguments.first().map(String::as_str) != Some("add") {
+    let action = arguments.first().map(String::as_str).ok_or_else(|| {
+        AppError::InvalidArguments("error: alias requires add or update".to_owned())
+    })?;
+    if !matches!(action, "add" | "update") {
         return Err(AppError::InvalidArguments(
-            "error: alias supports only 'add'".to_owned(),
+            "error: alias supports only 'add' or 'update'".to_owned(),
         ));
     }
+    let mut id = None;
     let mut part_identifier = None;
     let mut value = None;
     let mut kind = None;
@@ -751,6 +784,11 @@ fn parse_alias_command(arguments: &[String]) -> Result<(Command, usize)> {
     while index < arguments.len() {
         let (option, option_value) = required_option_value(arguments, index)?;
         match option {
+            "--id" => {
+                id = Some(option_value.parse::<i64>().map_err(|_| {
+                    AppError::InvalidArguments("error: --id must be an integer".to_owned())
+                })?);
+            }
             "--part" => part_identifier = Some(option_value),
             "--value" => value = Some(option_value),
             "--kind" => kind = Some(option_value),
@@ -763,21 +801,34 @@ fn parse_alias_command(arguments: &[String]) -> Result<(Command, usize)> {
         index += 2;
     }
     Ok((
-        Command::AddAlias(catalog::AliasInput {
-            part_identifier: required_value(part_identifier, "--part")?,
-            value: required_value(value, "--value")?,
-            kind: kind.unwrap_or_else(|| "other".to_owned()),
-        }),
+        if action == "add" {
+            Command::AddAlias(catalog::AliasInput {
+                part_identifier: required_value(part_identifier, "--part")?,
+                value: required_value(value, "--value")?,
+                kind: kind.unwrap_or_else(|| "other".to_owned()),
+            })
+        } else {
+            Command::UpdateAlias(catalog::AliasUpdateInput {
+                id: required_value(id, "--id")?,
+                part_identifier: required_value(part_identifier, "--part")?,
+                value: required_value(value, "--value")?,
+                kind: kind.unwrap_or_else(|| "other".to_owned()),
+            })
+        },
         arguments.len(),
     ))
 }
 
 fn parse_parameter_command(arguments: &[String]) -> Result<(Command, usize)> {
-    if arguments.first().map(String::as_str) != Some("add") {
+    let action = arguments.first().map(String::as_str).ok_or_else(|| {
+        AppError::InvalidArguments("error: parameter requires add or update".to_owned())
+    })?;
+    if !matches!(action, "add" | "update") {
         return Err(AppError::InvalidArguments(
-            "error: parameter supports only 'add'".to_owned(),
+            "error: parameter supports only 'add' or 'update'".to_owned(),
         ));
     }
+    let mut id = None;
     let mut part_identifier = None;
     let mut name = None;
     let mut value = None;
@@ -787,6 +838,11 @@ fn parse_parameter_command(arguments: &[String]) -> Result<(Command, usize)> {
     while index < arguments.len() {
         let (option, option_value) = required_option_value(arguments, index)?;
         match option {
+            "--id" => {
+                id = Some(option_value.parse::<i64>().map_err(|_| {
+                    AppError::InvalidArguments("error: --id must be an integer".to_owned())
+                })?);
+            }
             "--part" => part_identifier = Some(option_value),
             "--name" => name = Some(option_value),
             "--value" => value = Some(option_value),
@@ -801,23 +857,38 @@ fn parse_parameter_command(arguments: &[String]) -> Result<(Command, usize)> {
         index += 2;
     }
     Ok((
-        Command::AddParameter(catalog::ParameterInput {
-            part_identifier: required_value(part_identifier, "--part")?,
-            name: required_value(name, "--name")?,
-            value: required_value(value, "--value")?,
-            unit,
-            tolerance,
-        }),
+        if action == "add" {
+            Command::AddParameter(catalog::ParameterInput {
+                part_identifier: required_value(part_identifier, "--part")?,
+                name: required_value(name, "--name")?,
+                value: required_value(value, "--value")?,
+                unit,
+                tolerance,
+            })
+        } else {
+            Command::UpdateParameter(catalog::ParameterUpdateInput {
+                id: required_value(id, "--id")?,
+                part_identifier: required_value(part_identifier, "--part")?,
+                name: required_value(name, "--name")?,
+                value: required_value(value, "--value")?,
+                unit,
+                tolerance,
+            })
+        },
         arguments.len(),
     ))
 }
 
 fn parse_tag_command(arguments: &[String]) -> Result<(Command, usize)> {
-    if arguments.first().map(String::as_str) != Some("add") {
+    let action = arguments.first().map(String::as_str).ok_or_else(|| {
+        AppError::InvalidArguments("error: tag requires add or update".to_owned())
+    })?;
+    if !matches!(action, "add" | "update") {
         return Err(AppError::InvalidArguments(
-            "error: tag supports only 'add'".to_owned(),
+            "error: tag supports only 'add' or 'update'".to_owned(),
         ));
     }
+    let mut old_tag = None;
     let mut part_identifier = None;
     let mut tag = None;
     let mut index = 1;
@@ -825,6 +896,7 @@ fn parse_tag_command(arguments: &[String]) -> Result<(Command, usize)> {
         let (option, option_value) = required_option_value(arguments, index)?;
         match option {
             "--part" => part_identifier = Some(option_value),
+            "--old" => old_tag = Some(option_value),
             "--tag" => tag = Some(option_value),
             _ => {
                 return Err(AppError::InvalidArguments(format!(
@@ -835,9 +907,17 @@ fn parse_tag_command(arguments: &[String]) -> Result<(Command, usize)> {
         index += 2;
     }
     Ok((
-        Command::AddTag {
-            part_identifier: required_value(part_identifier, "--part")?,
-            tag: required_value(tag, "--tag")?,
+        if action == "add" {
+            Command::AddTag {
+                part_identifier: required_value(part_identifier, "--part")?,
+                tag: required_value(tag, "--tag")?,
+            }
+        } else {
+            Command::UpdateTag {
+                part_identifier: required_value(part_identifier, "--part")?,
+                old_tag: required_value(old_tag, "--old")?,
+                tag: required_value(tag, "--tag")?,
+            }
         },
         arguments.len(),
     ))
@@ -1566,12 +1646,20 @@ fn run_data_command(options: &Options, command: Command) -> Result<String> {
         Command::ShowPart { identifier } => catalog::show_part(&connection, &identifier),
         Command::UpdatePart(input) => catalog::update_part(&connection, &input),
         Command::AddReference(input) => catalog::add_reference(&connection, &input),
+        Command::UpdateReference(input) => catalog::update_reference(&connection, &input),
         Command::AddAlias(input) => catalog::add_alias(&connection, &input),
+        Command::UpdateAlias(input) => catalog::update_alias(&connection, &input),
         Command::AddParameter(input) => catalog::add_parameter(&connection, &input),
+        Command::UpdateParameter(input) => catalog::update_parameter(&connection, &input),
         Command::AddTag {
             part_identifier,
             tag,
         } => catalog::add_tag(&connection, &part_identifier, &tag),
+        Command::UpdateTag {
+            part_identifier,
+            old_tag,
+            tag,
+        } => catalog::update_tag(&connection, &part_identifier, &old_tag, &tag),
         Command::StockIn(input) => inventory::stock_in(&connection, &input),
         Command::StockOut(input) => inventory::stock_out(&connection, &input),
         Command::StockMove(input) => inventory::stock_move(&connection, &input),

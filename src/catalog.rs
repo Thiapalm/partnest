@@ -27,6 +27,24 @@ pub(crate) struct PartInput {
     pub(crate) symbol: Option<String>,
 }
 
+pub(crate) fn update_alias(connection: &Connection, input: &AliasUpdateInput) -> Result<String> {
+    let part_id = find_part_id(connection, &input.part_identifier)?;
+    let updated = connection
+        .execute(
+            "UPDATE part_aliases SET value = ?1, kind = ?2
+             WHERE id = ?3 AND part_id = ?4",
+            params![input.value, input.kind, input.id, part_id],
+        )
+        .map_err(operation_error)?;
+    if updated == 0 {
+        return Err(AppError::Operation(format!(
+            "alias not found: {}",
+            input.id
+        )));
+    }
+    Ok(format!("Updated alias {}", input.id))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PartBundleInput {
     pub(crate) part: PartInput,
@@ -35,6 +53,35 @@ pub(crate) struct PartBundleInput {
     pub(crate) reference: Option<ReferenceBundle>,
     pub(crate) parameter: Option<ParameterBundle>,
     pub(crate) tag: Option<String>,
+}
+
+pub(crate) fn update_parameter(
+    connection: &Connection,
+    input: &ParameterUpdateInput,
+) -> Result<String> {
+    let part_id = find_part_id(connection, &input.part_identifier)?;
+    let updated = connection
+        .execute(
+            "UPDATE part_parameters
+             SET name = ?1, value = ?2, unit = ?3, tolerance = ?4
+             WHERE id = ?5 AND part_id = ?6",
+            params![
+                input.name,
+                input.value,
+                input.unit,
+                input.tolerance,
+                input.id,
+                part_id
+            ],
+        )
+        .map_err(operation_error)?;
+    if updated == 0 {
+        return Err(AppError::Operation(format!(
+            "parameter not found: {}",
+            input.id
+        )));
+    }
+    Ok(format!("Updated parameter {}", input.id))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,6 +95,32 @@ pub(crate) struct PartUpdateInput {
     pub(crate) value: Option<String>,
     pub(crate) unit: Option<String>,
     pub(crate) currency: String,
+}
+
+pub(crate) fn update_tag(
+    connection: &Connection,
+    part_identifier: &str,
+    old_tag: &str,
+    tag: &str,
+) -> Result<String> {
+    let part_id = find_part_id(connection, part_identifier)?;
+    let transaction = connection
+        .unchecked_transaction()
+        .map_err(operation_error)?;
+    transaction
+        .execute(
+            "DELETE FROM part_tags WHERE part_id = ?1 AND tag = ?2",
+            params![part_id, old_tag],
+        )
+        .map_err(operation_error)?;
+    transaction
+        .execute(
+            "INSERT INTO part_tags (part_id, tag) VALUES (?1, ?2)",
+            params![part_id, tag],
+        )
+        .map_err(operation_error)?;
+    transaction.commit().map_err(operation_error)?;
+    Ok(format!("Updated tag for {part_identifier}"))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -68,6 +141,17 @@ pub(crate) struct SearchQuery {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ReferenceInput {
+    pub(crate) part_identifier: String,
+    pub(crate) reference_type: String,
+    pub(crate) title: String,
+    pub(crate) url: Option<String>,
+    pub(crate) local_path: Option<String>,
+    pub(crate) description: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ReferenceUpdateInput {
+    pub(crate) id: i64,
     pub(crate) part_identifier: String,
     pub(crate) reference_type: String,
     pub(crate) title: String,
@@ -590,6 +674,53 @@ pub(crate) fn add_reference(connection: &Connection, input: &ReferenceInput) -> 
     Ok(format!("Added reference to {}", input.part_identifier))
 }
 
+pub(crate) fn update_reference(
+    connection: &Connection,
+    input: &ReferenceUpdateInput,
+) -> Result<String> {
+    if input.url.is_none() && input.local_path.is_none() {
+        return Err(AppError::InvalidArguments(
+            "a reference needs a URL or local path".to_owned(),
+        ));
+    }
+    let part_id = find_part_id(connection, &input.part_identifier)?;
+    let updated = connection
+        .execute(
+            "UPDATE catalog_references
+             SET reference_type = ?1, title = ?2, url = ?3,
+                 local_path = ?4, description = ?5
+             WHERE id = ?6 AND EXISTS (
+               SELECT 1 FROM part_references
+               WHERE reference_id = ?6 AND part_id = ?7
+             )",
+            params![
+                input.reference_type,
+                input.title,
+                input.url,
+                input.local_path,
+                input.description,
+                input.id,
+                part_id
+            ],
+        )
+        .map_err(operation_error)?;
+    if updated == 0 {
+        return Err(AppError::Operation(format!(
+            "reference not found: {}",
+            input.id
+        )));
+    }
+    Ok(format!("Updated reference {}", input.id))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AliasUpdateInput {
+    pub(crate) id: i64,
+    pub(crate) part_identifier: String,
+    pub(crate) value: String,
+    pub(crate) kind: String,
+}
+
 pub(crate) fn add_alias(connection: &Connection, input: &AliasInput) -> Result<String> {
     let part_id = find_part_id(connection, &input.part_identifier)?;
     connection
@@ -599,6 +730,16 @@ pub(crate) fn add_alias(connection: &Connection, input: &AliasInput) -> Result<S
         )
         .map_err(catalog_constraint_error)?;
     Ok(format!("Added alias to {}", input.part_identifier))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ParameterUpdateInput {
+    pub(crate) id: i64,
+    pub(crate) part_identifier: String,
+    pub(crate) name: String,
+    pub(crate) value: String,
+    pub(crate) unit: Option<String>,
+    pub(crate) tolerance: Option<String>,
 }
 
 pub(crate) fn add_parameter(connection: &Connection, input: &ParameterInput) -> Result<String> {

@@ -50,9 +50,13 @@ enum WizardKind {
     PurchaseReceive,
     AddSubstitute,
     AddReference,
+    UpdateReference,
     AddAlias,
+    UpdateAlias,
     AddParameter,
+    UpdateParameter,
     AddTag,
+    UpdateTag,
     Export,
     Backup,
     Restore,
@@ -291,11 +295,31 @@ impl Wizard {
                     "Description (optional)"
                 },
             ][self.step],
+            Some(WizardKind::UpdateReference) => [
+                if pt {
+                    "ID da referência"
+                } else {
+                    "Reference ID"
+                },
+                if pt { "Componente" } else { "Part" },
+                if pt { "Tipo" } else { "Kind" },
+                if pt { "Título" } else { "Title" },
+                "URL",
+                if pt { "Arquivo local" } else { "Local file" },
+                if pt { "Descrição" } else { "Description" },
+            ][self.step],
             Some(WizardKind::AddAlias) => {
                 if pt {
                     ["Componente", "Alias", "Tipo"][self.step]
                 } else {
                     ["Part", "Alias", "Kind"][self.step]
+                }
+            }
+            Some(WizardKind::UpdateAlias) => {
+                if pt {
+                    ["ID do alias", "Componente", "Alias", "Tipo"][self.step]
+                } else {
+                    ["Alias ID", "Part", "Alias", "Kind"][self.step]
                 }
             }
             Some(WizardKind::AddParameter) => [
@@ -309,11 +333,30 @@ impl Wizard {
                     "Tolerance (optional)"
                 },
             ][self.step],
+            Some(WizardKind::UpdateParameter) => [
+                if pt {
+                    "ID do parâmetro"
+                } else {
+                    "Parameter ID"
+                },
+                if pt { "Componente" } else { "Part" },
+                if pt { "Nome" } else { "Name" },
+                if pt { "Valor" } else { "Value" },
+                if pt { "Unidade" } else { "Unit" },
+                if pt { "Tolerância" } else { "Tolerance" },
+            ][self.step],
             Some(WizardKind::AddTag) => {
                 if pt {
                     ["Componente", "Tag"][self.step]
                 } else {
                     ["Part", "Tag"][self.step]
+                }
+            }
+            Some(WizardKind::UpdateTag) => {
+                if pt {
+                    ["Componente", "Tag atual", "Nova tag"][self.step]
+                } else {
+                    ["Part", "Old tag", "New tag"][self.step]
                 }
             }
             Some(WizardKind::Export) => {
@@ -357,7 +400,8 @@ impl Wizard {
                 WizardKind::ReceiveStock
                 | WizardKind::IssueStock
                 | WizardKind::MoveStock
-                | WizardKind::RegisterLoss,
+                | WizardKind::RegisterLoss
+                | WizardKind::UpdateAlias,
             ) => 4,
             Some(
                 WizardKind::CheckBom
@@ -369,7 +413,13 @@ impl Wizard {
                 | WizardKind::CreateBoard
                 | WizardKind::AddTag,
             ) => 2,
-            Some(WizardKind::PurchaseReceive | WizardKind::AddPart | WizardKind::AddReference) => 6,
+            Some(
+                WizardKind::PurchaseReceive
+                | WizardKind::AddPart
+                | WizardKind::AddReference
+                | WizardKind::UpdateParameter,
+            ) => 6,
+            Some(WizardKind::UpdateReference) => 7,
             Some(WizardKind::EditPart) => 9,
             Some(
                 WizardKind::AddSubstitute
@@ -377,7 +427,8 @@ impl Wizard {
                 | WizardKind::ImportBom
                 | WizardKind::ImportBomXml
                 | WizardKind::AddAlias
-                | WizardKind::ManualPurchase,
+                | WizardKind::ManualPurchase
+                | WizardKind::UpdateTag,
             ) => 3,
             Some(WizardKind::AddParameter) => 5,
             Some(
@@ -508,10 +559,10 @@ impl App {
             KeyCode::Char('a') => {
                 self.wizard = Some(Wizard::menu());
                 if matches!(self.language, Language::PortugueseBrazil) {
-                    "Ações: 1 receber, 2 retirar, 3 transferir, 4 BOM, 5 planejar, 6 reservar, 7 consumir, 8 perda, 9 componente, 0 placa, i importar, f conteúdo BOM, d detalhe, E editar, l compras, w compra manual, n receber compra, r referência, y alias, t parâmetro, g tag, e exportar, k backup, z restaurar, c cancelar montagem, h conferir saldos."
+                    "Ações: 1 receber, 2 retirar, 3 transferir, 4 BOM, 5 planejar, 6 reservar, 7 consumir, 8 perda, 9 componente, 0 placa, i importar, f conteúdo BOM, d detalhe, E editar, l compras, w compra manual, n receber compra, r referência, R editar referência, y alias, A editar alias, t parâmetro, T editar parâmetro, g tag, G editar tag, e exportar, k backup, z restaurar, c cancelar montagem, h conferir saldos."
                         .clone_into(&mut self.status);
                 } else {
-                    "Actions: 1 receive, 2 issue, 3 move, 4 BOM, 5 plan, 6 reserve, 7 consume, 8 loss, 9 part, 0 board, i import, f BOM contents, d part details, E edit, l purchase list, w manual purchase, n receive purchase, r reference, y alias, t parameter, g tag, e export, k backup, z restore, c cancel build."
+                    "Actions: 1 receive, 2 issue, 3 move, 4 BOM, 5 plan, 6 reserve, 7 consume, 8 loss, 9 part, 0 board, i import, f BOM contents, d part details, E edit, l purchase list, w manual purchase, n receive purchase, r reference, R edit reference, y alias, A edit alias, t parameter, T edit parameter, g tag, G edit tag, e export, k backup, z restore, c cancel build."
                         .clone_into(&mut self.status);
                 }
                 false
@@ -611,6 +662,10 @@ impl App {
                     'f' => Some(WizardKind::BomContents),
                     'w' => Some(WizardKind::ManualPurchase),
                     'E' => Some(WizardKind::EditPart),
+                    'R' => Some(WizardKind::UpdateReference),
+                    'A' => Some(WizardKind::UpdateAlias),
+                    'T' => Some(WizardKind::UpdateParameter),
+                    'G' => Some(WizardKind::UpdateTag),
                     _ => None,
                 };
                 if let Some(kind) = kind {
@@ -904,6 +959,7 @@ fn wizard_display(wizard: &Wizard, language: Language) -> String {
                 x  Importar BOM XML\n\
                 f  Ver conteúdo da BOM\n\
                 d  Ver detalhes do componente\n\
+                E  Editar componente\n\
                 l  Gerar lista de compras\n\n\
                 w  Criar compra manual\n\n\
                 n  Receber compra\n\n\
@@ -913,9 +969,13 @@ fn wizard_display(wizard: &Wizard, language: Language) -> String {
                 j  Relatório de estoque\n\n\
                 m  Relatório de montagem\n\n\
                 r  Adicionar referência\n\
+                R  Editar referência\n\
                 y  Adicionar alias\n\
+                A  Editar alias\n\
                 t  Adicionar parâmetro\n\
+                T  Editar parâmetro\n\
                 g  Adicionar tag\n\n\
+                G  Editar tag\n\n\
                 e  Exportar JSON\n\n\
                 k  Criar backup\n\
                 z  Restaurar backup\n\n\
@@ -938,6 +998,7 @@ fn wizard_display(wizard: &Wizard, language: Language) -> String {
                 x  Import XML BOM\n\
                 f  Show BOM contents\n\
                 d  Show part details\n\
+                E  Edit part\n\
                 l  Generate purchase list\n\n\
                 w  Create manual purchase\n\n\
                 n  Receive purchase\n\n\
@@ -947,9 +1008,13 @@ fn wizard_display(wizard: &Wizard, language: Language) -> String {
                 j  Stock report\n\n\
                 m  Build report\n\n\
                 r  Add reference\n\
+                R  Edit reference\n\
                 y  Add alias\n\
+                A  Edit alias\n\
                 t  Add parameter\n\
+                T  Edit parameter\n\
                 g  Add tag\n\n\
+                G  Edit tag\n\n\
                 e  Export JSON\n\n\
                 k  Create backup\n\
                 z  Restore backup\n\n\
@@ -1128,11 +1193,25 @@ fn wizard_title(kind: WizardKind, language: Language) -> &'static str {
                 "Add reference"
             }
         }
+        WizardKind::UpdateReference => {
+            if pt {
+                "Editar referência"
+            } else {
+                "Edit reference"
+            }
+        }
         WizardKind::AddAlias => {
             if pt {
                 "Adicionar alias"
             } else {
                 "Add alias"
+            }
+        }
+        WizardKind::UpdateAlias => {
+            if pt {
+                "Editar alias"
+            } else {
+                "Edit alias"
             }
         }
         WizardKind::AddParameter => {
@@ -1142,11 +1221,25 @@ fn wizard_title(kind: WizardKind, language: Language) -> &'static str {
                 "Add parameter"
             }
         }
+        WizardKind::UpdateParameter => {
+            if pt {
+                "Editar parâmetro"
+            } else {
+                "Edit parameter"
+            }
+        }
         WizardKind::AddTag => {
             if pt {
                 "Adicionar tag"
             } else {
                 "Add tag"
+            }
+        }
+        WizardKind::UpdateTag => {
+            if pt {
+                "Editar tag"
+            } else {
+                "Edit tag"
             }
         }
         WizardKind::Export => {
@@ -1471,6 +1564,30 @@ fn wizard_tokens(kind: WizardKind, values: &[String]) -> Vec<String> {
             }
             tokens
         }
+        WizardKind::UpdateReference => {
+            let mut tokens = vec![
+                "reference".to_owned(),
+                "update".to_owned(),
+                "--id".to_owned(),
+                values[0].clone(),
+                "--part".to_owned(),
+                values[1].clone(),
+                "--type".to_owned(),
+                values[2].clone(),
+                "--title".to_owned(),
+                values[3].clone(),
+            ];
+            if !values[4].is_empty() {
+                tokens.extend(["--url".to_owned(), values[4].clone()]);
+            }
+            if !values[5].is_empty() {
+                tokens.extend(["--local-path".to_owned(), values[5].clone()]);
+            }
+            if !values[6].is_empty() {
+                tokens.extend(["--description".to_owned(), values[6].clone()]);
+            }
+            tokens
+        }
         WizardKind::AddAlias => vec![
             "alias".to_owned(),
             "add".to_owned(),
@@ -1480,6 +1597,18 @@ fn wizard_tokens(kind: WizardKind, values: &[String]) -> Vec<String> {
             values[1].clone(),
             "--kind".to_owned(),
             values[2].clone(),
+        ],
+        WizardKind::UpdateAlias => vec![
+            "alias".to_owned(),
+            "update".to_owned(),
+            "--id".to_owned(),
+            values[0].clone(),
+            "--part".to_owned(),
+            values[1].clone(),
+            "--value".to_owned(),
+            values[2].clone(),
+            "--kind".to_owned(),
+            values[3].clone(),
         ],
         WizardKind::AddParameter => {
             let mut tokens = vec![
@@ -1500,6 +1629,27 @@ fn wizard_tokens(kind: WizardKind, values: &[String]) -> Vec<String> {
             }
             tokens
         }
+        WizardKind::UpdateParameter => {
+            let mut tokens = vec![
+                "parameter".to_owned(),
+                "update".to_owned(),
+                "--id".to_owned(),
+                values[0].clone(),
+                "--part".to_owned(),
+                values[1].clone(),
+                "--name".to_owned(),
+                values[2].clone(),
+                "--value".to_owned(),
+                values[3].clone(),
+            ];
+            if !values[4].is_empty() {
+                tokens.extend(["--unit".to_owned(), values[4].clone()]);
+            }
+            if !values[5].is_empty() {
+                tokens.extend(["--tolerance".to_owned(), values[5].clone()]);
+            }
+            tokens
+        }
         WizardKind::AddTag => vec![
             "tag".to_owned(),
             "add".to_owned(),
@@ -1507,6 +1657,16 @@ fn wizard_tokens(kind: WizardKind, values: &[String]) -> Vec<String> {
             values[0].clone(),
             "--tag".to_owned(),
             values[1].clone(),
+        ],
+        WizardKind::UpdateTag => vec![
+            "tag".to_owned(),
+            "update".to_owned(),
+            "--part".to_owned(),
+            values[0].clone(),
+            "--old".to_owned(),
+            values[1].clone(),
+            "--tag".to_owned(),
+            values[2].clone(),
         ],
         WizardKind::Export => vec![
             "export".to_owned(),

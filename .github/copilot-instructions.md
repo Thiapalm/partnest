@@ -37,9 +37,10 @@ installs the Linux `systemd --user` unit.
 
 The TUI has four primary views: components, stock, boards/BOMs, and builds
 with purchase lists. Its guided actions include component details and master
-data editing, BOM contents, manual purchases, full purchase-list display and
-receiving, build planning/reservation/consumption/loss/cancellation, reports,
-and data transfer operations.
+data editing, inline updates for aliases/parameters/tags/references, BOM
+contents, manual purchases, full purchase-list display and receiving, build
+planning/reservation/consumption/loss/cancellation, reports, and data
+transfer operations.
 
 ## Architecture
 
