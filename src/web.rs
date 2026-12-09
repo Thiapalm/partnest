@@ -2554,12 +2554,14 @@ async fn purchase_list(
     Ok(Redirect::to("/builds").into_response())
 }
 
+#[allow(clippy::too_many_lines)]
 async fn show_purchase_list(
     State(state): State<Arc<AppState>>,
     Query(query): Query<PurchaseListQuery>,
 ) -> ResultHtml {
     let connection = connection(&state)?;
     let pt = matches!(state.language, Language::PortugueseBrazil);
+    let locations = location_options(&connection)?;
     let status: String = connection
         .query_row(
             "SELECT status FROM purchase_lists WHERE id = ?1",
@@ -2598,6 +2600,15 @@ async fn show_purchase_list(
                <input type=\"hidden\" name=\"line_id\" value=\"{}\">
                <input name=\"required_quantity\" type=\"number\" step=\"any\" min=\"{}\" value=\"{}\" required>
                <button type=\"submit\">{}</button>
+             </form>
+             <form class=\"inline-form\" method=\"post\" action=\"/bom/receive\">
+               <input type=\"hidden\" name=\"list_id\" value=\"{}\">
+               <input type=\"hidden\" name=\"part\" value=\"{}\">
+               <input name=\"quantity\" type=\"number\" step=\"any\" min=\"0\" max=\"{}\" value=\"{}\" required>
+               <select name=\"location\" required><option value=\"\">—</option>{}</select>
+               <input name=\"lot\" placeholder=\"{}\">
+               <input name=\"unit_cost\" type=\"number\" step=\"any\" min=\"0\" placeholder=\"{}\">
+               <button type=\"submit\">{}</button>
              </form></td></tr>",
             escape_html(&identifier),
             required,
@@ -2608,7 +2619,15 @@ async fn show_purchase_list(
             line_id,
             received,
             required,
-            if pt { "Salvar" } else { "Save" }
+            if pt { "Salvar" } else { "Save" },
+            query.list_id,
+            escape_html(&identifier),
+            missing,
+            missing,
+            locations,
+            if pt { "Lote" } else { "Lot" },
+            if pt { "Custo unitário" } else { "Unit cost" },
+            if pt { "Receber" } else { "Receive" }
         );
     }
     let table = if rows_html.is_empty() {
@@ -2630,7 +2649,11 @@ async fn show_purchase_list(
             if pt { "Disponível" } else { "Available" },
             if pt { "Faltante" } else { "Missing" },
             if pt { "Recebido" } else { "Received" },
-            if pt { "Editar" } else { "Edit" },
+            if pt {
+                "Editar / receber"
+            } else {
+                "Edit / receive"
+            },
             rows_html
         )
     };
@@ -2772,10 +2795,12 @@ fn build_orders_table(connection: &rusqlite::Connection, pt: bool) -> Result<Str
     let mut statement = connection
         .prepare(
             "SELECT bo.id, b.name, br.name, bo.status,
-                    bo.quantity_planned, bo.quantity_consumed, bo.created_at
+                    bo.quantity_planned, bo.quantity_consumed, bo.created_at,
+                    pl.id
              FROM build_orders bo
              JOIN board_revisions br ON br.id = bo.revision_id
              JOIN boards b ON b.id = br.board_id
+             LEFT JOIN purchase_lists pl ON pl.build_order_id = bo.id
              ORDER BY bo.id DESC",
         )
         .map_err(operation_error)?;
@@ -2790,23 +2815,34 @@ fn build_orders_table(connection: &rusqlite::Connection, pt: bool) -> Result<Str
                 row.get::<_, f64>(4)?,
                 row.get::<_, f64>(5)?,
                 row.get::<_, String>(6)?,
+                row.get::<_, Option<i64>>(7)?,
             ))
         })
         .map_err(operation_error)?
     {
-        let (id, board, revision, status, planned, consumed, created_at) =
+        let (id, board, revision, status, planned, consumed, created_at, purchase_list_id) =
             row.map_err(operation_error)?;
+        let purchase_link = purchase_list_id.map_or_else(
+            || "—".to_owned(),
+            |list_id| {
+                format!(
+                    "<a class=\"button secondary\" href=\"/bom/purchase-list?list_id={list_id}\">{}</a>",
+                    if pt { "Abrir compra" } else { "Open purchase" }
+                )
+            },
+        );
         let _ = write!(
             rows_html,
             "<tr><td>{}</td><td>{}</td><td>{}</td><td><span class=\"badge\">{}</span></td>
-             <td>{:.0}</td><td>{:.0}</td><td>{}</td></tr>",
+             <td>{:.0}</td><td>{:.0}</td><td>{}</td><td>{}</td></tr>",
             id,
             escape_html(&board),
             escape_html(&revision),
             escape_html(&status),
             planned,
             consumed,
-            escape_html(&created_at)
+            escape_html(&created_at),
+            purchase_link
         );
     }
     if rows_html.is_empty() {
@@ -2821,7 +2857,7 @@ fn build_orders_table(connection: &rusqlite::Connection, pt: bool) -> Result<Str
     }
     Ok(format!(
         "<div class=\"table-wrap\"><table><thead><tr>
-         <th>ID</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th>
+         <th>ID</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th>
          </tr></thead><tbody>{}</tbody></table></div>",
         if pt { "Placa" } else { "Board" },
         if pt { "Revisão" } else { "Revision" },
@@ -2829,6 +2865,7 @@ fn build_orders_table(connection: &rusqlite::Connection, pt: bool) -> Result<Str
         if pt { "Planejado" } else { "Planned" },
         if pt { "Executado" } else { "Executed" },
         if pt { "Criado em" } else { "Created" },
+        if pt { "Compra" } else { "Purchase" },
         rows_html
     ))
 }
@@ -3053,12 +3090,6 @@ async fn builds(
         &locations,
         true,
     );
-    let location_select = select_field(
-        "location",
-        if pt { "Local" } else { "Location" },
-        &locations,
-        true,
-    );
     let purchase_list_select = format!(
         "<label>{}<select name=\"list_id\" required><option value=\"\">—</option>{}</select></label>",
         if pt {
@@ -3112,11 +3143,8 @@ async fn builds(
              <details class=\"panel\"><summary>{}</summary><form method=\"get\" action=\"/bom/purchase-list\">
                {}<button type=\"submit\">{}</button>
              </form></details>
-             <details class=\"panel\"><summary>{}</summary><form method=\"post\" action=\"/bom/receive\">
-               {}{}<label>{}<input name=\"quantity\" type=\"number\" step=\"any\" min=\"0\" required></label>
-               {}<label>{}<input name=\"lot\"></label>
-               <label>{}<input name=\"unit_cost\" type=\"number\" step=\"any\" min=\"0\"></label>
-               <button type=\"submit\">{}</button>
+             <details class=\"panel\"><summary>{}</summary><form method=\"get\" action=\"/bom/purchase-list\">
+               {}<button type=\"submit\">{}</button>
              </form></details>
              <details class=\"panel\"><summary>{}</summary><form method=\"post\" action=\"/purchase/manual\">
                {}<label>{}<input name=\"quantity\" type=\"number\" step=\"any\" min=\"0\" required></label>
@@ -3172,14 +3200,9 @@ async fn builds(
             if pt { "Consultar lista de compras" } else { "Show purchase list" },
             purchase_list_select.clone(),
             if pt { "Consultar" } else { "Show" },
-            if pt { "Receber compra e adicionar ao estoque" } else { "Receive purchase into stock" },
+            if pt { "Abrir lista para receber compra" } else { "Open list to receive purchase" },
             purchase_list_select,
-            part_select.clone(),
-            if pt { "Quantidade recebida" } else { "Received quantity" },
-            location_select.clone(),
-            if pt { "Lote (opcional)" } else { "Lot (optional)" },
-            if pt { "Custo unitário (opcional)" } else { "Unit cost (optional)" },
-            if pt { "Completar recebimento" } else { "Complete receipt" },
+            if pt { "Abrir lista" } else { "Open list" },
             if pt { "Criar lista de compras manual" } else { "Create manual purchase list" },
             part_select.clone(),
             if pt { "Quantidade" } else { "Quantity" },
@@ -3221,15 +3244,20 @@ async fn build_prepare(
             },
         )?
     } else {
-        let order_message =
-            build::create_planned_order(&connection, &form.board, &form.revision, form.quantity)?;
-        let purchase_message = bom::create_purchase_list_for_quantity(
+        let order_id = build::create_planned_order_id(
             &connection,
             &form.board,
             &form.revision,
             form.quantity,
         )?;
-        format!("{order_message}; {purchase_message}")
+        let purchase_message = bom::create_purchase_list_for_order(
+            &connection,
+            &form.board,
+            &form.revision,
+            form.quantity,
+            Some(order_id),
+        )?;
+        format!("planned order {order_id}; {purchase_message}")
     };
     let _ = (state, message);
     Ok(Redirect::to("/builds").into_response())

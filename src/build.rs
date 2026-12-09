@@ -161,12 +161,12 @@ pub(crate) fn plan(connection: &Connection, board: &str, revision: &str) -> Resu
     ))
 }
 
-pub(crate) fn create_planned_order(
+pub(crate) fn create_planned_order_id(
     connection: &Connection,
     board: &str,
     revision: &str,
     quantity: f64,
-) -> Result<String> {
+) -> Result<i64> {
     inventory::validate_quantity(quantity)?;
     let revision_id = find_revision_id(connection, board, revision)?;
     let order_id = connection
@@ -177,9 +177,7 @@ pub(crate) fn create_planned_order(
             |row| row.get::<_, i64>(0),
         )
         .map_err(operation_error)?;
-    Ok(format!(
-        "Created planned build order {order_id} for {quantity:.0} board(s)"
-    ))
+    Ok(order_id)
 }
 
 pub(crate) fn available_quantity(
@@ -581,7 +579,7 @@ mod tests {
 
     use super::{
         BuildConsumeInput, BuildReserveInput, apply_migration, cancel, consume,
-        create_planned_order, plan, report, reserve,
+        create_planned_order_id, plan, report, reserve,
     };
     use crate::{
         bom::{
@@ -698,9 +696,9 @@ mod tests {
     #[test]
     fn creates_planned_order_when_stock_is_insufficient() {
         let connection = connection();
-        let message = create_planned_order(&connection, "controller", "A", 10.0)
+        let order_id = create_planned_order_id(&connection, "controller", "A", 10.0)
             .expect("planned order should be created");
-        assert!(message.contains("order 1"));
+        assert_eq!(order_id, 1);
         let row: (String, f64) = connection
             .query_row(
                 "SELECT status, quantity_planned FROM build_orders WHERE id = 1",

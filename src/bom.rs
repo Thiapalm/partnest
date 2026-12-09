@@ -131,6 +131,7 @@ pub(crate) fn apply_migration(connection: &Connection) -> Result<()> {
             CREATE TABLE IF NOT EXISTS purchase_lists (
                 id INTEGER PRIMARY KEY,
                 revision_id INTEGER NOT NULL REFERENCES board_revisions(id),
+                build_order_id INTEGER,
                 status TEXT NOT NULL DEFAULT 'open',
                 created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
             );
@@ -159,6 +160,29 @@ pub(crate) fn apply_migration(connection: &Connection) -> Result<()> {
             );
             ",
         )
+        .map_err(operation_error)
+}
+
+pub(crate) fn apply_purchase_build_link_migration(connection: &Connection) -> Result<()> {
+    let has_build_order: bool = connection
+        .query_row(
+            "SELECT EXISTS(
+               SELECT 1 FROM pragma_table_info('purchase_lists')
+               WHERE name = 'build_order_id'
+             )",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(operation_error)?;
+    if has_build_order {
+        return Ok(());
+    }
+    connection
+        .execute(
+            "ALTER TABLE purchase_lists ADD COLUMN build_order_id INTEGER",
+            [],
+        )
+        .map(|_| ())
         .map_err(operation_error)
 }
 
@@ -534,6 +558,16 @@ pub(crate) fn create_purchase_list_for_quantity(
     revision: &str,
     quantity: f64,
 ) -> Result<String> {
+    create_purchase_list_for_order(connection, board, revision, quantity, None)
+}
+
+pub(crate) fn create_purchase_list_for_order(
+    connection: &Connection,
+    board: &str,
+    revision: &str,
+    quantity: f64,
+    build_order_id: Option<i64>,
+) -> Result<String> {
     inventory::validate_quantity(quantity)?;
     let revision_id = find_revision_id(connection, board, revision)?;
     let requirements = requirements(connection, board, revision)?;
@@ -542,8 +576,9 @@ pub(crate) fn create_purchase_list_for_quantity(
         .map_err(operation_error)?;
     let list_id = transaction
         .query_row(
-            "INSERT INTO purchase_lists (revision_id) VALUES (?1) RETURNING id",
-            params![revision_id],
+            "INSERT INTO purchase_lists (revision_id, build_order_id)
+             VALUES (?1, ?2) RETURNING id",
+            params![revision_id, build_order_id],
             |row| row.get::<_, i64>(0),
         )
         .map_err(operation_error)?;

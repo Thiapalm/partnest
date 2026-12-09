@@ -1461,6 +1461,7 @@ fn open_database(path: &Path) -> Result<Connection> {
     Ok(connection)
 }
 
+#[allow(clippy::too_many_lines)]
 fn apply_migrations(connection: &Connection) -> Result<()> {
     connection
         .execute_batch(
@@ -1560,6 +1561,16 @@ fn apply_migrations(connection: &Connection) -> Result<()> {
             .execute(
                 "INSERT INTO _partnest_migrations (version, name) VALUES (?1, ?2)",
                 params![9, "part currency"],
+            )
+            .map_err(operation_error)?;
+    }
+
+    if !migration_applied(connection, 10)? {
+        bom::apply_purchase_build_link_migration(connection)?;
+        connection
+            .execute(
+                "INSERT INTO _partnest_migrations (version, name) VALUES (?1, ?2)",
+                params![10, "purchase/build links"],
             )
             .map_err(operation_error)?;
     }
@@ -1685,7 +1696,7 @@ mod tests {
                 row.get(0)
             })
             .expect("migration count should be available");
-        assert_eq!(migration_count, 9);
+        assert_eq!(migration_count, 10);
 
         fs::remove_dir_all(data_dir).expect("temporary directory should be removed");
     }
