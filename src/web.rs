@@ -2833,6 +2833,66 @@ fn build_orders_table(connection: &rusqlite::Connection, pt: bool) -> Result<Str
     ))
 }
 
+fn purchase_lists_table(connection: &rusqlite::Connection, pt: bool) -> Result<String> {
+    let mut statement = connection
+        .prepare(
+            "SELECT pl.id, b.name, br.name, pl.status, pl.created_at
+             FROM purchase_lists pl
+             JOIN board_revisions br ON br.id = pl.revision_id
+             JOIN boards b ON b.id = br.board_id
+             ORDER BY pl.id DESC",
+        )
+        .map_err(operation_error)?;
+    let mut rows_html = String::new();
+    for row in statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+            ))
+        })
+        .map_err(operation_error)?
+    {
+        let (id, board, revision, status, created_at) = row.map_err(operation_error)?;
+        let _ = write!(
+            rows_html,
+            "<tr><td>{}</td><td>{}</td><td>{}</td><td><span class=\"badge\">{}</span></td>\
+             <td>{}</td><td><a class=\"button secondary\" href=\"/bom/purchase-list?list_id={}\">{}</a></td></tr>",
+            id,
+            escape_html(&board),
+            escape_html(&revision),
+            escape_html(&status),
+            escape_html(&created_at),
+            id,
+            if pt { "Abrir lista" } else { "Open list" }
+        );
+    }
+    if rows_html.is_empty() {
+        return Ok(format!(
+            "<div class=\"empty\">{}</div>",
+            if pt {
+                "Nenhuma lista de compras encontrada."
+            } else {
+                "No purchase lists found."
+            }
+        ));
+    }
+    Ok(format!(
+        "<div class=\"table-wrap\"><table><thead><tr>
+         <th>ID</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th>
+         </tr></thead><tbody>{}</tbody></table></div>",
+        if pt { "Placa" } else { "Board" },
+        if pt { "Revisão" } else { "Revision" },
+        "Status",
+        if pt { "Criada em" } else { "Created" },
+        if pt { "Ações" } else { "Actions" },
+        rows_html
+    ))
+}
+
 fn bom_contents_table(
     connection: &rusqlite::Connection,
     board: Option<&str>,
@@ -2945,6 +3005,7 @@ async fn builds(
         query.revision.as_deref(),
     );
     let orders_table = build_orders_table(&connection, pt)?;
+    let purchase_lists_table = purchase_lists_table(&connection, pt)?;
     let bom_table = bom_contents_table(
         &connection,
         query.board.as_deref(),
@@ -3033,6 +3094,7 @@ async fn builds(
              </form><div class=\"toolbar\"><span>{}</span></div></section>
              <h2>{}</h2>{}
              <h2>{}</h2>{}
+             <h2>{}</h2>{}
              <section class=\"card workflow-summary\">
                <h2>{}</h2>
                <p>{}</p>
@@ -3086,6 +3148,8 @@ async fn builds(
             orders_table,
             if pt { "Conteúdo da BOM selecionada" } else { "Selected BOM contents" },
             bom_table,
+            if pt { "Listas de compras" } else { "Purchase lists" },
+            purchase_lists_table,
             if pt { "Fluxo operacional" } else { "Operational workflow" },
             if pt {
                 "O sistema reserva automaticamente quando o estoque atende a BOM. Caso contrário, cria uma lista de compras."
@@ -3157,12 +3221,15 @@ async fn build_prepare(
             },
         )?
     } else {
-        bom::create_purchase_list_for_quantity(
+        let order_message =
+            build::create_planned_order(&connection, &form.board, &form.revision, form.quantity)?;
+        let purchase_message = bom::create_purchase_list_for_quantity(
             &connection,
             &form.board,
             &form.revision,
             form.quantity,
-        )?
+        )?;
+        format!("{order_message}; {purchase_message}")
     };
     let _ = (state, message);
     Ok(Redirect::to("/builds").into_response())

@@ -161,6 +161,27 @@ pub(crate) fn plan(connection: &Connection, board: &str, revision: &str) -> Resu
     ))
 }
 
+pub(crate) fn create_planned_order(
+    connection: &Connection,
+    board: &str,
+    revision: &str,
+    quantity: f64,
+) -> Result<String> {
+    inventory::validate_quantity(quantity)?;
+    let revision_id = find_revision_id(connection, board, revision)?;
+    let order_id = connection
+        .query_row(
+            "INSERT INTO build_orders (revision_id, quantity_planned, status)
+             VALUES (?1, ?2, 'planned') RETURNING id",
+            params![revision_id, quantity],
+            |row| row.get::<_, i64>(0),
+        )
+        .map_err(operation_error)?;
+    Ok(format!(
+        "Created planned build order {order_id} for {quantity:.0} board(s)"
+    ))
+}
+
 pub(crate) fn available_quantity(
     connection: &Connection,
     board: &str,
@@ -559,8 +580,8 @@ mod tests {
     use rusqlite::Connection;
 
     use super::{
-        BuildConsumeInput, BuildReserveInput, apply_migration, cancel, consume, plan, report,
-        reserve,
+        BuildConsumeInput, BuildReserveInput, apply_migration, cancel, consume,
+        create_planned_order, plan, report, reserve,
     };
     use crate::{
         bom::{
@@ -601,7 +622,14 @@ mod tests {
             },
         )
         .expect("board should exist");
-        let path = std::env::temp_dir().join("partnest-build-test.csv");
+        let path = std::env::temp_dir().join(format!(
+            "partnest-build-test-{}-{}.csv",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock should be after epoch")
+                .as_nanos()
+        ));
         std::fs::write(&path, "Reference,Quantity,MPN\nU1,1,LM7805\n").expect("fixture");
         import_bom(
             &connection,
@@ -665,5 +693,22 @@ mod tests {
         cancel(&connection, 1).expect("cancel should work");
         let stock = crate::inventory::stock(&connection, None).expect("stock should work");
         assert!(stock.contains("\t2.000\t0.000\t2.000"));
+    }
+
+    #[test]
+    fn creates_planned_order_when_stock_is_insufficient() {
+        let connection = connection();
+        let message = create_planned_order(&connection, "controller", "A", 10.0)
+            .expect("planned order should be created");
+        assert!(message.contains("order 1"));
+        let row: (String, f64) = connection
+            .query_row(
+                "SELECT status, quantity_planned FROM build_orders WHERE id = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("planned order should be persisted");
+        assert_eq!(row.0, "planned");
+        assert_eq!(row.1, 10.0);
     }
 }
