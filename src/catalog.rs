@@ -1,3 +1,5 @@
+use std::fmt::Write as _;
+
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::{AppError, Result};
@@ -33,6 +35,19 @@ pub(crate) struct PartBundleInput {
     pub(crate) reference: Option<ReferenceBundle>,
     pub(crate) parameter: Option<ParameterBundle>,
     pub(crate) tag: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PartUpdateInput {
+    pub(crate) identifier: String,
+    pub(crate) company_part_number: String,
+    pub(crate) manufacturer: String,
+    pub(crate) manufacturer_part_number: String,
+    pub(crate) description: String,
+    pub(crate) category: Option<String>,
+    pub(crate) value: Option<String>,
+    pub(crate) unit: Option<String>,
+    pub(crate) currency: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -288,6 +303,62 @@ pub(crate) fn add_part_bundle(connection: &Connection, input: &PartBundleInput) 
     ))
 }
 
+pub(crate) fn update_part(connection: &Connection, input: &PartUpdateInput) -> Result<String> {
+    let transaction = connection
+        .unchecked_transaction()
+        .map_err(operation_error)?;
+    transaction
+        .execute(
+            "INSERT INTO manufacturers (name) VALUES (?1)
+             ON CONFLICT(name) DO NOTHING",
+            params![input.manufacturer],
+        )
+        .map_err(operation_error)?;
+    let manufacturer_id: i64 = transaction
+        .query_row(
+            "SELECT id FROM manufacturers WHERE name = ?1",
+            params![input.manufacturer],
+            |row| row.get(0),
+        )
+        .map_err(operation_error)?;
+    let updated = transaction
+        .execute(
+            "UPDATE parts
+             SET company_part_number = ?1,
+                 manufacturer_id = ?2,
+                 manufacturer_part_number = ?3,
+                 description = ?4,
+                 category = ?5,
+                 value = ?6,
+                 unit = ?7,
+                 currency = ?8,
+                 updated_at = CURRENT_TIMESTAMP
+             WHERE part_number = ?9
+                OR company_part_number = ?9
+                OR manufacturer_part_number = ?9",
+            params![
+                input.company_part_number,
+                manufacturer_id,
+                input.manufacturer_part_number,
+                input.description,
+                input.category,
+                input.value,
+                input.unit,
+                input.currency,
+                input.identifier
+            ],
+        )
+        .map_err(catalog_constraint_error)?;
+    if updated == 0 {
+        return Err(AppError::Operation(format!(
+            "part not found: {}",
+            input.identifier
+        )));
+    }
+    transaction.commit().map_err(operation_error)?;
+    Ok(format!("Updated part {}", input.identifier))
+}
+
 pub(crate) fn list_parts(connection: &Connection) -> Result<String> {
     let mut statement = connection
         .prepare(
@@ -323,6 +394,86 @@ pub(crate) fn list_parts(connection: &Connection) -> Result<String> {
     } else {
         Ok(output.trim_end().to_owned())
     }
+}
+
+pub(crate) fn show_part(connection: &Connection, identifier: &str) -> Result<String> {
+    let part_id: i64 = connection
+        .query_row(
+            "SELECT p.id
+             FROM parts p
+             WHERE p.part_number = ?1
+                OR p.company_part_number = ?1
+                OR p.manufacturer_part_number = ?1
+             LIMIT 1",
+            params![identifier],
+            |row| row.get(0),
+        )
+        .map_err(operation_error)?;
+    let mut output = connection
+        .query_row(
+            "SELECT p.part_number, p.company_part_number, m.name,
+                    p.manufacturer_part_number, p.description,
+                    COALESCE(p.category, ''), COALESCE(p.value, ''),
+                    COALESCE(p.unit, ''), p.currency
+             FROM parts p
+             JOIN manufacturers m ON m.id = p.manufacturer_id
+             WHERE p.id = ?1",
+            params![part_id],
+            |row| {
+                Ok(format!(
+                    "part_number={}\ncompany_part_number={}\nmanufacturer={}\nmanufacturer_part_number={}\ndescription={}\ncategory={}\nvalue={}\nunit={}\ncurrency={}",
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, String>(6)?,
+                    row.get::<_, String>(7)?,
+                    row.get::<_, String>(8)?
+                ))
+            },
+        )
+        .map_err(operation_error)?;
+
+    let mut append_rows = |title: &str, query: &str| -> Result<()> {
+        let mut statement = connection.prepare(query).map_err(operation_error)?;
+        let rows = statement
+            .query_map(params![part_id], |row| row.get::<_, String>(0))
+            .map_err(operation_error)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(operation_error)?;
+        let _ = write!(output, "\n\n{title}\n");
+        if rows.is_empty() {
+            output.push('-');
+        } else {
+            output.push_str(&rows.join("\n"));
+        }
+        Ok(())
+    };
+
+    append_rows(
+        "aliases",
+        "SELECT value || ' (' || kind || ')' FROM part_aliases
+         WHERE part_id = ?1 ORDER BY value",
+    )?;
+    append_rows(
+        "tags",
+        "SELECT tag FROM part_tags WHERE part_id = ?1 ORDER BY tag",
+    )?;
+    append_rows(
+        "parameters",
+        "SELECT name || '=' || value || COALESCE(' ' || unit, '')
+         FROM part_parameters WHERE part_id = ?1 ORDER BY name",
+    )?;
+    append_rows(
+        "references",
+        "SELECT title || ' [' || reference_type || ']'
+         FROM catalog_references cr
+         JOIN part_references pr ON pr.reference_id = cr.id
+         WHERE pr.part_id = ?1 ORDER BY title",
+    )?;
+    Ok(output)
 }
 
 pub(crate) fn search_parts(connection: &Connection, query: &SearchQuery) -> Result<String> {

@@ -18,13 +18,16 @@ use ratatui::{
     widgets::{Block, Borders, Paragraph, Tabs, Wrap},
 };
 
-use crate::{AppError, Language, Result, bom, catalog, database_path, inventory, open_database};
+use crate::{
+    AppError, Language, Result, bom, build, catalog, database_path, inventory, open_database,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Screen {
     Parts,
     Stock,
     Boards,
+    Builds,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,6 +60,10 @@ enum WizardKind {
     ReconcileStock,
     StockReport,
     BuildReport,
+    ShowPart,
+    BomContents,
+    ManualPurchase,
+    EditPart,
 }
 
 #[derive(Debug)]
@@ -113,7 +120,8 @@ impl Wizard {
                 WizardKind::CheckBom
                 | WizardKind::BomReport
                 | WizardKind::PlanBuild
-                | WizardKind::PurchaseList,
+                | WizardKind::PurchaseList
+                | WizardKind::BomContents,
             ) => {
                 if pt {
                     ["Placa", "Revisão"][self.step]
@@ -147,6 +155,51 @@ impl Wizard {
                     "ID da lista"
                 } else {
                     "List ID"
+                }
+            }
+            Some(WizardKind::ShowPart) => {
+                if pt {
+                    "Componente"
+                } else {
+                    "Part"
+                }
+            }
+            Some(WizardKind::EditPart) => [
+                if pt {
+                    "Componente atual"
+                } else {
+                    "Current part"
+                },
+                if pt {
+                    "Código interno"
+                } else {
+                    "Company part number"
+                },
+                if pt { "Fabricante" } else { "Manufacturer" },
+                "MPN",
+                if pt { "Descrição" } else { "Description" },
+                if pt {
+                    "Categoria (opcional)"
+                } else {
+                    "Category (optional)"
+                },
+                if pt {
+                    "Valor (opcional)"
+                } else {
+                    "Value (optional)"
+                },
+                if pt {
+                    "Unidade (opcional)"
+                } else {
+                    "Unit (optional)"
+                },
+                if pt { "Moeda" } else { "Currency" },
+            ][self.step],
+            Some(WizardKind::ManualPurchase) => {
+                if pt {
+                    ["Componente", "Quantidade", "Motivo (opcional)"][self.step]
+                } else {
+                    ["Part", "Quantity", "Reason (optional)"][self.step]
                 }
             }
             Some(WizardKind::AddSubstitute) => {
@@ -312,20 +365,24 @@ impl Wizard {
                 | WizardKind::PlanBuild
                 | WizardKind::ConsumeBuild
                 | WizardKind::PurchaseList
+                | WizardKind::BomContents
                 | WizardKind::CreateBoard
                 | WizardKind::AddTag,
             ) => 2,
             Some(WizardKind::PurchaseReceive | WizardKind::AddPart | WizardKind::AddReference) => 6,
+            Some(WizardKind::EditPart) => 9,
             Some(
                 WizardKind::AddSubstitute
                 | WizardKind::ReserveBuild
                 | WizardKind::ImportBom
                 | WizardKind::ImportBomXml
-                | WizardKind::AddAlias,
+                | WizardKind::AddAlias
+                | WizardKind::ManualPurchase,
             ) => 3,
             Some(WizardKind::AddParameter) => 5,
             Some(
                 WizardKind::PurchaseShow
+                | WizardKind::ShowPart
                 | WizardKind::Export
                 | WizardKind::Backup
                 | WizardKind::Restore
@@ -347,6 +404,7 @@ struct App {
     parts: String,
     stock: String,
     boards: String,
+    builds: String,
     status: String,
     command_line: Option<String>,
     wizard: Option<Wizard>,
@@ -376,6 +434,12 @@ impl App {
                 "Loading..."
             }
             .to_owned(),
+            builds: if matches!(language, Language::PortugueseBrazil) {
+                "Carregando..."
+            } else {
+                "Loading..."
+            }
+            .to_owned(),
             status: if matches!(language, Language::PortugueseBrazil) {
                 "Pressione p para componentes, s para estoque, b para placas, r para atualizar, q para sair."
             } else {
@@ -399,6 +463,24 @@ impl App {
         self.parts = catalog::list_parts(&connection)?;
         self.stock = inventory::stock(&connection, None)?;
         self.boards = bom::list_boards(&connection)?;
+        let build_report = build::report(&connection)?;
+        let purchase_lists = bom::list_purchase_lists(&connection)?;
+        self.builds = format!(
+            "{}\n\n{}\n{}",
+            if matches!(self.language, Language::PortugueseBrazil) {
+                "Montagens"
+            } else {
+                "Builds"
+            },
+            build_report,
+            if matches!(self.language, Language::PortugueseBrazil) {
+                "Listas de compras"
+            } else {
+                "Purchase lists"
+            },
+        );
+        self.builds.push('\n');
+        self.builds.push_str(&purchase_lists);
         if matches!(self.language, Language::PortugueseBrazil) {
             "Dados atualizados.".clone_into(&mut self.status);
         } else {
@@ -426,10 +508,10 @@ impl App {
             KeyCode::Char('a') => {
                 self.wizard = Some(Wizard::menu());
                 if matches!(self.language, Language::PortugueseBrazil) {
-                    "Ações: 1 receber, 2 retirar, 3 transferir, 4 BOM, 5 planejar, 6 reservar, 7 consumir, 8 perda, 9 componente, 0 placa, i importar, l compras, n receber compra, r referência, y alias, t parâmetro, g tag, e exportar, k backup, z restaurar, c cancelar montagem, h conferir saldos."
+                    "Ações: 1 receber, 2 retirar, 3 transferir, 4 BOM, 5 planejar, 6 reservar, 7 consumir, 8 perda, 9 componente, 0 placa, i importar, f conteúdo BOM, d detalhe, E editar, l compras, w compra manual, n receber compra, r referência, y alias, t parâmetro, g tag, e exportar, k backup, z restaurar, c cancelar montagem, h conferir saldos."
                         .clone_into(&mut self.status);
                 } else {
-                    "Actions: 1 receive, 2 issue, 3 move, 4 BOM, 5 plan, 6 reserve, 7 consume, 8 loss, 9 part, 0 board, i import, l purchase list, r reference, y alias, t parameter, g tag, e export, k backup, z restore, c cancel build."
+                    "Actions: 1 receive, 2 issue, 3 move, 4 BOM, 5 plan, 6 reserve, 7 consume, 8 loss, 9 part, 0 board, i import, f BOM contents, d part details, E edit, l purchase list, w manual purchase, n receive purchase, r reference, y alias, t parameter, g tag, e export, k backup, z restore, c cancel build."
                         .clone_into(&mut self.status);
                 }
                 false
@@ -459,6 +541,15 @@ impl App {
                     "Placas selecionadas.".clone_into(&mut self.status);
                 } else {
                     "Boards selected.".clone_into(&mut self.status);
+                }
+                false
+            }
+            KeyCode::Char('m') => {
+                self.screen = Screen::Builds;
+                if matches!(self.language, Language::PortugueseBrazil) {
+                    "Montagens selecionadas.".clone_into(&mut self.status);
+                } else {
+                    "Builds selected.".clone_into(&mut self.status);
                 }
                 false
             }
@@ -516,6 +607,10 @@ impl App {
                     'h' => Some(WizardKind::ReconcileStock),
                     'j' => Some(WizardKind::StockReport),
                     'm' => Some(WizardKind::BuildReport),
+                    'd' => Some(WizardKind::ShowPart),
+                    'f' => Some(WizardKind::BomContents),
+                    'w' => Some(WizardKind::ManualPurchase),
+                    'E' => Some(WizardKind::EditPart),
                     _ => None,
                 };
                 if let Some(kind) = kind {
@@ -682,12 +777,13 @@ fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
         Screen::Parts => 0,
         Screen::Stock => 1,
         Screen::Boards => 2,
+        Screen::Builds => 3,
     };
     let pt = matches!(app.language, Language::PortugueseBrazil);
     let tabs = Tabs::new(if pt {
-        ["Componentes", "Estoque", "Placas"]
+        ["Componentes", "Estoque", "Placas", "Montagens"]
     } else {
-        ["Parts", "Stock", "Boards"]
+        ["Parts", "Stock", "Boards", "Builds"]
     })
     .select(selected)
     .highlight_style(
@@ -712,6 +808,7 @@ fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
             Screen::Parts => app.parts.clone(),
             Screen::Stock => app.stock.clone(),
             Screen::Boards => app.boards.clone(),
+            Screen::Builds => app.builds.clone(),
         };
         let title = match app.screen {
             Screen::Parts => {
@@ -733,6 +830,13 @@ fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
                     "Placas e revisões de BOM"
                 } else {
                     "Boards and BOM revisions"
+                }
+            }
+            Screen::Builds => {
+                if pt {
+                    "Montagens e compras"
+                } else {
+                    "Builds and purchases"
                 }
             }
         };
@@ -798,7 +902,10 @@ fn wizard_display(wizard: &Wizard, language: Language) -> String {
                 0  Criar placa\n\
                 i  Importar BOM\n\
                 x  Importar BOM XML\n\
+                f  Ver conteúdo da BOM\n\
+                d  Ver detalhes do componente\n\
                 l  Gerar lista de compras\n\n\
+                w  Criar compra manual\n\n\
                 n  Receber compra\n\n\
                 v  Consultar lista de compras\n\n\
                 u  Adicionar substituto aprovado\n\n\
@@ -829,7 +936,10 @@ fn wizard_display(wizard: &Wizard, language: Language) -> String {
                 0  Create board\n\
                 i  Import BOM\n\
                 x  Import XML BOM\n\
+                f  Show BOM contents\n\
+                d  Show part details\n\
                 l  Generate purchase list\n\n\
+                w  Create manual purchase\n\n\
                 n  Receive purchase\n\n\
                 v  Show purchase list\n\n\
                 u  Add approved substitute\n\n\
@@ -967,6 +1077,34 @@ fn wizard_title(kind: WizardKind, language: Language) -> &'static str {
                 "Consultar lista de compras"
             } else {
                 "Show purchase list"
+            }
+        }
+        WizardKind::ShowPart => {
+            if pt {
+                "Detalhes do componente"
+            } else {
+                "Part details"
+            }
+        }
+        WizardKind::BomContents => {
+            if pt {
+                "Conteúdo da BOM"
+            } else {
+                "BOM contents"
+            }
+        }
+        WizardKind::ManualPurchase => {
+            if pt {
+                "Compra manual"
+            } else {
+                "Manual purchase"
+            }
+        }
+        WizardKind::EditPart => {
+            if pt {
+                "Editar componente"
+            } else {
+                "Edit part"
             }
         }
         WizardKind::PurchaseReceive => {
@@ -1243,6 +1381,60 @@ fn wizard_tokens(kind: WizardKind, values: &[String]) -> Vec<String> {
             "--list".to_owned(),
             values[0].clone(),
         ],
+        WizardKind::ShowPart => vec![
+            "part-show".to_owned(),
+            "--part".to_owned(),
+            values[0].clone(),
+        ],
+        WizardKind::BomContents => vec![
+            "bom".to_owned(),
+            "contents".to_owned(),
+            "--board".to_owned(),
+            values[0].clone(),
+            "--revision".to_owned(),
+            values[1].clone(),
+        ],
+        WizardKind::ManualPurchase => {
+            let mut tokens = vec![
+                "bom".to_owned(),
+                "purchase-manual".to_owned(),
+                "--part".to_owned(),
+                values[0].clone(),
+                "--quantity".to_owned(),
+                values[1].clone(),
+            ];
+            if !values[2].is_empty() {
+                tokens.extend(["--reason".to_owned(), values[2].clone()]);
+            }
+            tokens
+        }
+        WizardKind::EditPart => {
+            let mut tokens = vec![
+                "part-update".to_owned(),
+                "--part".to_owned(),
+                values[0].clone(),
+                "--company-part-number".to_owned(),
+                values[1].clone(),
+                "--manufacturer".to_owned(),
+                values[2].clone(),
+                "--manufacturer-part-number".to_owned(),
+                values[3].clone(),
+                "--description".to_owned(),
+                values[4].clone(),
+                "--currency".to_owned(),
+                values[8].clone(),
+            ];
+            for (option, value) in [
+                ("--category", &values[5]),
+                ("--value", &values[6]),
+                ("--unit", &values[7]),
+            ] {
+                if !value.is_empty() {
+                    tokens.extend([option.to_owned(), value.clone()]);
+                }
+            }
+            tokens
+        }
         WizardKind::AddSubstitute => {
             let mut tokens = vec![
                 "bom".to_owned(),

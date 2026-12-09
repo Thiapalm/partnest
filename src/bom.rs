@@ -260,6 +260,86 @@ pub(crate) fn list_boards(connection: &Connection) -> Result<String> {
         .map(|lines| lines.join("\n"))
 }
 
+pub(crate) fn contents(connection: &Connection, board: &str, revision: &str) -> Result<String> {
+    let revision_id = find_revision_id(connection, board, revision)?;
+    let mut statement = connection
+        .prepare(
+            "SELECT bl.reference, bl.identifier, COALESCE(bl.description, ''),
+                    bl.quantity, bl.dnp, bl.expected_loss
+             FROM bom_lines bl
+             WHERE bl.revision_id = ?1
+             ORDER BY bl.reference",
+        )
+        .map_err(operation_error)?;
+    let rows = statement
+        .query_map(params![revision_id], |row| {
+            Ok(format!(
+                "{}\t{}\t{}\tquantity={:.3}\tdnp={}\tloss={:.3}",
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, f64>(3)?,
+                row.get::<_, bool>(4)?,
+                row.get::<_, f64>(5)?
+            ))
+        })
+        .map_err(operation_error)?;
+    let mut output = format!("board={board}\trevision={revision}\n");
+    let mut count = 0;
+    for row in rows {
+        output.push_str(&row.map_err(operation_error)?);
+        output.push('\n');
+        count += 1;
+    }
+    if count == 0 {
+        return Err(AppError::Operation(format!(
+            "BOM has no lines: {board} {revision}"
+        )));
+    }
+    Ok(output.trim_end().to_owned())
+}
+
+pub(crate) fn list_purchase_lists(connection: &Connection) -> Result<String> {
+    let mut statement = connection
+        .prepare(
+            "SELECT pl.id, b.name, br.name, pl.status,
+                    COALESCE(pl.build_order_id, 0),
+                    COUNT(pu.id), COALESCE(SUM(pu.missing_quantity), 0),
+                    COALESCE(SUM(pu.received_quantity), 0)
+             FROM purchase_lists pl
+             JOIN board_revisions br ON br.id = pl.revision_id
+             JOIN boards b ON b.id = br.board_id
+             LEFT JOIN purchase_lines pu ON pu.purchase_list_id = pl.id
+             WHERE b.name <> '__manual_purchasing__'
+             GROUP BY pl.id, b.name, br.name, pl.status, pl.build_order_id
+             ORDER BY pl.id DESC",
+        )
+        .map_err(operation_error)?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok(format!(
+                "list={}\tboard={}\trevision={}\tstatus={}\tbuild={}\tlines={}\tmissing={:.3}\treceived={:.3}",
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, i64>(4)?,
+                row.get::<_, i64>(5)?,
+                row.get::<_, f64>(6)?,
+                row.get::<_, f64>(7)?
+            ))
+        })
+        .map_err(operation_error)?;
+    let output = rows
+        .map(|row| row.map_err(operation_error))
+        .collect::<Result<Vec<_>>>()?;
+    if output.is_empty() {
+        Ok("No purchase lists found".to_owned())
+    } else {
+        Ok(output.join("\n"))
+    }
+}
+
 pub(crate) fn import_bom(connection: &Connection, input: &BomImportInput) -> Result<String> {
     let board_id = find_board_id(connection, &input.board)?;
     let revision_id = ensure_revision(connection, board_id, &input.revision)?;

@@ -62,6 +62,8 @@ COMMANDS:
     add-part         Add a component to the catalog
     list-parts       List catalog components
     search           Search catalog components
+    part-show        Show component details and related records
+    part-update      Update component master data
     reference add    Add a document or web reference
     alias add        Add an alternate identifier
     parameter add    Add a technical parameter
@@ -81,7 +83,9 @@ COMMANDS:
     bom import-xml    Import a KiCad XML BOM
     bom check         Check BOM availability
     bom report        Show estimated BOM cost
+    bom contents      Show all BOM lines
     bom purchase-list Generate a purchase list
+    bom purchase-manual Create a manual purchase list
     bom purchase-show Show purchase list lines
     bom substitute-add Add an approved BOM substitute
     bom receive       Receive a purchase list line into stock
@@ -115,6 +119,8 @@ COMANDOS:
     add-part         Adiciona um componente ao catálogo
     list-parts       Lista os componentes do catálogo
     search           Pesquisa componentes do catálogo
+    part-show        Exibe detalhes e relacionamentos do componente
+    part-update      Atualiza os dados principais do componente
     reference add    Adiciona um documento ou referência web
     alias add        Adiciona um identificador alternativo
     parameter add    Adiciona um parâmetro técnico
@@ -134,7 +140,9 @@ COMANDOS:
     bom import-xml    Importa uma BOM XML do KiCad
     bom check         Verifica a disponibilidade da BOM
     bom report        Exibe o custo estimado da BOM
+    bom contents      Exibe todas as linhas da BOM
     bom purchase-list Gera uma lista de compras
+    bom purchase-manual Cria uma lista de compras manual
     bom purchase-show Exibe linhas da lista de compras
     bom substitute-add Adiciona um substituto aprovado à BOM
     bom receive       Recebe uma linha da lista de compras no estoque
@@ -207,6 +215,10 @@ enum Command {
     AddPart(catalog::PartInput),
     ListParts,
     Search(catalog::SearchQuery),
+    ShowPart {
+        identifier: String,
+    },
+    UpdatePart(catalog::PartUpdateInput),
     AddReference(catalog::ReferenceInput),
     AddAlias(catalog::AliasInput),
     AddParameter(catalog::ParameterInput),
@@ -241,6 +253,10 @@ enum Command {
         board: String,
         revision: String,
     },
+    BomContents {
+        board: String,
+        revision: String,
+    },
     BomReport {
         board: String,
         revision: String,
@@ -248,6 +264,11 @@ enum Command {
     PurchaseList {
         board: String,
         revision: String,
+    },
+    ManualPurchase {
+        part: String,
+        quantity: f64,
+        reason: Option<String>,
     },
     PurchaseReceive(bom::PurchaseReceiptInput),
     PurchaseShow {
@@ -303,8 +324,15 @@ where
         Command::CreateBoard(input) => run_data_command(&options, Command::CreateBoard(input)),
         Command::ImportBom(input) => run_data_command(&options, Command::ImportBom(input)),
         Command::ImportBomXml(input) => run_data_command(&options, Command::ImportBomXml(input)),
+        Command::ShowPart { identifier } => {
+            run_data_command(&options, Command::ShowPart { identifier })
+        }
+        Command::UpdatePart(input) => run_data_command(&options, Command::UpdatePart(input)),
         Command::CheckBom { board, revision } => {
             run_data_command(&options, Command::CheckBom { board, revision })
+        }
+        Command::BomContents { board, revision } => {
+            run_data_command(&options, Command::BomContents { board, revision })
         }
         Command::BomReport { board, revision } => {
             run_data_command(&options, Command::BomReport { board, revision })
@@ -312,6 +340,18 @@ where
         Command::PurchaseList { board, revision } => {
             run_data_command(&options, Command::PurchaseList { board, revision })
         }
+        Command::ManualPurchase {
+            part,
+            quantity,
+            reason,
+        } => run_data_command(
+            &options,
+            Command::ManualPurchase {
+                part,
+                quantity,
+                reason,
+            },
+        ),
         Command::PurchaseReceive(input) => {
             run_data_command(&options, Command::PurchaseReceive(input))
         }
@@ -422,6 +462,18 @@ where
             }
             "search" => {
                 command = Some(Command::Search(parse_search_query(
+                    &arguments[index + 1..],
+                )?));
+                break;
+            }
+            "part-show" => {
+                command = Some(Command::ShowPart {
+                    identifier: parse_single_identifier(&arguments[index + 1..], "--part")?,
+                });
+                break;
+            }
+            "part-update" => {
+                command = Some(Command::UpdatePart(parse_part_update(
                     &arguments[index + 1..],
                 )?));
                 break;
@@ -791,6 +843,73 @@ fn parse_tag_command(arguments: &[String]) -> Result<(Command, usize)> {
     ))
 }
 
+fn parse_part_update(arguments: &[String]) -> Result<catalog::PartUpdateInput> {
+    let mut identifier = None;
+    let mut company_part_number = None;
+    let mut manufacturer = None;
+    let mut manufacturer_part_number = None;
+    let mut description = None;
+    let mut category = None;
+    let mut value = None;
+    let mut unit = None;
+    let mut currency = "BRL".to_owned();
+    parse_pairs(arguments, |option, option_value| match option {
+        "--part" | "--identifier" => {
+            identifier = Some(option_value);
+            Ok(())
+        }
+        "--company-part-number" => {
+            company_part_number = Some(option_value);
+            Ok(())
+        }
+        "--manufacturer" => {
+            manufacturer = Some(option_value);
+            Ok(())
+        }
+        "--manufacturer-part-number" => {
+            manufacturer_part_number = Some(option_value);
+            Ok(())
+        }
+        "--description" => {
+            description = Some(option_value);
+            Ok(())
+        }
+        "--category" => {
+            category = Some(option_value);
+            Ok(())
+        }
+        "--value" => {
+            value = Some(option_value);
+            Ok(())
+        }
+        "--unit" => {
+            unit = Some(option_value);
+            Ok(())
+        }
+        "--currency" => {
+            currency = option_value;
+            Ok(())
+        }
+        _ => Err(AppError::InvalidArguments(format!(
+            "error: unexpected part-update option '{option}'"
+        ))),
+    })?;
+    Ok(catalog::PartUpdateInput {
+        identifier: required_value(identifier, "--part")?,
+        company_part_number: required_value(company_part_number, "--company-part-number")?,
+        manufacturer: required_value(manufacturer, "--manufacturer")?,
+        manufacturer_part_number: required_value(
+            manufacturer_part_number,
+            "--manufacturer-part-number",
+        )?,
+        description: required_value(description, "--description")?,
+        category,
+        value,
+        unit,
+        currency,
+    })
+}
+
 fn parse_stock_in(arguments: &[String]) -> Result<inventory::StockInInput> {
     let mut part_identifier = None;
     let mut quantity = None;
@@ -1035,7 +1154,7 @@ fn parse_bom_command(arguments: &[String]) -> Result<(Command, usize)> {
                 arguments.len(),
             ))
         }
-        "check" | "report" | "purchase-list" => {
+        "check" | "contents" | "report" | "purchase-list" => {
             let mut board = None;
             let mut revision = None;
             parse_pairs(&arguments[1..], |option, value| match option {
@@ -1055,12 +1174,44 @@ fn parse_bom_command(arguments: &[String]) -> Result<(Command, usize)> {
             let revision = required_value(revision, "--revision")?;
             let command = if subcommand == "check" {
                 Command::CheckBom { board, revision }
+            } else if subcommand == "contents" {
+                Command::BomContents { board, revision }
             } else if subcommand == "report" {
                 Command::BomReport { board, revision }
             } else {
                 Command::PurchaseList { board, revision }
             };
             Ok((command, arguments.len()))
+        }
+        "purchase-manual" => {
+            let mut part = None;
+            let mut quantity = None;
+            let mut reason = None;
+            parse_pairs(&arguments[1..], |option, value| match option {
+                "--part" | "--mpn" => {
+                    part = Some(value);
+                    Ok(())
+                }
+                "--quantity" => {
+                    quantity = Some(parse_number(&value, option)?);
+                    Ok(())
+                }
+                "--reason" => {
+                    reason = Some(value);
+                    Ok(())
+                }
+                _ => Err(AppError::InvalidArguments(format!(
+                    "error: unexpected bom purchase-manual option '{option}'"
+                ))),
+            })?;
+            Ok((
+                Command::ManualPurchase {
+                    part: required_value(part, "--part")?,
+                    quantity: required_value(quantity, "--quantity")?,
+                    reason,
+                },
+                arguments.len(),
+            ))
         }
         "receive" => {
             let mut list_id = None;
@@ -1412,6 +1563,8 @@ fn run_data_command(options: &Options, command: Command) -> Result<String> {
         Command::AddPart(input) => catalog::add_part(&connection, &input),
         Command::ListParts => catalog::list_parts(&connection),
         Command::Search(query) => catalog::search_parts(&connection, &query),
+        Command::ShowPart { identifier } => catalog::show_part(&connection, &identifier),
+        Command::UpdatePart(input) => catalog::update_part(&connection, &input),
         Command::AddReference(input) => catalog::add_reference(&connection, &input),
         Command::AddAlias(input) => catalog::add_alias(&connection, &input),
         Command::AddParameter(input) => catalog::add_parameter(&connection, &input),
@@ -1432,10 +1585,16 @@ fn run_data_command(options: &Options, command: Command) -> Result<String> {
         Command::ImportBom(input) => bom::import_bom(&connection, &input),
         Command::ImportBomXml(input) => bom::import_bom_xml(&connection, &input),
         Command::CheckBom { board, revision } => bom::check_bom(&connection, &board, &revision),
+        Command::BomContents { board, revision } => bom::contents(&connection, &board, &revision),
         Command::BomReport { board, revision } => bom::report(&connection, &board, &revision),
         Command::PurchaseList { board, revision } => {
             bom::create_purchase_list(&connection, &board, &revision)
         }
+        Command::ManualPurchase {
+            part,
+            quantity,
+            reason,
+        } => bom::create_manual_purchase_list(&connection, &part, quantity, reason.as_deref()),
         Command::PurchaseReceive(input) => bom::receive_purchase(&connection, &input),
         Command::PurchaseShow { list_id } => bom::show_purchase_list(&connection, list_id),
         Command::AddSubstitute(input) => bom::add_substitute(&connection, &input),
