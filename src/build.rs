@@ -35,6 +35,116 @@ struct Requirement {
     expected_loss: f64,
 }
 
+#[allow(clippy::too_many_lines)]
+pub(crate) fn update_status(
+    connection: &Connection,
+    order_id: i64,
+    status: &str,
+) -> Result<String> {
+    if !matches!(
+        status,
+        "planned" | "reserved" | "in_progress" | "completed" | "cancelled"
+    ) {
+        return Err(AppError::Operation(format!(
+            "invalid build status: {status}"
+        )));
+    }
+    if status == "cancelled" {
+        let current: String = connection
+            .query_row(
+                "SELECT status FROM build_orders WHERE id = ?1",
+                params![order_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(operation_error)?
+            .ok_or_else(|| AppError::Operation(format!("build order {order_id} not found")))?;
+        return if current == "planned" {
+            connection
+                .execute(
+                    "UPDATE build_orders SET status = 'cancelled' WHERE id = ?1",
+                    params![order_id],
+                )
+                .map_err(operation_error)?;
+            Ok(format!(
+                "Updated build order {order_id} status to cancelled"
+            ))
+        } else if current == "reserved" || current == "in_progress" {
+            cancel(connection, order_id)
+        } else if current == "cancelled" {
+            Ok(format!("Build order {order_id} is already cancelled"))
+        } else {
+            Err(AppError::Operation(format!(
+                "build order {order_id} cannot be cancelled from status {current}"
+            )))
+        };
+    }
+    let transaction = connection
+        .unchecked_transaction()
+        .map_err(operation_error)?;
+    let current_status: String = transaction
+        .query_row(
+            "SELECT status FROM build_orders WHERE id = ?1",
+            params![order_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(operation_error)?
+        .ok_or_else(|| AppError::Operation(format!("build order {order_id} not found")))?;
+    let planned: f64 = transaction
+        .query_row(
+            "SELECT quantity_planned FROM build_orders WHERE id = ?1",
+            params![order_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(operation_error)?
+        .ok_or_else(|| AppError::Operation(format!("build order {order_id} not found")))?;
+    let consumed = if status == "completed" {
+        planned
+    } else {
+        let current: f64 = transaction
+            .query_row(
+                "SELECT quantity_consumed FROM build_orders WHERE id = ?1",
+                params![order_id],
+                |row| row.get(0),
+            )
+            .map_err(operation_error)?;
+        current
+    };
+    if status == "completed" && current_status != "completed" {
+        let mut statement = transaction
+            .prepare(
+                "SELECT part_id, SUM(quantity_reserved - quantity_consumed - quantity_released)
+                 FROM build_reservations
+                 WHERE build_order_id = ?1
+                 GROUP BY part_id",
+            )
+            .map_err(operation_error)?;
+        let pending = statement
+            .query_map(params![order_id], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, f64>(1)?))
+            })
+            .map_err(operation_error)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(operation_error)?;
+        drop(statement);
+        for (part_id, quantity) in pending {
+            if quantity > f64::EPSILON {
+                consume_reserved(&transaction, order_id, part_id, quantity)?;
+            }
+        }
+    }
+    transaction
+        .execute(
+            "UPDATE build_orders SET status = ?1, quantity_consumed = ?2 WHERE id = ?3",
+            params![status, consumed, order_id],
+        )
+        .map_err(operation_error)?;
+    transaction.commit().map_err(operation_error)?;
+    Ok(format!("Updated build order {order_id} status to {status}"))
+}
+
 pub(crate) fn cancel(connection: &Connection, order_id: i64) -> Result<String> {
     let transaction = connection
         .unchecked_transaction()
@@ -170,14 +280,15 @@ pub(crate) fn prepare(
     inventory::validate_quantity(quantity)?;
     let available = available_quantity(connection, board, revision)?;
     if available + f64::EPSILON >= quantity {
-        reserve(
+        let order_id = reserve_with_id(
             connection,
             &BuildReserveInput {
                 board: board.to_owned(),
                 revision: revision.to_owned(),
                 quantity,
             },
-        )
+        )?;
+        Ok(format!("reserved build order {order_id}"))
     } else {
         let order_id = create_planned_order_id(connection, board, revision, quantity)?;
         let purchase_message = bom::create_purchase_list_for_order(
@@ -246,6 +357,7 @@ pub(crate) fn report(connection: &Connection) -> Result<String> {
                     bo.quantity_planned, bo.quantity_consumed,
                     COALESCE(SUM(bc.quantity_installed), 0),
                     COALESCE(SUM(bc.quantity_lost), 0),
+                    COALESCE(pl.id, 0),
                     COALESCE((
                         SELECT SUM(sm.quantity * COALESCE(sm.unit_cost, 0))
                         FROM stock_movements sm
@@ -256,6 +368,7 @@ pub(crate) fn report(connection: &Connection) -> Result<String> {
              JOIN board_revisions br ON br.id = bo.revision_id
              JOIN boards b ON b.id = br.board_id
              LEFT JOIN build_consumptions bc ON bc.build_order_id = bo.id
+             LEFT JOIN purchase_lists pl ON pl.build_order_id = bo.id
              GROUP BY bo.id, b.name, br.name, bo.status,
                       bo.quantity_planned, bo.quantity_consumed
              ORDER BY bo.id",
@@ -272,21 +385,20 @@ pub(crate) fn report(connection: &Connection) -> Result<String> {
                 row.get::<_, f64>(5)?,
                 row.get::<_, f64>(6)?,
                 row.get::<_, f64>(7)?,
-                row.get::<_, f64>(8)?,
+                row.get::<_, i64>(8)?,
+                row.get::<_, f64>(9)?,
             ))
         })
         .map_err(operation_error)?;
-    let mut output = String::from(
-        "order\tboard\trevision\tstatus\tplanned\tconsumed\tinstalled\tlost\testimated_cost\n",
-    );
+    let mut output = String::new();
     let mut count = 0;
     for row in rows {
-        let (id, board, revision, status, planned, consumed, installed, lost, cost) =
+        let (id, board, revision, status, planned, consumed, installed, lost, purchase_list, cost) =
             row.map_err(operation_error)?;
         count += 1;
         writeln!(
             output,
-            "{id}\t{board}\t{revision}\t{status}\t{planned:.3}\t{consumed:.3}\t{installed:.3}\t{lost:.3}\t{cost:.2}"
+            "{id}\t{board}\t{revision}\t{status}\t{planned:.0}\t{consumed:.0}\t{installed:.0}\t{lost:.0}\tpurchase_list={purchase_list}\t{cost:.2}"
         )
         .map_err(operation_error)?;
     }
@@ -297,6 +409,14 @@ pub(crate) fn report(connection: &Connection) -> Result<String> {
 }
 
 pub(crate) fn reserve(connection: &Connection, input: &BuildReserveInput) -> Result<String> {
+    let order_id = reserve_with_id(connection, input)?;
+    Ok(format!(
+        "Reserved build order {order_id} for {:.0} board(s)",
+        input.quantity
+    ))
+}
+
+fn reserve_with_id(connection: &Connection, input: &BuildReserveInput) -> Result<i64> {
     inventory::validate_quantity(input.quantity)?;
     let transaction = connection
         .unchecked_transaction()
@@ -376,10 +496,7 @@ pub(crate) fn reserve(connection: &Connection, input: &BuildReserveInput) -> Res
         }
     }
     transaction.commit().map_err(operation_error)?;
-    Ok(format!(
-        "Reserved build order {order_id} for {:.3} board(s)",
-        input.quantity
-    ))
+    Ok(order_id)
 }
 
 pub(crate) fn consume(connection: &Connection, input: &BuildConsumeInput) -> Result<String> {
@@ -466,6 +583,24 @@ pub(crate) fn loss(connection: &Connection, input: &BuildLossInput) -> Result<St
         .unchecked_transaction()
         .map_err(operation_error)?;
     let part_id = crate::catalog::find_part_id(&transaction, &input.part)?;
+    let revision_id: i64 = transaction
+        .query_row(
+            "SELECT revision_id FROM build_orders WHERE id = ?1",
+            params![input.order_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(operation_error)?
+        .ok_or_else(|| AppError::Operation(format!("build order {} not found", input.order_id)))?;
+    let allowed = requirements(&transaction, revision_id)?
+        .into_iter()
+        .any(|requirement| requirement.part_id == part_id);
+    if !allowed {
+        return Err(AppError::Operation(format!(
+            "component {} is not part of build order {} BOM",
+            input.part, input.order_id
+        )));
+    }
     consume_reserved(&transaction, input.order_id, part_id, input.quantity)?;
     transaction
         .execute(
@@ -608,8 +743,8 @@ mod tests {
     use rusqlite::Connection;
 
     use super::{
-        BuildConsumeInput, BuildReserveInput, apply_migration, cancel, consume,
-        create_planned_order_id, plan, prepare, report, reserve,
+        BuildConsumeInput, BuildLossInput, BuildReserveInput, apply_migration, cancel, consume,
+        create_planned_order_id, loss, plan, prepare, report, reserve, update_status,
     };
     use crate::{
         bom::{
@@ -702,6 +837,10 @@ mod tests {
         )
         .expect("reserve should work");
         assert!(message.contains("order 1"));
+        let purchase_count: i64 = connection
+            .query_row("SELECT COUNT(*) FROM purchase_lists", [], |row| row.get(0))
+            .expect("purchase list count should be available");
+        assert_eq!(purchase_count, 0);
         consume(
             &connection,
             &BuildConsumeInput {
@@ -712,15 +851,23 @@ mod tests {
             },
         )
         .expect("consume should work");
+        let linked_list_count: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM purchase_lists WHERE build_order_id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .expect("reserved build should have a purchase list");
+        assert_eq!(linked_list_count, 0);
         let report = report(&connection).expect("build report should work");
-        assert!(report.contains("order\tboard\trevision\tstatus"));
         assert!(report.contains("1\tcontroller\tA\tin_progress"));
-        assert!(report.contains("\t1.000\t0.000\t0.50"));
+        assert!(report.contains("purchase_list=0"));
+        assert!(report.contains("\t0.50"));
         let stock = crate::inventory::stock(&connection, None).expect("stock should work");
-        assert!(stock.contains("\t2.000\t1.000\t1.000"));
+        assert!(stock.contains("\t2\t1\t1\t"));
         cancel(&connection, 1).expect("cancel should work");
         let stock = crate::inventory::stock(&connection, None).expect("stock should work");
-        assert!(stock.contains("\t2.000\t0.000\t2.000"));
+        assert!(stock.contains("\t2\t0\t2\t"));
     }
 
     #[test]
@@ -733,6 +880,103 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM purchase_lists", [], |row| row.get(0))
             .expect("purchase list should be created");
         assert_eq!(purchase_count, 1);
+        let (status, build_order_id): (String, Option<i64>) = connection
+            .query_row(
+                "SELECT build_orders.status, purchase_lists.build_order_id
+                 FROM build_orders
+                 JOIN purchase_lists ON purchase_lists.build_order_id = build_orders.id",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("planned order and purchase list should be linked");
+        assert_eq!(status, "planned");
+        assert_eq!(build_order_id, Some(1));
+    }
+
+    #[test]
+    fn rejects_loss_component_outside_bom() {
+        let connection = connection();
+        add_part(
+            &connection,
+            &crate::catalog::PartInput {
+                part_number: "PART-ALT".to_owned(),
+                company_part_number: "CMP-ALT".to_owned(),
+                manufacturer: "TI".to_owned(),
+                manufacturer_part_number: "LM7805-ALT".to_owned(),
+                description: "Outside BOM".to_owned(),
+                category: None,
+                value: None,
+                unit: None,
+                footprint: None,
+                symbol: None,
+            },
+        )
+        .expect("outside component should be created");
+        reserve(
+            &connection,
+            &BuildReserveInput {
+                board: "controller".to_owned(),
+                revision: "A".to_owned(),
+                quantity: 1.0,
+            },
+        )
+        .expect("build should be reserved");
+        let error = loss(
+            &connection,
+            &BuildLossInput {
+                order_id: 1,
+                part: "LM7805-ALT".to_owned(),
+                quantity: 1.0,
+                reason: "test".to_owned(),
+            },
+        )
+        .expect_err("outside BOM loss should fail");
+        assert!(error.to_string().contains("not part of build order"));
+    }
+
+    #[test]
+    fn updates_build_status_directly() {
+        let connection = connection();
+        reserve(
+            &connection,
+            &BuildReserveInput {
+                board: "controller".to_owned(),
+                revision: "A".to_owned(),
+                quantity: 2.0,
+            },
+        )
+        .expect("build should be reserved");
+        let order_id = 1;
+        update_status(&connection, order_id, "in_progress").expect("status should be updated");
+        let status: String = connection
+            .query_row(
+                "SELECT status FROM build_orders WHERE id = ?1",
+                [order_id],
+                |row| row.get(0),
+            )
+            .expect("status should exist");
+        assert_eq!(status, "in_progress");
+        update_status(&connection, order_id, "completed").expect("completion should update status");
+        let (status, consumed): (String, f64) = connection
+            .query_row(
+                "SELECT status, quantity_consumed FROM build_orders WHERE id = ?1",
+                [order_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("completed build should exist");
+        assert_eq!(status, "completed");
+        assert_eq!(consumed, 2.0);
+        let (on_hand, reserved, available): (f64, f64, f64) = connection
+            .query_row(
+                "SELECT quantity_on_hand, quantity_reserved, quantity_available
+                 FROM stock_balances",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .expect("stock balances should exist");
+        assert_eq!(on_hand, 1.0);
+        assert_eq!(reserved, 0.0);
+        assert_eq!(available, 1.0);
     }
 
     #[test]

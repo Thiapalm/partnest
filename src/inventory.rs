@@ -252,7 +252,7 @@ pub(crate) fn stock(connection: &Connection, search: Option<&str>) -> Result<Str
     let rows = statement
         .query_map(params![pattern], |row| {
             Ok(format!(
-                "{}\t{}\t{:.3}\t{:.3}\t{:.3}\t{}\t{}",
+                "{}\t{}\t{:.0}\t{:.0}\t{:.0}\t{}\t{}",
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
                 row.get::<_, f64>(2)?,
@@ -266,8 +266,10 @@ pub(crate) fn stock(connection: &Connection, search: Option<&str>) -> Result<Str
 
     let mut output = String::new();
     for row in rows {
+        if !output.is_empty() {
+            output.push('\n');
+        }
         output.push_str(&row.map_err(operation_error)?);
-        output.push('\n');
     }
     if output.is_empty() {
         Ok("No stock found".to_owned())
@@ -322,7 +324,7 @@ pub(crate) fn report(connection: &Connection) -> Result<String> {
         total_value += value;
         writeln!(
             output,
-            "{part}\t{on_hand:.3}\t{reserved:.3}\t{available:.3}\t{value:.2}"
+            "{part}\t{on_hand:.0}\t{reserved:.0}\t{available:.0}\t{value:.2}"
         )
         .map_err(operation_error)?;
     }
@@ -331,7 +333,7 @@ pub(crate) fn report(connection: &Connection) -> Result<String> {
     }
     writeln!(
         output,
-        "TOTAL\t{total_on_hand:.3}\t{total_reserved:.3}\t{total_available:.3}\t{total_value:.2}"
+        "TOTAL\t{total_on_hand:.0}\t{total_reserved:.0}\t{total_available:.0}\t{total_value:.2}"
     )
     .map_err(operation_error)?;
     Ok(output.trim_end().to_owned())
@@ -354,7 +356,7 @@ pub(crate) fn history(connection: &Connection, part_identifier: &str) -> Result<
     let rows = statement
         .query_map(params![part_id], |row| {
             Ok(format!(
-                "{}\t{:.3}\t{}\t{}\t{}\t{}",
+                "movement={}\nquantity={:.0}\nsource={}\ndestination={}\nreason={}\ncreated_at={}",
                 row.get::<_, String>(0)?,
                 row.get::<_, f64>(1)?,
                 row.get::<_, String>(2)?,
@@ -374,6 +376,81 @@ pub(crate) fn history(connection: &Connection, part_identifier: &str) -> Result<
         Ok("No stock movements found".to_owned())
     } else {
         Ok(output.trim_end().to_owned())
+    }
+}
+
+pub(crate) fn movement_feed(connection: &Connection) -> Result<String> {
+    let mut statement = connection
+        .prepare(
+            "SELECT event_id, event_type, component, quantity, source, destination,
+                    status, created_at, purchase_list_id
+             FROM (
+                 SELECT 'movement:' || sm.id AS event_id,
+                        CASE
+                            WHEN sm.source LIKE 'purchase-list:%' THEN 'receipt'
+                            ELSE sm.movement_type
+                        END AS event_type,
+                        p.part_number AS component,
+                        sm.quantity,
+                        COALESCE(source.name, '-') AS source,
+                        COALESCE(destination.name, '-') AS destination,
+                        '-' AS status,
+                        sm.created_at,
+                        CASE
+                            WHEN sm.source LIKE 'purchase-list:%'
+                            THEN CAST(substr(sm.source, 15) AS INTEGER)
+                            ELSE NULL
+                        END AS purchase_list_id
+                 FROM stock_movements sm
+                 JOIN parts p ON p.id = sm.part_id
+                 LEFT JOIN locations source ON source.id = sm.source_location_id
+                 LEFT JOIN locations destination ON destination.id = sm.destination_location_id
+                 UNION ALL
+                 SELECT 'purchase:' || pl.id AS event_id,
+                        'purchase' AS event_type,
+                        b.name || '/' || br.name AS component,
+                        COALESCE(SUM(pu.missing_quantity), 0) AS quantity,
+                        '-' AS source,
+                        '-' AS destination,
+                        CASE pl.status
+                            WHEN 'executed' THEN 'executed'
+                            ELSE 'waiting'
+                        END AS status,
+                        pl.created_at,
+                        pl.id AS purchase_list_id
+                 FROM purchase_lists pl
+                 JOIN board_revisions br ON br.id = pl.revision_id
+                 JOIN boards b ON b.id = br.board_id
+                 LEFT JOIN purchase_lines pu ON pu.purchase_list_id = pl.id
+                 GROUP BY pl.id, b.name, br.name, pl.status, pl.created_at
+             )
+             ORDER BY created_at DESC, event_id DESC",
+        )
+        .map_err(operation_error)?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok(format!(
+                "{}\t{}\t{}\t{:.0}\t{}\t{}\t{}\t{}\t{}",
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, f64>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, String>(6)?,
+                row.get::<_, String>(7)?,
+                row.get::<_, Option<i64>>(8)?
+                    .map_or_else(|| "-".to_owned(), |id| id.to_string()),
+            ))
+        })
+        .map_err(operation_error)?;
+    let output = rows
+        .map(|row| row.map_err(operation_error))
+        .collect::<Result<Vec<_>>>()?;
+    if output.is_empty() {
+        Ok("No movements found".to_owned())
+    } else {
+        Ok(output.join("\n"))
     }
 }
 
@@ -412,8 +489,8 @@ pub(crate) fn reconcile(connection: &Connection) -> Result<String> {
             || (available - (on_hand - reserved)).abs() > f64::EPSILON
         {
             discrepancies.push(format!(
-                "{part}\t{location}\tbalance_on_hand={on_hand:.3}\tlot_total={lot_total:.3}\
-                 \treserved={reserved:.3}\tavailable={available:.3}"
+                "{part}\t{location}\tbalance_on_hand={on_hand:.0}\tlot_total={lot_total:.0}\
+                 \treserved={reserved:.0}\tavailable={available:.0}"
             ));
         }
     }
@@ -693,7 +770,9 @@ mod tests {
         .expect("stock should be issued");
 
         let result = stock(&connection, Some("PART-0001")).expect("stock should be listed");
-        assert!(result.contains("7.000"));
+        assert!(result.contains('7'));
+        assert!(!result.contains("7.000"));
+        assert!(!result.contains("\n\n"));
         let issue_cost: f64 = connection
             .query_row(
                 "SELECT unit_cost FROM stock_movements WHERE movement_type = 'issue'",
@@ -705,7 +784,7 @@ mod tests {
         assert!(
             history(&connection, "PART-0001")
                 .expect("history should be listed")
-                .contains("issue")
+                .contains("movement=issue")
         );
     }
 
@@ -726,8 +805,8 @@ mod tests {
         .expect("stock should be received");
         let result = report(&connection).expect("stock report should be generated");
         assert!(result.contains("part\ton_hand\treserved\tavailable\tvalue"));
-        assert!(result.contains("PART-0001\t10.000\t0.000\t10.000\t2.50"));
-        assert!(result.contains("TOTAL\t10.000\t0.000\t10.000\t2.50"));
+        assert!(result.contains("PART-0001\t10\t0\t10\t2.50"));
+        assert!(result.contains("TOTAL\t10\t0\t10\t2.50"));
     }
 
     #[test]
@@ -760,7 +839,7 @@ mod tests {
         assert!(
             stock(&connection, None)
                 .expect("stock should be listed")
-                .contains("2.000")
+                .contains('2')
         );
     }
 
@@ -791,8 +870,8 @@ mod tests {
         .expect("stock should be transferred");
 
         let result = stock(&connection, None).expect("stock should be listed");
-        assert!(result.contains("Drawer A1\t3.000"));
-        assert!(result.contains("Bench\t2.000"));
+        assert!(result.contains("Drawer A1\t3"));
+        assert!(result.contains("Bench\t2"));
     }
 
     #[test]

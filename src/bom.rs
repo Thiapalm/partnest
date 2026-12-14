@@ -132,7 +132,7 @@ pub(crate) fn apply_migration(connection: &Connection) -> Result<()> {
                 id INTEGER PRIMARY KEY,
                 revision_id INTEGER NOT NULL REFERENCES board_revisions(id),
                 build_order_id INTEGER,
-                status TEXT NOT NULL DEFAULT 'open',
+                status TEXT NOT NULL DEFAULT 'waiting',
                 created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
             );
 
@@ -187,6 +187,32 @@ pub(crate) fn apply_purchase_build_link_migration(connection: &Connection) -> Re
 }
 
 pub(crate) fn apply_purchase_receiving_migration(connection: &Connection) -> Result<()> {
+    let has_status: bool = connection
+        .query_row(
+            "SELECT EXISTS(
+               SELECT 1 FROM pragma_table_info('purchase_lists')
+               WHERE name = 'status'
+             )",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(operation_error)?;
+    if has_status {
+        connection
+            .execute(
+                "UPDATE purchase_lists SET status = 'executed'
+                 WHERE status IN ('received', 'executed')",
+                [],
+            )
+            .map_err(operation_error)?;
+        connection
+            .execute(
+                "UPDATE purchase_lists SET status = 'waiting'
+                 WHERE status IN ('open', 'partial', 'waiting')",
+                [],
+            )
+            .map_err(operation_error)?;
+    }
     let has_received_quantity = connection
         .query_row(
             "SELECT EXISTS(
@@ -277,7 +303,7 @@ pub(crate) fn contents(connection: &Connection, board: &str, revision: &str) -> 
     let rows = statement
         .query_map(params![revision_id], |row| {
             Ok(format!(
-                "{}\t{}\t{}\tquantity={:.3}\tdnp={}\tloss={:.3}",
+                "{}\t{}\t{}\t{:.0}\t{}\t{:.0}",
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
                 row.get::<_, String>(2)?,
@@ -287,7 +313,7 @@ pub(crate) fn contents(connection: &Connection, board: &str, revision: &str) -> 
             ))
         })
         .map_err(operation_error)?;
-    let mut output = format!("board={board}\trevision={revision}\n");
+    let mut output = format!("board={board}\nrevision={revision}\n\nbom lines\n");
     let mut count = 0;
     for row in rows {
         output.push_str(&row.map_err(operation_error)?);
@@ -300,47 +326,6 @@ pub(crate) fn contents(connection: &Connection, board: &str, revision: &str) -> 
         )));
     }
     Ok(output.trim_end().to_owned())
-}
-
-pub(crate) fn list_purchase_lists(connection: &Connection) -> Result<String> {
-    let mut statement = connection
-        .prepare(
-            "SELECT pl.id, b.name, br.name, pl.status,
-                    COALESCE(pl.build_order_id, 0),
-                    COUNT(pu.id), COALESCE(SUM(pu.missing_quantity), 0),
-                    COALESCE(SUM(pu.received_quantity), 0)
-             FROM purchase_lists pl
-             JOIN board_revisions br ON br.id = pl.revision_id
-             JOIN boards b ON b.id = br.board_id
-             LEFT JOIN purchase_lines pu ON pu.purchase_list_id = pl.id
-             WHERE b.name <> '__manual_purchasing__'
-             GROUP BY pl.id, b.name, br.name, pl.status, pl.build_order_id
-             ORDER BY pl.id DESC",
-        )
-        .map_err(operation_error)?;
-    let rows = statement
-        .query_map([], |row| {
-            Ok(format!(
-                "list={}\tboard={}\trevision={}\tstatus={}\tbuild={}\tlines={}\tmissing={:.3}\treceived={:.3}",
-                row.get::<_, i64>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
-                row.get::<_, i64>(4)?,
-                row.get::<_, i64>(5)?,
-                row.get::<_, f64>(6)?,
-                row.get::<_, f64>(7)?
-            ))
-        })
-        .map_err(operation_error)?;
-    let output = rows
-        .map(|row| row.map_err(operation_error))
-        .collect::<Result<Vec<_>>>()?;
-    if output.is_empty() {
-        Ok("No purchase lists found".to_owned())
-    } else {
-        Ok(output.join("\n"))
-    }
 }
 
 pub(crate) fn import_bom(connection: &Connection, input: &BomImportInput) -> Result<String> {
@@ -616,7 +601,7 @@ pub(crate) fn report(connection: &Connection, board: &str, revision: &str) -> Re
         let cost = required * unit_cost;
         count += 1;
         total_cost += cost;
-        writeln!(output, "{identifier}\t{required:.3}\t{cost:.2}").map_err(operation_error)?;
+        writeln!(output, "{identifier}\t{required:.0}\t{cost:.2}").map_err(operation_error)?;
     }
     if count == 0 {
         return Err(AppError::Operation(format!(
@@ -654,13 +639,22 @@ pub(crate) fn create_purchase_list_for_order(
     inventory::validate_quantity(quantity)?;
     let revision_id = find_revision_id(connection, board, revision)?;
     let requirements = requirements(connection, board, revision)?;
+    let has_missing = requirements.iter().any(|requirement| {
+        !requirement.dnp
+            && ((requirement.quantity + requirement.expected_loss) * quantity
+                - requirement.available)
+                > f64::EPSILON
+    });
+    if !has_missing {
+        return Ok("No purchase list needed: stock is sufficient".to_owned());
+    }
     let transaction = connection
         .unchecked_transaction()
         .map_err(operation_error)?;
     let list_id = transaction
         .query_row(
-            "INSERT INTO purchase_lists (revision_id, build_order_id)
-             VALUES (?1, ?2) RETURNING id",
+            "INSERT INTO purchase_lists (revision_id, build_order_id, status)
+             VALUES (?1, ?2, 'waiting') RETURNING id",
             params![revision_id, build_order_id],
             |row| row.get::<_, i64>(0),
         )
@@ -769,7 +763,7 @@ pub(crate) fn create_manual_purchase_list(
 pub(crate) fn show_purchase_list(connection: &Connection, list_id: i64) -> Result<String> {
     let mut statement = connection
         .prepare(
-            "SELECT pl.identifier, pl.required_quantity, pl.available_quantity,
+            "SELECT pl.id, pl.identifier, pl.required_quantity, pl.available_quantity,
                     pl.missing_quantity, pl.received_quantity,
                     COALESCE(pl.reason, '')
              FROM purchase_lines pl
@@ -780,20 +774,35 @@ pub(crate) fn show_purchase_list(connection: &Connection, list_id: i64) -> Resul
     let rows = statement
         .query_map(params![list_id], |row| {
             Ok(format!(
-                "{}\trequired={:.3}\tavailable={:.3}\tmissing={:.3}\treceived={:.3}\t{}",
-                row.get::<_, String>(0)?,
-                row.get::<_, f64>(1)?,
+                "line={}\t{}\trequired={:.0}\tavailable={:.0}\tmissing={:.0}\treceived={:.0}\t{}",
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
                 row.get::<_, f64>(2)?,
                 row.get::<_, f64>(3)?,
                 row.get::<_, f64>(4)?,
-                row.get::<_, String>(5)?
+                row.get::<_, f64>(5)?,
+                row.get::<_, String>(6)?
             ))
         })
         .map_err(operation_error)?;
     let mut output = String::new();
     for row in rows {
-        output.push_str(&row.map_err(operation_error)?);
-        output.push('\n');
+        let row = row.map_err(operation_error)?;
+        let mut columns = row.split('\t');
+        let line_id = columns.next().unwrap_or("-");
+        let identifier = columns.next().unwrap_or("-");
+        let required = columns.next().unwrap_or("-");
+        let available = columns.next().unwrap_or("-");
+        let missing = columns.next().unwrap_or("-");
+        let received = columns.next().unwrap_or("-");
+        let reason = columns.next().unwrap_or("-");
+        if !output.is_empty() {
+            output.push_str("\n\n");
+        }
+        let _ = write!(
+            output,
+            "line={line_id}\ncomponent={identifier}\n{required}\n{available}\n{missing}\n{received}\nreason={reason}",
+        );
     }
     if output.is_empty() {
         return Err(AppError::Operation(format!(
@@ -810,7 +819,11 @@ pub(crate) fn show_purchase_list(connection: &Connection, list_id: i64) -> Resul
         .map_err(operation_error)?
         .ok_or_else(|| AppError::Operation(format!("purchase list not found: {list_id}")))?;
     Ok(format!(
-        "list={list_id}\tstatus={status}\n{}",
+        "list={list_id}\nstate={}\n\n{}",
+        match status.as_str() {
+            "executed" | "received" => "executed",
+            _ => "waiting",
+        },
         output.trim_end()
     ))
 }
@@ -866,12 +879,8 @@ pub(crate) fn update_purchase_line(
                     SELECT 1 FROM purchase_lines
                     WHERE purchase_list_id = ?1
                       AND received_quantity < missing_quantity
-                ) THEN 'received'
-                WHEN EXISTS (
-                    SELECT 1 FROM purchase_lines
-                    WHERE purchase_list_id = ?1 AND received_quantity > 0
-                ) THEN 'partial'
-                ELSE 'open'
+                ) THEN 'executed'
+                ELSE 'waiting'
               END
              WHERE id = ?1",
             params![list_id],
@@ -879,6 +888,59 @@ pub(crate) fn update_purchase_line(
         .map_err(operation_error)?;
     transaction.commit().map_err(operation_error)?;
     Ok(format!("Updated purchase line {line_id} in list {list_id}"))
+}
+
+pub(crate) fn update_purchase_status(
+    connection: &Connection,
+    list_id: i64,
+    status: &str,
+) -> Result<String> {
+    if !matches!(status, "waiting" | "executed") {
+        return Err(AppError::Operation(
+            "purchase list status must be waiting or executed".to_owned(),
+        ));
+    }
+    let changed = connection
+        .execute(
+            "UPDATE purchase_lists SET status = ?1 WHERE id = ?2",
+            params![status, list_id],
+        )
+        .map_err(operation_error)?;
+    if changed == 0 {
+        return Err(AppError::Operation(format!(
+            "purchase list not found: {list_id}"
+        )));
+    }
+    Ok(format!(
+        "Updated purchase list {list_id} status to {status}"
+    ))
+}
+
+pub(crate) fn delete_purchase_list(connection: &Connection, list_id: i64) -> Result<String> {
+    let can_delete = connection
+        .query_row(
+            "SELECT status = 'waiting'
+                    AND NOT EXISTS (
+                        SELECT 1 FROM purchase_receipts
+                        WHERE purchase_list_id = purchase_lists.id
+                    )
+             FROM purchase_lists
+             WHERE id = ?1",
+            params![list_id],
+            |row| row.get::<_, bool>(0),
+        )
+        .optional()
+        .map_err(operation_error)?
+        .ok_or_else(|| AppError::Operation(format!("purchase list not found: {list_id}")))?;
+    if !can_delete {
+        return Err(AppError::Operation(
+            "executed or received purchase lists cannot be deleted".to_owned(),
+        ));
+    }
+    connection
+        .execute("DELETE FROM purchase_lists WHERE id = ?1", params![list_id])
+        .map_err(operation_error)?;
+    Ok(format!("Deleted purchase list {list_id}"))
 }
 
 #[allow(clippy::too_many_lines)]
@@ -976,8 +1038,8 @@ pub(crate) fn receive_purchase(
                      SELECT 1 FROM purchase_lines
                      WHERE purchase_list_id = ?1
                        AND received_quantity < missing_quantity
-                 ) THEN 'received'
-                 ELSE 'partial'
+                 ) THEN 'executed'
+                 ELSE 'waiting'
              END
              WHERE id = ?1",
             params![input.purchase_list_id],
@@ -1271,7 +1333,7 @@ mod tests {
         )
         .expect("BOM should import");
         let result = check_bom(&connection, "controller", "A").expect("BOM should check");
-        assert!(result.contains("missing=3.000"));
+        assert!(result.contains("missing=3"));
         let list = create_purchase_list(&connection, "controller", "A")
             .expect("purchase list should be created");
         assert!(list.contains("1 line"));
@@ -1322,7 +1384,7 @@ mod tests {
         )
         .expect("stock should be received");
         let result = check_bom(&connection, "controller", "A").expect("BOM should check");
-        assert!(result.contains("missing=1.000"));
+        assert!(result.contains("missing=1"));
         fs::remove_file(path).expect("fixture should be removed");
     }
 
@@ -1361,7 +1423,7 @@ mod tests {
         .expect("stock should be received");
         let result = report(&connection, "controller", "A").expect("report should work");
         assert!(result.contains("identifier\trequired\testimated_cost"));
-        assert!(result.contains("LM7805\t3.000\t1.50"));
+        assert!(result.contains("LM7805\t3\t1.50"));
         assert!(result.contains("TOTAL\t-\t1.50"));
         fs::remove_file(path).expect("fixture should be removed");
     }
@@ -1411,11 +1473,11 @@ mod tests {
                 |row| row.get(0),
             )
             .expect("purchase status should exist");
-        assert_eq!(status, "partial");
+        assert_eq!(status, "waiting");
         let stock = crate::inventory::stock(&connection, None).expect("stock should be listed");
-        assert!(stock.contains("1.000"));
+        assert!(stock.contains("\t1\t0\t1\t"));
         let details = show_purchase_list(&connection, list_id).expect("list should be shown");
-        assert!(details.contains("received=1.000"));
+        assert!(details.contains("received=1"));
         let line_id: i64 = connection
             .query_row(
                 "SELECT id FROM purchase_lines WHERE purchase_list_id = ?1",

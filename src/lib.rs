@@ -1632,7 +1632,16 @@ fn required_value<T>(value: Option<T>, option: &str) -> Result<T> {
 }
 
 fn default_data_dir() -> PathBuf {
-    env::var_os("PARTNEST_DATA_DIR").map_or_else(|| PathBuf::from("data"), PathBuf::from)
+    if let Some(value) = env::var_os("PARTNEST_DATA_DIR") {
+        return PathBuf::from(value);
+    }
+    if let Some(value) = env::var_os("XDG_DATA_HOME") {
+        return PathBuf::from(value).join("partnest");
+    }
+    if let Some(home) = env::var_os("HOME") {
+        return PathBuf::from(home).join(".local/share/partnest");
+    }
+    PathBuf::from("data")
 }
 
 fn initialize_database(options: &Options) -> Result<String> {
@@ -2128,7 +2137,7 @@ mod tests {
         .expect("stock should be issued");
         let result = run(["--data-dir", &argument, "stock", "--search", "PART-0002"])
             .expect("stock should be searchable");
-        assert!(result.contains("Bench\t1.000"));
+        assert!(result.contains("Bench\t1\t0\t1\t"));
 
         fs::remove_dir_all(data_dir).expect("temporary directory should be removed");
     }

@@ -20,6 +20,7 @@ use ratatui::{
     text::{Line, Span, Text},
     widgets::{Block, Borders, Cell, Paragraph, Row, Table, TableState, Tabs, Wrap},
 };
+use rusqlite::params;
 
 use crate::{
     AppError, Language, Result, bom, build, catalog, database_path, inventory, open_database,
@@ -31,12 +32,7 @@ enum Screen {
     Stock,
     Boards,
     Builds,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BuildSection {
-    Orders,
-    Purchases,
+    Movement,
 }
 
 #[allow(dead_code)]
@@ -80,22 +76,31 @@ enum WizardKind {
     BomContents,
     ManualPurchase,
     EditPart,
+    EditBoard,
+    BoardAddMenu,
+    UpdateBuildStatus,
 }
 
 #[derive(Debug, Clone)]
 enum EditAction {
     Part(usize),
-    Alias {
+    AliasValue {
         id: String,
         part: String,
         value: String,
         kind: String,
     },
-    Tag {
+    AliasKind {
+        id: String,
+        part: String,
+        value: String,
+        kind: String,
+    },
+    TagValue {
         part: String,
         tag: String,
     },
-    Parameter {
+    ParameterName {
         id: String,
         part: String,
         name: String,
@@ -103,7 +108,67 @@ enum EditAction {
         unit: String,
         tolerance: String,
     },
-    Reference {
+    ParameterValue {
+        id: String,
+        part: String,
+        name: String,
+        value: String,
+        unit: String,
+        tolerance: String,
+    },
+    ParameterUnit {
+        id: String,
+        part: String,
+        name: String,
+        value: String,
+        unit: String,
+        tolerance: String,
+    },
+    ParameterTolerance {
+        id: String,
+        part: String,
+        name: String,
+        value: String,
+        unit: String,
+        tolerance: String,
+    },
+    ReferenceType {
+        id: String,
+        part: String,
+        kind: String,
+        title: String,
+        url: String,
+        local_path: String,
+        description: String,
+    },
+    ReferenceTitle {
+        id: String,
+        part: String,
+        kind: String,
+        title: String,
+        url: String,
+        local_path: String,
+        description: String,
+    },
+    ReferenceUrl {
+        id: String,
+        part: String,
+        kind: String,
+        title: String,
+        url: String,
+        local_path: String,
+        description: String,
+    },
+    ReferenceLocalPath {
+        id: String,
+        part: String,
+        kind: String,
+        title: String,
+        url: String,
+        local_path: String,
+        description: String,
+    },
+    ReferenceDescription {
         id: String,
         part: String,
         kind: String,
@@ -134,6 +199,7 @@ struct Wizard {
     add_field: usize,
     selected_option: usize,
     options: Vec<String>,
+    option_values: Vec<String>,
     values: Vec<String>,
     input: String,
     edit_actions: Vec<EditAction>,
@@ -148,6 +214,7 @@ impl Wizard {
             add_field: 0,
             selected_option: 0,
             options: Vec::new(),
+            option_values: Vec::new(),
             values: Vec::new(),
             input: String::new(),
             edit_actions: Vec::new(),
@@ -161,6 +228,7 @@ impl Wizard {
         self.add_field = 0;
         self.selected_option = 0;
         self.options.clear();
+        self.option_values.clear();
         self.values.clear();
         self.input.clear();
         self.edit_actions.clear();
@@ -391,6 +459,12 @@ impl Wizard {
                 if pt { "Arquivo local" } else { "Local file" },
                 if pt { "Descrição" } else { "Description" },
             ][self.step],
+            Some(WizardKind::EditBoard) => [
+                if pt { "Nome da placa" } else { "Board name" },
+                if pt { "Revisão" } else { "Revision" },
+                if pt { "Descrição" } else { "Description" },
+                if pt { "Arquivo fonte" } else { "Source file" },
+            ][self.step],
             Some(WizardKind::AddAlias) => {
                 if pt {
                     ["Componente", "Alias", "Tipo"][self.step]
@@ -471,7 +545,11 @@ impl Wizard {
                 }
             }
             Some(
-                WizardKind::ReconcileStock | WizardKind::StockReport | WizardKind::BuildReport,
+                WizardKind::ReconcileStock
+                | WizardKind::StockReport
+                | WizardKind::BuildReport
+                | WizardKind::BoardAddMenu
+                | WizardKind::UpdateBuildStatus,
             )
             | None => "",
         }
@@ -484,7 +562,8 @@ impl Wizard {
                 | WizardKind::IssueStock
                 | WizardKind::MoveStock
                 | WizardKind::RegisterLoss
-                | WizardKind::UpdateAlias,
+                | WizardKind::UpdateAlias
+                | WizardKind::EditBoard,
             ) => 4,
             Some(
                 WizardKind::CheckBom
@@ -525,7 +604,11 @@ impl Wizard {
                 | WizardKind::CancelBuild,
             ) => 1,
             Some(
-                WizardKind::ReconcileStock | WizardKind::StockReport | WizardKind::BuildReport,
+                WizardKind::ReconcileStock
+                | WizardKind::StockReport
+                | WizardKind::BuildReport
+                | WizardKind::BoardAddMenu
+                | WizardKind::UpdateBuildStatus,
             )
             | None => 0,
         }
@@ -542,7 +625,6 @@ struct App {
     boards: String,
     build_orders: String,
     purchase_lists: String,
-    build_section: BuildSection,
     selected_row: usize,
     sort_column: Option<usize>,
     sort_descending: bool,
@@ -551,6 +633,7 @@ struct App {
     search_line: Option<String>,
     detail: Option<String>,
     detail_scroll: u16,
+    detail_selected_row: usize,
     status: String,
     command_line: Option<String>,
     wizard: Option<Wizard>,
@@ -582,7 +665,6 @@ impl App {
             .to_owned(),
             build_orders: String::new(),
             purchase_lists: String::new(),
-            build_section: BuildSection::Orders,
             selected_row: 0,
             sort_column: None,
             sort_descending: false,
@@ -591,6 +673,7 @@ impl App {
             search_line: None,
             detail: None,
             detail_scroll: 0,
+            detail_selected_row: 0,
             status: if matches!(language, Language::PortugueseBrazil) {
                 "Pressione p para componentes, s para estoque, b para placas, r para atualizar, q para sair."
             } else {
@@ -616,7 +699,7 @@ impl App {
         self.boards = bom::list_boards(&connection)?;
         let build_report = build::report(&connection)?;
         self.build_orders = build_report;
-        self.purchase_lists = bom::list_purchase_lists(&connection)?;
+        self.purchase_lists = inventory::movement_feed(&connection)?;
         self.selected_row = self
             .selected_row
             .min(self.current_row_count().saturating_sub(1));
@@ -631,6 +714,88 @@ impl App {
     #[allow(clippy::too_many_lines)]
     fn handle_key(&mut self, key: KeyEvent) -> bool {
         if key.kind != KeyEventKind::Press {
+            return false;
+        }
+        if self
+            .wizard
+            .as_ref()
+            .is_some_and(|wizard| matches!(wizard.kind, Some(WizardKind::UpdateBuildStatus)))
+        {
+            if matches!(self.screen, Screen::Movement) {
+                return self.handle_purchase_status_key(key);
+            }
+            return self.handle_update_build_status_key(key);
+        }
+        if self
+            .wizard
+            .as_ref()
+            .is_some_and(|wizard| matches!(wizard.kind, Some(WizardKind::UpdatePurchaseLine)))
+        {
+            return self.handle_purchase_line_edit_key(key);
+        }
+        if self
+            .wizard
+            .as_ref()
+            .is_some_and(|wizard| matches!(wizard.kind, Some(WizardKind::BoardAddMenu)))
+        {
+            if let KeyCode::Char(choice) = key.code {
+                let kind = match choice {
+                    'C' => Some(WizardKind::CreateBoard),
+                    'I' => Some(WizardKind::ImportBom),
+                    'X' => Some(WizardKind::ImportBomXml),
+                    _ => None,
+                };
+                if let Some(kind) = kind {
+                    self.wizard = None;
+                    let mut wizard = Wizard::menu();
+                    wizard.start(kind);
+                    if matches!(kind, WizardKind::CreateBoard) {
+                        wizard.values = vec![String::new(); 2];
+                    } else if let Some((board, revision)) =
+                        selected_board(&self.boards, self.selected_row, &self.filter)
+                    {
+                        wizard.values = vec![board, revision, String::new()];
+                    } else {
+                        wizard.values = vec![String::new(); 3];
+                    }
+                    self.wizard = Some(wizard);
+                }
+            }
+            if matches!(self.screen, Screen::Movement) {
+                let Some(wizard) = &mut self.wizard else {
+                    return false;
+                };
+                match key.code {
+                    KeyCode::Esc => self.wizard = None,
+                    KeyCode::Up => {
+                        wizard.selected_option = wizard.selected_option.saturating_sub(1);
+                    }
+                    KeyCode::Down => {
+                        wizard.selected_option = (wizard.selected_option + 1)
+                            .min(wizard.options.len().saturating_sub(1));
+                    }
+                    KeyCode::Enter => {
+                        let kind = match wizard
+                            .option_values
+                            .get(wizard.selected_option)
+                            .map(String::as_str)
+                        {
+                            Some("purchase") => Some(WizardKind::ManualPurchase),
+                            Some("receipt") => Some(WizardKind::PurchaseReceive),
+                            Some("stock-in") => Some(WizardKind::ReceiveStock),
+                            Some("stock-out") => Some(WizardKind::IssueStock),
+                            Some("transfer") => Some(WizardKind::MoveStock),
+                            Some("loss") => Some(WizardKind::RegisterLoss),
+                            _ => None,
+                        };
+                        if let Some(kind) = kind {
+                            self.wizard = None;
+                            self.start_wizard(kind);
+                        }
+                    }
+                    _ => {}
+                }
+            }
             return false;
         }
         if key.code == KeyCode::Char('q') {
@@ -674,15 +839,6 @@ impl App {
             }
             KeyCode::Enter => {
                 self.open_selected_item();
-                false
-            }
-            KeyCode::Tab if matches!(self.screen, Screen::Builds) => {
-                self.build_section = match self.build_section {
-                    BuildSection::Orders => BuildSection::Purchases,
-                    BuildSection::Purchases => BuildSection::Orders,
-                };
-                self.selected_row = 0;
-                self.column_offset = 0;
                 false
             }
             KeyCode::Char('v') if matches!(self.screen, Screen::Builds) => {
@@ -729,38 +885,19 @@ impl App {
                 self.receive_selected_purchase_list();
                 false
             }
-            KeyCode::Char('U')
-                if matches!(self.screen, Screen::Builds)
-                    && matches!(self.build_section, BuildSection::Purchases) =>
-            {
-                self.update_selected_purchase_line();
-                false
-            }
-            KeyCode::Char('C')
-                if matches!(self.screen, Screen::Builds)
-                    && matches!(self.build_section, BuildSection::Orders) =>
-            {
+            KeyCode::Char('C') if matches!(self.screen, Screen::Builds) => {
                 self.consume_selected_build();
                 false
             }
-            KeyCode::Char('L')
-                if matches!(self.screen, Screen::Builds)
-                    && matches!(self.build_section, BuildSection::Orders) =>
-            {
+            KeyCode::Char('L') if matches!(self.screen, Screen::Builds) => {
                 self.record_selected_build_loss();
                 false
             }
-            KeyCode::Char('X')
-                if matches!(self.screen, Screen::Builds)
-                    && matches!(self.build_section, BuildSection::Orders) =>
-            {
+            KeyCode::Char('X') if matches!(self.screen, Screen::Builds) => {
                 self.cancel_selected_build();
                 false
             }
-            KeyCode::Char('P')
-                if matches!(self.screen, Screen::Builds)
-                    && matches!(self.build_section, BuildSection::Orders) =>
-            {
+            KeyCode::Char('P') if matches!(self.screen, Screen::Builds) => {
                 self.prepare_selected_build();
                 false
             }
@@ -790,6 +927,10 @@ impl App {
             }
             KeyCode::Char('4') => {
                 self.select_screen(Screen::Builds);
+                false
+            }
+            KeyCode::Char('5') => {
+                self.select_screen(Screen::Movement);
                 false
             }
             KeyCode::Char('p') => {
@@ -864,31 +1005,48 @@ impl App {
         self.filter.clear();
         self.detail = None;
         self.detail_scroll = 0;
+        self.detail_selected_row = 0;
         match (self.language, screen) {
             (Language::PortugueseBrazil, Screen::Parts) => "Componentes selecionados.",
             (Language::PortugueseBrazil, Screen::Stock) => "Estoque selecionado.",
             (Language::PortugueseBrazil, Screen::Boards) => "Placas selecionadas.",
             (Language::PortugueseBrazil, Screen::Builds) => "Montagens selecionadas.",
+            (Language::PortugueseBrazil, Screen::Movement) => "Movimentação selecionada.",
             (Language::English, Screen::Parts) => "Parts selected.",
             (Language::English, Screen::Stock) => "Stock selected.",
             (Language::English, Screen::Boards) => "Boards selected.",
             (Language::English, Screen::Builds) => "Builds selected.",
+            (Language::English, Screen::Movement) => "Movements selected.",
         }
         .clone_into(&mut self.status);
     }
 
     fn handle_detail_key(&mut self, key: KeyEvent) -> Option<bool> {
-        self.detail.as_ref()?;
+        let detail = self.detail.as_ref()?;
+        let purchase_list_detail = is_purchase_list_detail(detail);
         match key.code {
             KeyCode::Esc => {
                 self.detail = None;
                 self.detail_scroll = 0;
+                self.detail_selected_row = 0;
             }
             KeyCode::Up => {
-                self.detail_scroll = self.detail_scroll.saturating_sub(1);
+                if purchase_list_detail {
+                    self.detail_selected_row = self.detail_selected_row.saturating_sub(1);
+                } else {
+                    self.detail_scroll = self.detail_scroll.saturating_sub(1);
+                }
             }
             KeyCode::Down => {
-                self.detail_scroll = self.detail_scroll.saturating_add(1);
+                if purchase_list_detail {
+                    self.detail_selected_row = (self.detail_selected_row + 1)
+                        .min(purchase_list_detail_rows(detail).len().saturating_sub(1));
+                } else {
+                    self.detail_scroll = self.detail_scroll.saturating_add(1);
+                }
+            }
+            KeyCode::Enter | KeyCode::Char('E' | 'e') if purchase_list_detail => {
+                self.edit_selected_purchase_detail_line();
             }
             _ => {}
         }
@@ -920,8 +1078,8 @@ impl App {
                 };
             }
             (Screen::Stock, 'V') => self.show_selected_stock_history(),
-            (Screen::Boards, 'A') => self.start_wizard(WizardKind::CreateBoard),
-            (Screen::Boards, 'E') => self.start_wizard(WizardKind::AddSubstitute),
+            (Screen::Boards, 'A') => self.start_board_add_menu(),
+            (Screen::Boards, 'E') => self.edit_selected_board(),
             (Screen::Boards, 'D') => {
                 self.status = if matches!(self.language, Language::PortugueseBrazil) {
                     "Exclusão de placas ainda não implementada.".to_owned()
@@ -929,21 +1087,19 @@ impl App {
                     "Board deletion is not implemented yet.".to_owned()
                 };
             }
-            (Screen::Builds, 'A') => self.start_wizard(WizardKind::PlanBuild),
+            (Screen::Builds, 'A') => self.start_new_build(),
             (Screen::Builds, 'E') => {
-                if matches!(self.build_section, BuildSection::Purchases) {
-                    self.update_selected_purchase_line();
-                } else {
-                    self.consume_selected_build();
-                }
+                self.edit_selected_build_status();
             }
             (Screen::Builds, 'D') => self.cancel_selected_build(),
             (Screen::Builds, 'V') => {
-                if matches!(self.build_section, BuildSection::Purchases) {
-                    self.show_selected_purchase_list();
-                } else {
-                    self.execute_tokens(vec!["build".to_owned(), "report".to_owned()]);
-                }
+                self.open_selected_build_bom();
+            }
+            (Screen::Movement, 'A') => self.start_movement_add_menu(),
+            (Screen::Movement, 'E') => self.edit_selected_movement_status(),
+            (Screen::Movement, 'V') => self.show_selected_purchase_list(),
+            (Screen::Movement, 'D') => {
+                self.delete_selected_movement();
             }
             _ => return false,
         }
@@ -956,6 +1112,90 @@ impl App {
         if matches!(kind, WizardKind::AddPart) {
             wizard.values = vec![String::new(); 18];
         }
+        if matches!(kind, WizardKind::CreateBoard) {
+            wizard.values = vec![String::new(); 2];
+        }
+        if matches!(kind, WizardKind::ManualPurchase) {
+            wizard.values = vec![String::new(); 3];
+        }
+        if matches!(
+            kind,
+            WizardKind::ReceiveStock | WizardKind::IssueStock | WizardKind::MoveStock
+        ) {
+            wizard.values = vec![String::new(); stock_field_count(kind)];
+        }
+        if matches!(
+            kind,
+            WizardKind::PlanBuild
+                | WizardKind::PrepareBuild
+                | WizardKind::ReserveBuild
+                | WizardKind::ConsumeBuild
+                | WizardKind::RegisterLoss
+                | WizardKind::PurchaseReceive
+                | WizardKind::UpdatePurchaseLine
+        ) {
+            wizard.values = vec![String::new(); build_field_count(kind)];
+        }
+        self.wizard = Some(wizard);
+    }
+
+    fn start_board_add_menu(&mut self) {
+        let mut wizard = Wizard::menu();
+        wizard.start(WizardKind::BoardAddMenu);
+        self.wizard = Some(wizard);
+    }
+
+    fn start_movement_add_menu(&mut self) {
+        let mut wizard = Wizard::menu();
+        wizard.start(WizardKind::BoardAddMenu);
+        wizard.options = if matches!(self.language, Language::PortugueseBrazil) {
+            vec![
+                "Compra manual".to_owned(),
+                "Chegada de compra".to_owned(),
+                "Entrada manual".to_owned(),
+                "Saída".to_owned(),
+                "Transferência".to_owned(),
+                "Perda de montagem".to_owned(),
+            ]
+        } else {
+            vec![
+                "Manual purchase".to_owned(),
+                "Purchase receipt".to_owned(),
+                "Manual stock entry".to_owned(),
+                "Stock issue".to_owned(),
+                "Transfer".to_owned(),
+                "Build loss".to_owned(),
+            ]
+        };
+        wizard.option_values = vec![
+            "purchase".to_owned(),
+            "receipt".to_owned(),
+            "stock-in".to_owned(),
+            "stock-out".to_owned(),
+            "transfer".to_owned(),
+            "loss".to_owned(),
+        ];
+        self.wizard = Some(wizard);
+    }
+
+    fn start_new_build(&mut self) {
+        let mut wizard = Wizard::menu();
+        wizard.start(WizardKind::PrepareBuild);
+        wizard.values = vec![String::new(), String::new(), String::new()];
+        wizard.options.clear();
+        wizard.option_values.clear();
+        for line in self.boards.lines().filter(|line| !line.trim().is_empty()) {
+            let mut columns = line.split('\t');
+            let board = columns.next().unwrap_or_default();
+            let revision = columns.next().unwrap_or_default();
+            if board.is_empty() {
+                continue;
+            }
+            wizard.options.push(format!("{board} | Revisão {revision}"));
+            wizard.option_values.push(format!("{board}\t{revision}"));
+        }
+        wizard.step = 2;
+        wizard.selected_option = 0;
         self.wizard = Some(wizard);
     }
 
@@ -967,16 +1207,12 @@ impl App {
             self.sort_descending = false;
         }
         let descending = self.sort_descending;
-        match (self.screen, self.build_section) {
-            (Screen::Parts, _) => sort_raw_lines(&mut self.parts, column, descending),
-            (Screen::Stock, _) => sort_raw_lines(&mut self.stock, column, descending),
-            (Screen::Boards, _) => sort_raw_lines(&mut self.boards, column, descending),
-            (Screen::Builds, BuildSection::Orders) => {
-                sort_raw_lines(&mut self.build_orders, column, descending);
-            }
-            (Screen::Builds, BuildSection::Purchases) => {
-                sort_raw_lines(&mut self.purchase_lists, column, descending);
-            }
+        match self.screen {
+            Screen::Parts => sort_raw_lines(&mut self.parts, column, descending),
+            Screen::Stock => sort_raw_lines(&mut self.stock, column, descending),
+            Screen::Boards => sort_raw_lines(&mut self.boards, column, descending),
+            Screen::Builds => sort_raw_lines(&mut self.build_orders, column, descending),
+            Screen::Movement => sort_raw_lines(&mut self.purchase_lists, column, descending),
         }
         self.selected_row = 0;
     }
@@ -1002,9 +1238,15 @@ impl App {
             && mouse.column < tabs_area.x + tabs_area.width.saturating_sub(1)
         {
             let labels = if matches!(self.language, Language::PortugueseBrazil) {
-                ["1 Componentes", "2 Estoque", "3 Placas", "4 Montagens"]
+                [
+                    "1 Componentes",
+                    "2 Estoque",
+                    "3 Placas",
+                    "4 Montagens",
+                    "5 Movimentação",
+                ]
             } else {
-                ["1 Parts", "2 Stock", "3 Boards", "4 Builds"]
+                ["1 Parts", "2 Stock", "3 Boards", "4 Builds", "5 Movements"]
             };
             let inner_x = tabs_area.x + 1;
             let mut cursor = inner_x;
@@ -1019,7 +1261,8 @@ impl App {
                         0 => Screen::Parts,
                         1 => Screen::Stock,
                         2 => Screen::Boards,
-                        _ => Screen::Builds,
+                        3 => Screen::Builds,
+                        _ => Screen::Movement,
                     };
                     self.wizard = None;
                     self.detail = None;
@@ -1051,7 +1294,7 @@ impl App {
                         .constraints([Constraint::Min(6), Constraint::Min(6)])
                         .split(content_area);
                     if mouse.row < sections[1].y {
-                        (sections[0], 9)
+                        (sections[0], 10)
                     } else {
                         (sections[1], 8)
                     }
@@ -1059,6 +1302,7 @@ impl App {
                 Screen::Parts => (content_area, 9),
                 Screen::Stock => (content_area, 7),
                 Screen::Boards => (content_area, 4),
+                Screen::Movement => (content_area, 8),
             };
             let inner_x = table_area.x.saturating_add(1);
             let inner_width = table_area.width.saturating_sub(2).max(1);
@@ -1166,16 +1410,14 @@ impl App {
             Screen::Parts => visible_row_count(&self.parts, &self.filter, false),
             Screen::Stock => visible_row_count(&self.stock, &self.filter, true),
             Screen::Boards => visible_row_count(&self.boards, &self.filter, false),
-            Screen::Builds => match self.build_section {
-                BuildSection::Orders => visible_row_count(&self.build_orders, &self.filter, false),
-                BuildSection::Purchases => {
-                    if self.purchase_lists == "No purchase lists found" {
-                        0
-                    } else {
-                        visible_row_count(&self.purchase_lists, &self.filter, false)
-                    }
+            Screen::Builds => visible_row_count(&self.build_orders, &self.filter, true),
+            Screen::Movement => {
+                if self.purchase_lists == "No purchase lists found" {
+                    0
+                } else {
+                    visible_row_count(&self.purchase_lists, &self.filter, false)
                 }
-            },
+            }
         }
     }
 
@@ -1197,6 +1439,15 @@ impl App {
                 if let Some((board, revision)) =
                     selected_board(&self.boards, self.selected_row, &self.filter)
                 {
+                    self.show_selected_board_details(&board, &revision);
+                }
+            }
+            Screen::Builds => {
+                if let Some((board, revision)) = selected_build_board_revision(
+                    &self.build_orders,
+                    self.selected_row,
+                    &self.filter,
+                ) {
                     self.execute_tokens(vec![
                         "bom".to_owned(),
                         "contents".to_owned(),
@@ -1207,11 +1458,89 @@ impl App {
                     ]);
                 }
             }
-            Screen::Builds => match self.build_section {
-                BuildSection::Orders => {}
-                BuildSection::Purchases => self.show_selected_purchase_list(),
-            },
             Screen::Stock => {}
+            Screen::Movement => self.show_selected_purchase_list(),
+        }
+    }
+
+    fn show_selected_board_details(&mut self, board: &str, revision: &str) {
+        let connection = match open_database(&database_path(&self.data_dir)) {
+            Ok(connection) => connection,
+            Err(error) => {
+                self.status = error.to_string();
+                return;
+            }
+        };
+        let result = connection.query_row(
+            "SELECT COALESCE(b.description, ''),
+                    COALESCE(br.source_file, '')
+             FROM boards b
+             LEFT JOIN board_revisions br ON br.board_id = b.id
+             WHERE b.name = ?1 AND (?2 = '-' OR br.name = ?2)
+             LIMIT 1",
+            params![board, revision],
+            |row| {
+                Ok(format!(
+                    "board={board}\nrevision={revision}\ndescription={}\nsource_file={}",
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?
+                ))
+            },
+        );
+        match result {
+            Ok(mut detail) => {
+                if revision != "-"
+                    && let Ok(contents) = bom::contents(&connection, board, revision)
+                {
+                    detail.push_str("\n\nbom_lines\n");
+                    detail.push_str(&contents);
+                }
+                self.detail = Some(detail);
+                self.detail_scroll = 0;
+                self.detail_selected_row = 0;
+            }
+            Err(error) => self.status = error.to_string(),
+        }
+    }
+
+    fn edit_selected_board(&mut self) {
+        if let Some((board, revision)) =
+            selected_board(&self.boards, self.selected_row, &self.filter)
+        {
+            let connection = match open_database(&database_path(&self.data_dir)) {
+                Ok(connection) => connection,
+                Err(error) => {
+                    self.status = error.to_string();
+                    return;
+                }
+            };
+            let result = connection.query_row(
+                "SELECT COALESCE(b.description, ''),
+                        COALESCE(br.source_file, '')
+                 FROM boards b
+                 LEFT JOIN board_revisions br ON br.board_id = b.id
+                 WHERE b.name = ?1 AND (?2 = '-' OR br.name = ?2)
+                 LIMIT 1",
+                params![board, revision],
+                |row| {
+                    Ok(vec![
+                        board.clone(),
+                        revision.clone(),
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                    ])
+                },
+            );
+            match result {
+                Ok(mut values) => {
+                    let mut wizard = Wizard::menu();
+                    wizard.start(WizardKind::EditBoard);
+                    wizard.values = std::mem::take(&mut values);
+                    wizard.edit_field = 0;
+                    self.wizard = Some(wizard);
+                }
+                Err(error) => self.status = error.to_string(),
+            }
         }
     }
 
@@ -1289,17 +1618,28 @@ impl App {
                 .map_err(|error| AppError::Operation(error.to_string()))?;
             let aliases = statement
                 .query_map([part_id], |row| {
-                    Ok(EditAction::Alias {
-                        id: row.get::<_, i64>(0)?.to_string(),
-                        part: part.clone(),
-                        value: row.get(1)?,
-                        kind: row.get(2)?,
-                    })
+                    let id = row.get::<_, i64>(0)?.to_string();
+                    let value = row.get::<_, String>(1)?;
+                    let kind = row.get::<_, String>(2)?;
+                    Ok(vec![
+                        EditAction::AliasValue {
+                            id: id.clone(),
+                            part: part.clone(),
+                            value: value.clone(),
+                            kind: kind.clone(),
+                        },
+                        EditAction::AliasKind {
+                            id,
+                            part: part.clone(),
+                            value,
+                            kind,
+                        },
+                    ])
                 })
                 .map_err(|error| AppError::Operation(error.to_string()))?
-                .collect::<std::result::Result<Vec<_>, _>>()
+                .collect::<std::result::Result<Vec<Vec<_>>, _>>()
                 .map_err(|error| AppError::Operation(error.to_string()))?;
-            edit_actions.extend(aliases);
+            edit_actions.extend(aliases.into_iter().flatten());
         }
         {
             let mut statement = connection
@@ -1307,7 +1647,7 @@ impl App {
                 .map_err(|error| AppError::Operation(error.to_string()))?;
             let tags = statement
                 .query_map([part_id], |row| {
-                    Ok(EditAction::Tag {
+                    Ok(EditAction::TagValue {
                         part: part.clone(),
                         tag: row.get(0)?,
                     })
@@ -1326,19 +1666,50 @@ impl App {
                 .map_err(|error| AppError::Operation(error.to_string()))?;
             let parameters = statement
                 .query_map([part_id], |row| {
-                    Ok(EditAction::Parameter {
-                        id: row.get::<_, i64>(0)?.to_string(),
-                        part: part.clone(),
-                        name: row.get(1)?,
-                        value: row.get(2)?,
-                        unit: row.get(3)?,
-                        tolerance: row.get(4)?,
-                    })
+                    let id = row.get::<_, i64>(0)?.to_string();
+                    let name = row.get::<_, String>(1)?;
+                    let value = row.get::<_, String>(2)?;
+                    let unit = row.get::<_, String>(3)?;
+                    let tolerance = row.get::<_, String>(4)?;
+                    Ok(vec![
+                        EditAction::ParameterName {
+                            id: id.clone(),
+                            part: part.clone(),
+                            name: name.clone(),
+                            value: value.clone(),
+                            unit: unit.clone(),
+                            tolerance: tolerance.clone(),
+                        },
+                        EditAction::ParameterValue {
+                            id: id.clone(),
+                            part: part.clone(),
+                            name: name.clone(),
+                            value: value.clone(),
+                            unit: unit.clone(),
+                            tolerance: tolerance.clone(),
+                        },
+                        EditAction::ParameterUnit {
+                            id: id.clone(),
+                            part: part.clone(),
+                            name: name.clone(),
+                            value: value.clone(),
+                            unit: unit.clone(),
+                            tolerance: tolerance.clone(),
+                        },
+                        EditAction::ParameterTolerance {
+                            id,
+                            part: part.clone(),
+                            name,
+                            value,
+                            unit,
+                            tolerance,
+                        },
+                    ])
                 })
                 .map_err(|error| AppError::Operation(error.to_string()))?
-                .collect::<std::result::Result<Vec<_>, _>>()
+                .collect::<std::result::Result<Vec<Vec<_>>, _>>()
                 .map_err(|error| AppError::Operation(error.to_string()))?;
-            edit_actions.extend(parameters);
+            edit_actions.extend(parameters.into_iter().flatten());
         }
         {
             let mut statement = connection
@@ -1352,20 +1723,64 @@ impl App {
                 .map_err(|error| AppError::Operation(error.to_string()))?;
             let references = statement
                 .query_map([part_id], |row| {
-                    Ok(EditAction::Reference {
-                        id: row.get::<_, i64>(0)?.to_string(),
-                        part: part.clone(),
-                        kind: row.get(1)?,
-                        title: row.get(2)?,
-                        url: row.get(3)?,
-                        local_path: row.get(4)?,
-                        description: row.get(5)?,
-                    })
+                    let id = row.get::<_, i64>(0)?.to_string();
+                    let kind = row.get::<_, String>(1)?;
+                    let title = row.get::<_, String>(2)?;
+                    let url = row.get::<_, String>(3)?;
+                    let local_path = row.get::<_, String>(4)?;
+                    let description = row.get::<_, String>(5)?;
+                    Ok(vec![
+                        EditAction::ReferenceType {
+                            id: id.clone(),
+                            part: part.clone(),
+                            kind: kind.clone(),
+                            title: title.clone(),
+                            url: url.clone(),
+                            local_path: local_path.clone(),
+                            description: description.clone(),
+                        },
+                        EditAction::ReferenceTitle {
+                            id: id.clone(),
+                            part: part.clone(),
+                            kind: kind.clone(),
+                            title: title.clone(),
+                            url: url.clone(),
+                            local_path: local_path.clone(),
+                            description: description.clone(),
+                        },
+                        EditAction::ReferenceUrl {
+                            id: id.clone(),
+                            part: part.clone(),
+                            kind: kind.clone(),
+                            title: title.clone(),
+                            url: url.clone(),
+                            local_path: local_path.clone(),
+                            description: description.clone(),
+                        },
+                        EditAction::ReferenceLocalPath {
+                            id: id.clone(),
+                            part: part.clone(),
+                            kind: kind.clone(),
+                            title: title.clone(),
+                            url: url.clone(),
+                            local_path: local_path.clone(),
+                            description: description.clone(),
+                        },
+                        EditAction::ReferenceDescription {
+                            id,
+                            part: part.clone(),
+                            kind,
+                            title,
+                            url,
+                            local_path,
+                            description,
+                        },
+                    ])
                 })
                 .map_err(|error| AppError::Operation(error.to_string()))?
-                .collect::<std::result::Result<Vec<_>, _>>()
+                .collect::<std::result::Result<Vec<Vec<_>>, _>>()
                 .map_err(|error| AppError::Operation(error.to_string()))?;
-            edit_actions.extend(references);
+            edit_actions.extend(references.into_iter().flatten());
         }
         edit_actions.extend([
             EditAction::NewAlias { part: part.clone() },
@@ -1377,16 +1792,21 @@ impl App {
     }
 
     fn selected_stock(&self) -> Option<(String, String)> {
-        let mut columns = selected_line(&self.stock, self.selected_row, &self.filter)?.split('\t');
+        let filter = self.filter.to_lowercase();
+        let mut columns = self
+            .stock
+            .lines()
+            .filter(|line| filter.is_empty() || line.to_lowercase().contains(&filter))
+            .nth(self.selected_row)?
+            .split('\t');
         Some((columns.next()?.to_owned(), columns.next()?.to_owned()))
     }
 
     fn receive_selected_stock(&mut self) {
-        if let Some((part, _)) = self.selected_stock() {
+        if let Some((part, location)) = self.selected_stock() {
             let mut wizard = Wizard::menu();
             wizard.start(WizardKind::ReceiveStock);
-            wizard.values.push(part);
-            wizard.step = 1;
+            wizard.values = vec![part, String::new(), location, String::new()];
             self.wizard = Some(wizard);
         } else {
             self.start_wizard(WizardKind::ReceiveStock);
@@ -1394,11 +1814,10 @@ impl App {
     }
 
     fn issue_selected_stock(&mut self) {
-        if let Some((part, _)) = self.selected_stock() {
+        if let Some((part, location)) = self.selected_stock() {
             let mut wizard = Wizard::menu();
             wizard.start(WizardKind::IssueStock);
-            wizard.values.push(part);
-            wizard.step = 1;
+            wizard.values = vec![part, String::new(), location, String::new()];
             self.wizard = Some(wizard);
         } else {
             self.start_wizard(WizardKind::IssueStock);
@@ -1406,11 +1825,10 @@ impl App {
     }
 
     fn move_selected_stock(&mut self) {
-        if let Some((part, _)) = self.selected_stock() {
+        if let Some((part, location)) = self.selected_stock() {
             let mut wizard = Wizard::menu();
             wizard.start(WizardKind::MoveStock);
-            wizard.values.push(part);
-            wizard.step = 1;
+            wizard.values = vec![part, String::new(), location, String::new()];
             self.wizard = Some(wizard);
         } else {
             self.start_wizard(WizardKind::MoveStock);
@@ -1463,10 +1881,34 @@ impl App {
         }
     }
 
+    fn open_selected_build_bom(&mut self) {
+        if let Some((board, revision)) =
+            selected_build_board_revision(&self.build_orders, self.selected_row, &self.filter)
+        {
+            self.execute_tokens(vec![
+                "bom".to_owned(),
+                "contents".to_owned(),
+                "--board".to_owned(),
+                board,
+                "--revision".to_owned(),
+                revision,
+            ]);
+        }
+    }
+
     fn show_selected_purchase_list(&mut self) {
         if let Some(list_id) =
             selected_purchase_list_id(&self.purchase_lists, self.selected_row, &self.filter)
         {
+            if list_id.trim().is_empty() {
+                self.status = if matches!(self.language, Language::PortugueseBrazil) {
+                    "Selecione uma lista de compras.".to_owned()
+                } else {
+                    "Select a purchase list.".to_owned()
+                };
+                return;
+            }
+
             self.execute_tokens(vec![
                 "bom".to_owned(),
                 "purchase-show".to_owned(),
@@ -1476,26 +1918,149 @@ impl App {
         }
     }
 
+    fn edit_selected_purchase_detail_line(&mut self) {
+        let Some(detail) = self.detail.as_deref() else {
+            return;
+        };
+        if detail.lines().find_map(|line| line.strip_prefix("state=")) == Some("executed") {
+            self.status = if matches!(self.language, Language::PortugueseBrazil) {
+                "A ordem executada não pode ser editada.".to_owned()
+            } else {
+                "An executed purchase order cannot be edited.".to_owned()
+            };
+            return;
+        }
+        let Some(list_id) = detail.lines().find_map(|line| line.strip_prefix("list=")) else {
+            return;
+        };
+        let rows = purchase_list_detail_rows(detail);
+        let Some(row) = rows.get(self.detail_selected_row) else {
+            return;
+        };
+        let mut wizard = Wizard::menu();
+        wizard.start(WizardKind::UpdatePurchaseLine);
+        wizard.values = vec![
+            list_id.to_owned(),
+            row.line_id.clone(),
+            row.component.clone(),
+            row.required.clone(),
+        ];
+        self.detail = None;
+        self.detail_scroll = 0;
+        self.detail_selected_row = 0;
+        self.wizard = Some(wizard);
+    }
+
+    fn edit_selected_movement_status(&mut self) {
+        let Some((event_id, event_type, status, _)) =
+            selected_movement(&self.purchase_lists, self.selected_row, &self.filter)
+        else {
+            return;
+        };
+        if event_type != "purchase" {
+            self.status = if matches!(self.language, Language::PortugueseBrazil) {
+                "Somente compras possuem status editável.".to_owned()
+            } else {
+                "Only purchase entries have an editable status.".to_owned()
+            };
+            return;
+        }
+        let Some(list_id) = event_id.strip_prefix("purchase:") else {
+            return;
+        };
+        let mut wizard = Wizard::menu();
+        wizard.start(WizardKind::UpdateBuildStatus);
+        wizard.values = vec![list_id.to_owned(), status];
+        wizard.options = vec!["waiting".to_owned(), "executed".to_owned()];
+        wizard.selected_option = wizard
+            .options
+            .iter()
+            .position(|value| value == &wizard.values[1])
+            .unwrap_or(0);
+        self.wizard = Some(wizard);
+    }
+
+    fn delete_selected_movement(&mut self) {
+        let Some((event_id, event_type, _, _)) =
+            selected_movement(&self.purchase_lists, self.selected_row, &self.filter)
+        else {
+            return;
+        };
+        if event_type != "purchase" {
+            self.status = if matches!(self.language, Language::PortugueseBrazil) {
+                "Movimentações executadas não podem ser deletadas.".to_owned()
+            } else {
+                "Executed movements cannot be deleted.".to_owned()
+            };
+            return;
+        }
+        let Some(list_id) = event_id
+            .strip_prefix("purchase:")
+            .and_then(|value| value.parse::<i64>().ok())
+        else {
+            return;
+        };
+        let connection = match open_database(&database_path(&self.data_dir)) {
+            Ok(connection) => connection,
+            Err(error) => {
+                self.status = error.to_string();
+                return;
+            }
+        };
+        match bom::delete_purchase_list(&connection, list_id) {
+            Ok(message) => {
+                if let Err(error) = self.refresh() {
+                    self.status = error.to_string();
+                } else {
+                    self.status = message;
+                }
+            }
+            Err(error) => self.status = error.to_string(),
+        }
+    }
+
     fn receive_selected_purchase_list(&mut self) {
         if let Some(list_id) =
             selected_purchase_list_id(&self.purchase_lists, self.selected_row, &self.filter)
         {
             let mut wizard = Wizard::menu();
             wizard.start(WizardKind::PurchaseReceive);
-            wizard.values.push(list_id);
-            wizard.step = 1;
+            wizard.values = vec![
+                list_id,
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+            ];
             self.wizard = Some(wizard);
+        } else {
+            self.start_wizard(WizardKind::PurchaseReceive);
         }
     }
 
-    fn update_selected_purchase_line(&mut self) {
-        if let Some(list_id) =
-            selected_purchase_list_id(&self.purchase_lists, self.selected_row, &self.filter)
+    fn edit_selected_build_status(&mut self) {
+        if let Some((order_id, status)) =
+            selected_build_order_status(&self.build_orders, self.selected_row, &self.filter)
         {
             let mut wizard = Wizard::menu();
-            wizard.start(WizardKind::UpdatePurchaseLine);
-            wizard.values.push(list_id);
-            wizard.step = 1;
+            wizard.start(WizardKind::UpdateBuildStatus);
+            wizard.values = vec![
+                order_id,
+                status,
+                String::new(),
+                String::new(),
+                String::new(),
+            ];
+            wizard.options = vec![
+                "planned".to_owned(),
+                "reserved".to_owned(),
+                "in_progress".to_owned(),
+                "completed".to_owned(),
+                "cancelled".to_owned(),
+                "perda".to_owned(),
+            ];
+            wizard.step = 0;
             self.wizard = Some(wizard);
         }
     }
@@ -1506,9 +2071,10 @@ impl App {
         {
             let mut wizard = Wizard::menu();
             wizard.start(WizardKind::ConsumeBuild);
-            wizard.values.push(order_id);
-            wizard.step = 1;
+            wizard.values = vec![order_id, String::new()];
             self.wizard = Some(wizard);
+        } else {
+            self.start_wizard(WizardKind::ConsumeBuild);
         }
     }
 
@@ -1516,11 +2082,46 @@ impl App {
         if let Some(order_id) =
             selected_build_order_id(&self.build_orders, self.selected_row, &self.filter)
         {
-            let mut wizard = Wizard::menu();
-            wizard.start(WizardKind::RegisterLoss);
-            wizard.values.push(order_id);
-            wizard.step = 1;
-            self.wizard = Some(wizard);
+            self.start_build_loss(order_id);
+        }
+    }
+
+    fn start_build_loss(&mut self, order_id: String) {
+        let connection = match open_database(&database_path(&self.data_dir)) {
+            Ok(connection) => connection,
+            Err(error) => {
+                self.status = error.to_string();
+                return;
+            }
+        };
+        let components = connection
+            .prepare(
+                "SELECT DISTINCT bl.identifier
+                 FROM bom_lines bl
+                 JOIN board_revisions br ON br.id = bl.revision_id
+                 JOIN build_orders bo ON bo.revision_id = br.id
+                 WHERE bo.id = ?1 AND bl.dnp = 0 AND bl.identifier <> ''
+                 ORDER BY bl.identifier",
+            )
+            .and_then(|mut statement| {
+                let rows = statement
+                    .query_map(params![order_id.parse::<i64>().unwrap_or(0)], |row| {
+                        row.get::<_, String>(0)
+                    })?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()
+            });
+        let mut wizard = Wizard::menu();
+        wizard.start(WizardKind::RegisterLoss);
+        wizard.values = vec![order_id, String::new(), String::new(), String::new()];
+        match components {
+            Ok(components) => {
+                wizard.options = components;
+                wizard.option_values.clone_from(&wizard.options);
+                wizard.selected_option = 0;
+                wizard.step = 2;
+                self.wizard = Some(wizard);
+            }
+            Err(error) => self.status = error.to_string(),
         }
     }
 
@@ -1543,14 +2144,41 @@ impl App {
         {
             let mut wizard = Wizard::menu();
             wizard.start(WizardKind::PrepareBuild);
-            wizard.values.extend([board, revision]);
-            wizard.step = 2;
+            wizard.values = vec![board, revision, String::new()];
             self.wizard = Some(wizard);
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn handle_wizard_key(&mut self, key: KeyEvent) -> bool {
         if key.code == KeyCode::Esc {
+            if let Some(wizard) = &self.wizard
+                && matches!(wizard.kind, Some(WizardKind::EditBoard))
+                && wizard.step == 1
+            {
+                if let Some(wizard) = &mut self.wizard {
+                    wizard.step = 0;
+                    wizard.input.clear();
+                }
+                return false;
+            }
+            if let Some(wizard) = &self.wizard
+                && matches!(
+                    wizard.kind,
+                    Some(
+                        WizardKind::ReceiveStock
+                            | WizardKind::IssueStock
+                            | WizardKind::MoveStock
+                            | WizardKind::RegisterLoss
+                    )
+                )
+                && wizard.step == 2
+            {
+                if let Some(wizard) = &mut self.wizard {
+                    wizard.step = 0;
+                }
+                return false;
+            }
             self.wizard = None;
             if matches!(self.language, Language::PortugueseBrazil) {
                 "Ação cancelada.".clone_into(&mut self.status);
@@ -1569,9 +2197,55 @@ impl App {
         if self
             .wizard
             .as_ref()
+            .is_some_and(|wizard| matches!(wizard.kind, Some(WizardKind::EditBoard)))
+        {
+            return self.handle_edit_board_key(key);
+        }
+        if self
+            .wizard
+            .as_ref()
+            .is_some_and(|wizard| matches!(wizard.kind, Some(WizardKind::CreateBoard)))
+        {
+            return self.handle_create_board_key(key);
+        }
+        if self.wizard.as_ref().is_some_and(|wizard| {
+            matches!(
+                wizard.kind,
+                Some(WizardKind::ImportBom | WizardKind::ImportBomXml)
+            )
+        }) {
+            return self.handle_import_bom_key(key);
+        }
+        if self
+            .wizard
+            .as_ref()
             .is_some_and(|wizard| matches!(wizard.kind, Some(WizardKind::AddPart)))
         {
             return self.handle_add_part_key(key);
+        }
+        if self.wizard.as_ref().is_some_and(|wizard| {
+            matches!(
+                wizard.kind,
+                Some(WizardKind::ReceiveStock | WizardKind::IssueStock | WizardKind::MoveStock)
+            )
+        }) {
+            return self.handle_stock_form_key(key);
+        }
+        if self.wizard.as_ref().is_some_and(|wizard| {
+            matches!(
+                wizard.kind,
+                Some(
+                    WizardKind::PlanBuild
+                        | WizardKind::PrepareBuild
+                        | WizardKind::ReserveBuild
+                        | WizardKind::ConsumeBuild
+                        | WizardKind::RegisterLoss
+                        | WizardKind::PurchaseReceive
+                        | WizardKind::UpdatePurchaseLine
+                )
+            )
+        }) {
+            return self.handle_build_form_key(key);
         }
         if self.wizard.as_ref().is_some_and(|wizard| {
             matches!(wizard.kind, Some(WizardKind::UpdateTag)) && wizard.step == 0
@@ -1598,6 +2272,598 @@ impl App {
                 }
             }
             _ => {}
+        }
+        false
+    }
+
+    fn handle_import_bom_key(&mut self, key: KeyEvent) -> bool {
+        let mut execute = None;
+        if let Some(wizard) = &mut self.wizard {
+            if wizard.step == 0 {
+                match key.code {
+                    KeyCode::Up => {
+                        wizard.edit_field = wizard.edit_field.saturating_sub(1);
+                    }
+                    KeyCode::Down => {
+                        wizard.edit_field = (wizard.edit_field + 1).min(3);
+                    }
+                    KeyCode::Enter => {
+                        if wizard.edit_field == 3 {
+                            let values = std::mem::take(&mut wizard.values);
+                            let kind = wizard.kind.expect("BOM import kind");
+                            execute = Some(wizard_tokens(kind, &values));
+                        } else {
+                            wizard.step = 1;
+                            wizard.input = wizard.values[wizard.edit_field].clone();
+                        }
+                    }
+                    _ => {}
+                }
+            } else {
+                match key.code {
+                    KeyCode::Esc => {
+                        wizard.step = 0;
+                        wizard.input.clear();
+                    }
+                    KeyCode::Char(character) => wizard.input.push(character),
+                    KeyCode::Backspace => {
+                        wizard.input.pop();
+                    }
+                    KeyCode::Enter => {
+                        wizard.values[wizard.edit_field] = std::mem::take(&mut wizard.input);
+                        wizard.step = 0;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if let Some(tokens) = execute {
+            self.wizard = None;
+            self.execute_tokens(tokens);
+        }
+        false
+    }
+
+    fn handle_create_board_key(&mut self, key: KeyEvent) -> bool {
+        let mut execute = None;
+        if let Some(wizard) = &mut self.wizard {
+            if wizard.step == 0 {
+                match key.code {
+                    KeyCode::Up => {
+                        wizard.edit_field = wizard.edit_field.saturating_sub(1);
+                    }
+                    KeyCode::Down => {
+                        wizard.edit_field = (wizard.edit_field + 1).min(2);
+                    }
+                    KeyCode::Enter => {
+                        if wizard.edit_field == 2 {
+                            let values = std::mem::take(&mut wizard.values);
+                            execute = Some(wizard_tokens(WizardKind::CreateBoard, &values));
+                        } else {
+                            wizard.step = 1;
+                            wizard.input = wizard.values[wizard.edit_field].clone();
+                        }
+                    }
+                    _ => {}
+                }
+            } else {
+                match key.code {
+                    KeyCode::Char(character) => wizard.input.push(character),
+                    KeyCode::Backspace => {
+                        wizard.input.pop();
+                    }
+                    KeyCode::Enter => {
+                        wizard.values[wizard.edit_field] = std::mem::take(&mut wizard.input);
+                        wizard.step = 0;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if let Some(tokens) = execute {
+            self.wizard = None;
+            self.execute_tokens(tokens);
+        }
+        false
+    }
+
+    fn handle_edit_board_key(&mut self, key: KeyEvent) -> bool {
+        let mut status = None;
+        if let Some(wizard) = &mut self.wizard {
+            if wizard.step == 0 {
+                match key.code {
+                    KeyCode::Up => {
+                        wizard.edit_field = wizard.edit_field.saturating_sub(1);
+                    }
+                    KeyCode::Down => {
+                        wizard.edit_field = (wizard.edit_field + 1).min(3);
+                    }
+                    KeyCode::Enter => {
+                        wizard.step = 1;
+                        wizard.input = wizard.values[wizard.edit_field].clone();
+                    }
+                    _ => {}
+                }
+            } else {
+                match key.code {
+                    KeyCode::Char(character) => wizard.input.push(character),
+                    KeyCode::Backspace => {
+                        wizard.input.pop();
+                    }
+                    KeyCode::Enter => {
+                        let value = std::mem::take(&mut wizard.input);
+                        let old_name = wizard.values[0].clone();
+                        let old_revision = wizard.values[1].clone();
+                        let connection = match open_database(&database_path(&self.data_dir)) {
+                            Ok(connection) => connection,
+                            Err(error) => {
+                                self.status = error.to_string();
+                                return false;
+                            }
+                        };
+                        let result = match wizard.edit_field {
+                            0 => connection.execute(
+                                "UPDATE boards SET name = ?1, updated_at = CURRENT_TIMESTAMP WHERE name = ?2",
+                                params![value.clone(), old_name.clone()],
+                            ),
+                            1 => connection.execute(
+                                "UPDATE board_revisions SET name = ?1
+                                 WHERE board_id = (SELECT id FROM boards WHERE name = ?2)
+                                   AND name = ?3",
+                                params![value.clone(), old_name.clone(), old_revision.clone()],
+                            ),
+                            2 => connection.execute(
+                                "UPDATE boards SET description = ?1, updated_at = CURRENT_TIMESTAMP WHERE name = ?2",
+                                params![value.clone(), old_name.clone()],
+                            ),
+                            3 => connection.execute(
+                                "UPDATE board_revisions SET source_file = ?1
+                                 WHERE board_id = (SELECT id FROM boards WHERE name = ?2)
+                                   AND name = ?3",
+                                params![value.clone(), old_name.clone(), old_revision.clone()],
+                            ),
+                            _ => Ok(0),
+                        };
+                        match result {
+                            Ok(_) => {
+                                wizard.values[wizard.edit_field] = value;
+                                wizard.step = 0;
+                                let _ = self.refresh();
+                            }
+                            Err(error) => status = Some(error.to_string()),
+                        }
+                        let _ = old_revision;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if let Some(status) = status {
+            self.status = status;
+        }
+        false
+    }
+
+    fn handle_update_build_status_key(&mut self, key: KeyEvent) -> bool {
+        if let Some(wizard) = &mut self.wizard {
+            match key.code {
+                KeyCode::Up => {
+                    wizard.selected_option = wizard.selected_option.saturating_sub(1);
+                }
+                KeyCode::Down => {
+                    wizard.selected_option =
+                        (wizard.selected_option + 1).min(wizard.options.len().saturating_sub(1));
+                }
+                KeyCode::Enter => {
+                    let order_id = wizard.values[0].parse::<i64>().ok();
+                    let status = wizard.options.get(wizard.selected_option).cloned();
+                    if status.as_deref() == Some("perda") {
+                        if let Some(order_id) = order_id {
+                            let order_id = order_id.to_string();
+                            self.wizard = None;
+                            self.start_build_loss(order_id);
+                        }
+                        return false;
+                    }
+                    if let (Some(order_id), Some(status)) = (order_id, status) {
+                        let connection = match open_database(&database_path(&self.data_dir)) {
+                            Ok(connection) => connection,
+                            Err(error) => {
+                                self.status = error.to_string();
+                                return false;
+                            }
+                        };
+                        match build::update_status(&connection, order_id, &status) {
+                            Ok(message) => {
+                                self.wizard = None;
+                                if let Err(error) = self.refresh() {
+                                    self.status = error.to_string();
+                                } else {
+                                    self.status = message;
+                                }
+                            }
+                            Err(error) => self.status = error.to_string(),
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
+    fn handle_purchase_status_key(&mut self, key: KeyEvent) -> bool {
+        if let Some(wizard) = &mut self.wizard {
+            match key.code {
+                KeyCode::Esc => self.wizard = None,
+                KeyCode::Up => {
+                    wizard.selected_option = wizard.selected_option.saturating_sub(1);
+                }
+                KeyCode::Down => {
+                    wizard.selected_option =
+                        (wizard.selected_option + 1).min(wizard.options.len().saturating_sub(1));
+                }
+                KeyCode::Enter => {
+                    let list_id = wizard.values[0].parse::<i64>().ok();
+                    let status = wizard.options.get(wizard.selected_option).cloned();
+                    if let (Some(list_id), Some(status)) = (list_id, status) {
+                        let connection = match open_database(&database_path(&self.data_dir)) {
+                            Ok(connection) => connection,
+                            Err(error) => {
+                                self.status = error.to_string();
+                                return false;
+                            }
+                        };
+                        match bom::update_purchase_status(&connection, list_id, &status) {
+                            Ok(message) => {
+                                self.wizard = None;
+                                if let Err(error) = self.refresh() {
+                                    self.status = error.to_string();
+                                } else {
+                                    self.status = message;
+                                }
+                            }
+                            Err(error) => self.status = error.to_string(),
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
+    fn handle_purchase_line_edit_key(&mut self, key: KeyEvent) -> bool {
+        let mut submit = None;
+        if let Some(wizard) = &mut self.wizard {
+            match key.code {
+                KeyCode::Esc if wizard.step == 1 => {
+                    wizard.step = 0;
+                    wizard.input.clear();
+                }
+                KeyCode::Esc => self.wizard = None,
+                KeyCode::Up if wizard.step == 0 => {
+                    wizard.edit_field = wizard.edit_field.saturating_sub(1);
+                }
+                KeyCode::Down if wizard.step == 0 => {
+                    wizard.edit_field = (wizard.edit_field + 1).min(2);
+                }
+                KeyCode::Enter if wizard.step == 0 && wizard.edit_field == 2 => {
+                    submit = Some((
+                        wizard.values[0].clone(),
+                        wizard.values[1].clone(),
+                        wizard.values[3].clone(),
+                    ));
+                }
+                KeyCode::Enter if wizard.step == 0 => {
+                    wizard.step = 1;
+                    wizard.input = wizard.values[wizard.edit_field + 2].clone();
+                }
+                KeyCode::Char(character) if wizard.step == 1 => wizard.input.push(character),
+                KeyCode::Backspace if wizard.step == 1 => {
+                    wizard.input.pop();
+                }
+                KeyCode::Enter if wizard.step == 1 => {
+                    wizard.values[wizard.edit_field + 2] = std::mem::take(&mut wizard.input);
+                    wizard.step = 0;
+                }
+                _ => {}
+            }
+        }
+        if let Some((list_id, line_id, required)) = submit {
+            let list_id = list_id.parse::<i64>();
+            let line_id = line_id.parse::<i64>();
+            let required = required.parse::<f64>();
+            if let (Ok(list_id), Ok(line_id), Ok(required)) = (list_id, line_id, required) {
+                let connection = match open_database(&database_path(&self.data_dir)) {
+                    Ok(connection) => connection,
+                    Err(error) => {
+                        self.status = error.to_string();
+                        return false;
+                    }
+                };
+                match bom::update_purchase_line(&connection, list_id, line_id, required) {
+                    Ok(message) => {
+                        self.wizard = None;
+                        if let Err(error) = self.refresh() {
+                            self.status = error.to_string();
+                        } else {
+                            self.status = message;
+                        }
+                    }
+                    Err(error) => self.status = error.to_string(),
+                }
+            } else {
+                self.status = if matches!(self.language, Language::PortugueseBrazil) {
+                    "Quantidade necessária inválida.".to_owned()
+                } else {
+                    "Invalid required quantity.".to_owned()
+                };
+            }
+        }
+        false
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn handle_build_form_key(&mut self, key: KeyEvent) -> bool {
+        let mut execute = None;
+        if let Some(wizard) = &mut self.wizard {
+            let kind = wizard.kind.expect("build wizard kind");
+            if matches!(kind, WizardKind::RegisterLoss | WizardKind::PurchaseReceive)
+                && wizard.step == 2
+            {
+                match key.code {
+                    KeyCode::Up => {
+                        wizard.selected_option = wizard.selected_option.saturating_sub(1);
+                    }
+                    KeyCode::Down => {
+                        wizard.selected_option = (wizard.selected_option + 1)
+                            .min(wizard.options.len().saturating_sub(1));
+                    }
+                    KeyCode::Enter => {
+                        if let Some(component) =
+                            wizard.option_values.get(wizard.selected_option).cloned()
+                        {
+                            if kind == WizardKind::RegisterLoss {
+                                wizard.values[1] = component;
+                                wizard.edit_field = 2;
+                            } else {
+                                wizard.values[0] = component;
+                                wizard.edit_field = 1;
+                            }
+                            wizard.step = 0;
+                            wizard.input.clear();
+                            wizard.options.clear();
+                            wizard.option_values.clear();
+                        }
+                    }
+                    KeyCode::Esc => {
+                        wizard.step = 0;
+                        wizard.edit_field = 0;
+                        wizard.options.clear();
+                        wizard.option_values.clear();
+                    }
+                    _ => {}
+                }
+                return false;
+            }
+            if kind == WizardKind::PrepareBuild && wizard.step == 2 {
+                match key.code {
+                    KeyCode::Up => {
+                        wizard.selected_option = wizard.selected_option.saturating_sub(1);
+                    }
+                    KeyCode::Down => {
+                        wizard.selected_option = (wizard.selected_option + 1)
+                            .min(wizard.options.len().saturating_sub(1));
+                    }
+                    KeyCode::Enter => {
+                        if let Some(option) = wizard.option_values.get(wizard.selected_option) {
+                            let mut columns = option.split('\t');
+                            columns
+                                .next()
+                                .unwrap_or_default()
+                                .clone_into(&mut wizard.values[0]);
+                            columns
+                                .next()
+                                .unwrap_or_default()
+                                .clone_into(&mut wizard.values[1]);
+                        }
+                        wizard.step = 0;
+                        wizard.edit_field = 2;
+                        wizard.options.clear();
+                        wizard.option_values.clear();
+                    }
+                    _ => {}
+                }
+                return false;
+            }
+            let field_count = build_field_count(kind);
+            if wizard.step == 0 {
+                match key.code {
+                    KeyCode::Up => {
+                        wizard.edit_field = wizard.edit_field.saturating_sub(1);
+                    }
+                    KeyCode::Down => {
+                        wizard.edit_field = (wizard.edit_field + 1).min(field_count);
+                    }
+                    KeyCode::Enter => {
+                        if kind == WizardKind::RegisterLoss && wizard.edit_field == 1 {
+                            wizard.step = 2;
+                            wizard.selected_option = 0;
+                        } else if kind == WizardKind::RegisterLoss && wizard.edit_field == 0 {
+                            wizard.options.clear();
+                            wizard.option_values.clear();
+                            for line in self
+                                .build_orders
+                                .lines()
+                                .filter(|line| !line.trim().is_empty())
+                            {
+                                let columns = line.split('\t').collect::<Vec<_>>();
+                                if let Some(order_id) = columns.first().filter(|id| !id.is_empty())
+                                {
+                                    wizard.option_values.push((*order_id).to_owned());
+                                    wizard.options.push(format!(
+                                        "{} | {} | {}",
+                                        order_id,
+                                        columns.get(1).copied().unwrap_or("-"),
+                                        columns.get(3).copied().unwrap_or("-")
+                                    ));
+                                }
+                            }
+                            wizard.step = 2;
+                            wizard.selected_option = 0;
+                        } else if kind == WizardKind::PurchaseReceive && wizard.edit_field == 0 {
+                            wizard.options.clear();
+                            wizard.option_values.clear();
+                            for line in self
+                                .purchase_lists
+                                .lines()
+                                .filter(|line| !line.trim().is_empty())
+                            {
+                                let columns = line.split('\t').collect::<Vec<_>>();
+                                if columns.get(1) == Some(&"purchase")
+                                    && let Some(list_id) =
+                                        columns.first().and_then(|id| id.strip_prefix("purchase:"))
+                                {
+                                    wizard.option_values.push(list_id.to_owned());
+                                    wizard.options.push(format!(
+                                        "{} | {} | {}",
+                                        list_id,
+                                        columns.get(2).copied().unwrap_or("-"),
+                                        columns.get(6).copied().unwrap_or("-")
+                                    ));
+                                }
+                            }
+                            wizard.step = 2;
+                            wizard.selected_option = 0;
+                        } else if wizard.edit_field == field_count {
+                            let values = std::mem::take(&mut wizard.values);
+                            if kind == WizardKind::PrepareBuild
+                                && (values[0].trim().is_empty()
+                                    || values[1].trim().is_empty()
+                                    || !values[2].parse::<u64>().is_ok_and(|quantity| quantity > 0))
+                            {
+                                self.status = if matches!(self.language, Language::PortugueseBrazil)
+                                {
+                                    "Selecione placa/revisão e informe uma quantidade inteira maior que zero.".to_owned()
+                                } else {
+                                    "Select a board/revision and enter a positive whole quantity."
+                                        .to_owned()
+                                };
+                            } else {
+                                execute = Some(wizard_tokens(kind, &values));
+                            }
+                        } else {
+                            wizard.step = 1;
+                            wizard.input = wizard.values[wizard.edit_field].clone();
+                        }
+                    }
+                    _ => {}
+                }
+            } else {
+                match key.code {
+                    KeyCode::Char(character) => wizard.input.push(character),
+                    KeyCode::Backspace => {
+                        wizard.input.pop();
+                    }
+                    KeyCode::Enter => {
+                        wizard.values[wizard.edit_field] = std::mem::take(&mut wizard.input);
+                        wizard.step = 0;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if let Some(tokens) = execute {
+            self.wizard = None;
+            self.execute_tokens(tokens);
+        }
+        false
+    }
+
+    fn handle_stock_form_key(&mut self, key: KeyEvent) -> bool {
+        let mut execute = None;
+        if let Some(wizard) = &mut self.wizard {
+            let field_count = stock_field_count(wizard.kind.expect("stock wizard kind"));
+            if wizard.step == 2 {
+                match key.code {
+                    KeyCode::Up => {
+                        wizard.selected_option = wizard.selected_option.saturating_sub(1);
+                    }
+                    KeyCode::Down => {
+                        wizard.selected_option = (wizard.selected_option + 1)
+                            .min(wizard.options.len().saturating_sub(1));
+                    }
+                    KeyCode::Enter => {
+                        if let Some(value) =
+                            wizard.option_values.get(wizard.selected_option).cloned()
+                        {
+                            wizard.values[0] = value;
+                        }
+                        wizard.step = 0;
+                        wizard.options.clear();
+                        wizard.option_values.clear();
+                    }
+                    _ => {}
+                }
+                return false;
+            }
+            if wizard.step == 0 {
+                match key.code {
+                    KeyCode::Up => {
+                        wizard.edit_field = wizard.edit_field.saturating_sub(1);
+                    }
+                    KeyCode::Down => {
+                        wizard.edit_field = (wizard.edit_field + 1).min(field_count);
+                    }
+                    KeyCode::Enter => {
+                        if wizard.edit_field == field_count {
+                            let values = std::mem::take(&mut wizard.values);
+                            let kind = wizard.kind.expect("stock wizard kind");
+                            execute = Some(wizard_tokens(kind, &values));
+                        } else if wizard.edit_field == 0 {
+                            wizard.options.clear();
+                            wizard.option_values.clear();
+                            for line in self.parts.lines().filter(|line| !line.trim().is_empty()) {
+                                let mut columns = line.split('\t');
+                                let part = columns.next().unwrap_or_default();
+                                if part.is_empty() {
+                                    continue;
+                                }
+                                let company = columns.next().unwrap_or_default();
+                                let manufacturer = columns.next().unwrap_or_default();
+                                let mpn = columns.next().unwrap_or_default();
+                                wizard.option_values.push(part.to_owned());
+                                wizard
+                                    .options
+                                    .push(format!("{part} | {company} | {manufacturer} | {mpn}"));
+                            }
+                            wizard.selected_option = 0;
+                            wizard.step = 2;
+                        } else {
+                            wizard.step = 1;
+                            wizard.input = wizard.values[wizard.edit_field].clone();
+                        }
+                    }
+                    _ => {}
+                }
+            } else {
+                match key.code {
+                    KeyCode::Char(character) => wizard.input.push(character),
+                    KeyCode::Backspace => {
+                        wizard.input.pop();
+                    }
+                    KeyCode::Enter => {
+                        wizard.values[wizard.edit_field] = std::mem::take(&mut wizard.input);
+                        wizard.step = 0;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if let Some(tokens) = execute {
+            self.wizard = None;
+            self.execute_tokens(tokens);
         }
         false
     }
@@ -1750,47 +3016,6 @@ impl App {
                             wizard.step = 1;
                             wizard.input.clear();
                         }
-                        Some(EditAction::Alias {
-                            id,
-                            part,
-                            value,
-                            kind,
-                        }) => {
-                            wizard.kind = Some(WizardKind::UpdateAlias);
-                            wizard.values = vec![id, part, value, kind];
-                            wizard.step = 2;
-                        }
-                        Some(EditAction::Tag { part, tag }) => {
-                            wizard.kind = Some(WizardKind::UpdateTag);
-                            wizard.values = vec![part, tag];
-                            wizard.step = 2;
-                        }
-                        Some(EditAction::Parameter {
-                            id,
-                            part,
-                            name,
-                            value,
-                            unit,
-                            tolerance,
-                        }) => {
-                            wizard.kind = Some(WizardKind::UpdateParameter);
-                            wizard.values = vec![id, part, name, value, unit, tolerance];
-                            wizard.step = 2;
-                        }
-                        Some(EditAction::Reference {
-                            id,
-                            part,
-                            kind,
-                            title,
-                            url,
-                            local_path,
-                            description,
-                        }) => {
-                            wizard.kind = Some(WizardKind::UpdateReference);
-                            wizard.values =
-                                vec![id, part, kind, title, url, local_path, description];
-                            wizard.step = 2;
-                        }
                         Some(EditAction::NewAlias { part }) => {
                             wizard.kind = Some(WizardKind::AddAlias);
                             wizard.values = vec![part];
@@ -1811,6 +3036,12 @@ impl App {
                             wizard.values = vec![part];
                             wizard.step = 1;
                         }
+                        Some(action) => {
+                            if let Some(value) = edit_action_value(&action) {
+                                wizard.step = 1;
+                                wizard.input = value;
+                            }
+                        }
                         None => {}
                     },
                     _ => {}
@@ -1823,11 +3054,20 @@ impl App {
                     }
                     KeyCode::Enter => {
                         let value = std::mem::take(&mut wizard.input);
-                        if let Some(EditAction::Part(value_index)) =
-                            wizard.edit_actions.get(wizard.edit_field)
-                        {
-                            wizard.values[value_index + 1] = value;
-                            tokens = Some(wizard_tokens(WizardKind::EditPart, &wizard.values));
+                        if let Some(action) = wizard.edit_actions.get(wizard.edit_field).cloned() {
+                            match action {
+                                EditAction::Part(value_index) => {
+                                    wizard.values[value_index + 1] = value;
+                                    tokens =
+                                        Some(wizard_tokens(WizardKind::EditPart, &wizard.values));
+                                }
+                                action => {
+                                    if let Some(updated) = edit_action_update_tokens(action, &value)
+                                    {
+                                        tokens = Some(updated);
+                                    }
+                                }
+                            }
                         }
                     }
                     _ => {}
@@ -1891,6 +3131,41 @@ impl App {
     }
 
     fn execute_tokens(&mut self, tokens: Vec<String>) {
+        let show_stock_history = tokens
+            .first()
+            .is_some_and(|command| command == "stock-history");
+        let is_prepare_build = tokens.first().is_some_and(|command| command == "build")
+            && tokens.get(1).is_some_and(|command| command == "prepare");
+        if is_prepare_build {
+            let board = token_option(&tokens, "--board");
+            let revision = token_option(&tokens, "--revision");
+            let quantity = token_option(&tokens, "--quantity");
+            if let (Some(board), Some(revision), Some(quantity)) = (board, revision, quantity)
+                && let Ok(quantity) = quantity.parse::<f64>()
+            {
+                let connection = match open_database(&database_path(&self.data_dir)) {
+                    Ok(connection) => connection,
+                    Err(error) => {
+                        self.status = error.to_string();
+                        return;
+                    }
+                };
+                match build::prepare(&connection, &board, &revision, quantity) {
+                    Ok(output) => {
+                        if let Err(error) = self.refresh() {
+                            self.status = error.to_string();
+                        } else {
+                            self.selected_row = 0;
+                            self.detail = None;
+                            self.detail_scroll = 0;
+                            output.clone_into(&mut self.status);
+                        }
+                    }
+                    Err(error) => self.status = error.to_string(),
+                }
+                return;
+            }
+        }
         let mut arguments = vec![
             "--lang".to_owned(),
             match self.language {
@@ -1906,8 +3181,19 @@ impl App {
                 if let Err(error) = self.refresh() {
                     self.status = error.to_string();
                 } else {
-                    self.detail = output.contains('\n').then_some(output.clone());
+                    if is_prepare_build {
+                        self.selected_row = 0;
+                        self.detail = None;
+                        self.detail_scroll = 0;
+                        output.clone_into(&mut self.status);
+                    }
+                    if show_stock_history {
+                        self.detail = Some(output.clone());
+                    } else {
+                        self.detail = output.contains('\n').then_some(output.clone());
+                    }
                     self.detail_scroll = 0;
+                    self.detail_selected_row = 0;
                     self.status = output.replace('\n', " | ");
                 }
             }
@@ -1984,12 +3270,19 @@ fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
         Screen::Stock => 1,
         Screen::Boards => 2,
         Screen::Builds => 3,
+        Screen::Movement => 4,
     };
     let pt = matches!(app.language, Language::PortugueseBrazil);
     let tabs = Tabs::new(if pt {
-        ["1 Componentes", "2 Estoque", "3 Placas", "4 Montagens"]
+        [
+            "1 Componentes",
+            "2 Estoque",
+            "3 Placas",
+            "4 Montagens",
+            "5 Movimentação",
+        ]
     } else {
-        ["1 Parts", "2 Stock", "3 Boards", "4 Builds"]
+        ["1 Parts", "2 Stock", "3 Boards", "4 Builds", "5 Movements"]
     })
     .select(selected)
     .highlight_style(
@@ -2001,6 +3294,13 @@ fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
     frame.render_widget(tabs, layout[0]);
 
     let mut action_lines = action_menu_lines(app.language, app.screen);
+    if app.detail.as_deref().is_some_and(is_purchase_list_detail) {
+        action_lines.push(Line::from(if pt {
+            "↑↓ selecionar linha  Enter/E editar  Esc voltar"
+        } else {
+            "↑↓ select row  Enter/E edit  Esc back"
+        }));
+    }
     if let Some(search) = &app.search_line {
         action_lines.push(Line::from(vec![
             Span::raw("/"),
@@ -2033,15 +3333,25 @@ fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
     );
 
     if let Some(detail) = &app.detail {
-        let body = Paragraph::new(detail_text(detail))
-            .block(Block::default().borders(Borders::ALL).title(if pt {
-                "Detalhes"
-            } else {
-                "Details"
-            }))
-            .scroll((app.detail_scroll, 0))
-            .wrap(Wrap { trim: false });
-        frame.render_widget(body, layout[2]);
+        if is_purchase_list_detail(detail) {
+            render_purchase_list_detail_table(
+                frame,
+                layout[2],
+                detail,
+                app.detail_selected_row,
+                pt,
+            );
+        } else {
+            let body = Paragraph::new(detail_text(detail))
+                .block(Block::default().borders(Borders::ALL).title(if pt {
+                    "Detalhes"
+                } else {
+                    "Details"
+                }))
+                .scroll((app.detail_scroll, 0))
+                .wrap(Wrap { trim: false });
+            frame.render_widget(body, layout[2]);
+        }
     } else if let Some(wizard) = &app.wizard {
         let body = Paragraph::new(wizard_display(wizard, app.language, app.screen))
             .block(Block::default().borders(Borders::ALL).title(if pt {
@@ -2126,13 +3436,9 @@ fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
                 false,
             ),
             Screen::Builds => {
-                let sections = Layout::default()
-                    .direction(Direction::Vertical)
-                    .constraints([Constraint::Min(6), Constraint::Min(6)])
-                    .split(layout[2]);
                 render_table(
                     frame,
-                    sections[0],
+                    layout[2],
                     if pt { "Montagens" } else { "Builds" },
                     &app.build_orders,
                     &[
@@ -2144,46 +3450,35 @@ fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
                         if pt { "Consumido" } else { "Consumed" },
                         if pt { "Instalado" } else { "Installed" },
                         if pt { "Perdido" } else { "Lost" },
+                        if pt { "Lista" } else { "Purchase list" },
                         if pt { "Custo" } else { "Cost" },
                     ],
                     &app.filter,
                     app.column_offset,
-                    if matches!(app.build_section, BuildSection::Orders) {
-                        app.selected_row
-                    } else {
-                        usize::MAX
-                    },
-                    false,
-                );
-                render_table(
-                    frame,
-                    sections[1],
-                    if pt {
-                        "Listas de compras"
-                    } else {
-                        "Purchase lists"
-                    },
-                    &app.purchase_lists,
-                    &[
-                        "ID",
-                        if pt { "Placa" } else { "Board" },
-                        if pt { "Revisão" } else { "Revision" },
-                        "Status",
-                        if pt { "Montagem" } else { "Build" },
-                        if pt { "Linhas" } else { "Lines" },
-                        if pt { "Faltante" } else { "Missing" },
-                        if pt { "Recebido" } else { "Received" },
-                    ],
-                    &app.filter,
-                    app.column_offset,
-                    if matches!(app.build_section, BuildSection::Purchases) {
-                        app.selected_row
-                    } else {
-                        usize::MAX
-                    },
-                    false,
+                    app.selected_row,
+                    true,
                 );
             }
+            Screen::Movement => render_table(
+                frame,
+                layout[2],
+                if pt { "Movimentações" } else { "Movements" },
+                &app.purchase_lists,
+                &[
+                    "ID",
+                    if pt { "Tipo" } else { "Type" },
+                    if pt { "Componente" } else { "Component" },
+                    if pt { "Quantidade" } else { "Quantity" },
+                    if pt { "Origem" } else { "Source" },
+                    if pt { "Destino" } else { "Destination" },
+                    if pt { "Estado" } else { "Status" },
+                    if pt { "Data" } else { "Date" },
+                ],
+                &app.filter,
+                app.column_offset,
+                app.selected_row,
+                false,
+            ),
         }
     }
 
@@ -2205,7 +3500,109 @@ fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_lines)]
+fn fixed_bom_text(value: &str, width: usize) -> String {
+    let mut chars = value.chars();
+    let truncated = chars.by_ref().take(width).collect::<String>();
+    if chars.next().is_some() {
+        let ellipsis_width = width.saturating_sub(3);
+        let mut truncated = value.chars().take(ellipsis_width).collect::<String>();
+        truncated.push_str("...");
+        truncated
+    } else {
+        truncated
+    }
+}
+
+#[allow(clippy::too_many_lines)]
 fn detail_text(detail: &str) -> Text<'static> {
+    if detail.lines().any(|line| line.starts_with("list="))
+        && detail.lines().any(|line| line.starts_with("component="))
+    {
+        return purchase_list_detail_text(detail);
+    }
+    if detail
+        .lines()
+        .any(|line| line.trim() == "bom_lines" || line.trim() == "bom lines")
+    {
+        let mut lines = Vec::new();
+        let mut in_bom = false;
+        for line in detail.lines() {
+            if line.trim() == "bom_lines" || line.trim() == "bom lines" {
+                in_bom = true;
+                let pt = detail.contains("board=");
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        format!("{:<14}", if pt { "Referência" } else { "Reference" }),
+                        Style::default()
+                            .fg(Color::Cyan)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!(" | {:<18}", if pt { "Componente" } else { "Component" }),
+                        Style::default()
+                            .fg(Color::Cyan)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!(" | {:<32}", if pt { "Descrição" } else { "Description" }),
+                        Style::default()
+                            .fg(Color::Cyan)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!(" | {:>10}", if pt { "Quantidade" } else { "Quantity" }),
+                        Style::default()
+                            .fg(Color::Cyan)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!(" | {:>5}", "DNP"),
+                        Style::default()
+                            .fg(Color::Cyan)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!(" | {:>8}", if pt { "Perda" } else { "Loss" }),
+                        Style::default()
+                            .fg(Color::Cyan)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                ]));
+                continue;
+            }
+            if in_bom && line.contains('\t') {
+                let cells = line.split('\t').collect::<Vec<_>>();
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        format!("{:<14}", cells.first().copied().unwrap_or("-")),
+                        Style::default()
+                            .fg(Color::Yellow)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::raw(format!(
+                        " | {:<18}",
+                        fixed_bom_text(cells.get(1).copied().unwrap_or("-"), 18)
+                    )),
+                    Span::raw(format!(
+                        " | {:<32}",
+                        fixed_bom_text(cells.get(2).copied().unwrap_or("-"), 32)
+                    )),
+                    Span::raw(format!(" | {:>10}", cells.get(3).copied().unwrap_or("-"))),
+                    Span::raw(format!(" | {:>5}", cells.get(4).copied().unwrap_or("-"))),
+                    Span::raw(format!(" | {:>8}", cells.get(5).copied().unwrap_or("-"))),
+                ]));
+            } else if let Some((key, value)) = line.split_once('=') {
+                lines.push(Line::from(vec![
+                    Span::styled(format!("{key:<18}  =  "), Style::default().fg(Color::Gray)),
+                    Span::raw(value.to_owned()),
+                ]));
+            } else if !line.is_empty() {
+                lines.push(Line::raw(line.to_owned()));
+            }
+        }
+        return Text::from(lines);
+    }
     let width = detail
         .lines()
         .filter_map(|line| line.split_once('='))
@@ -2223,7 +3620,7 @@ fn detail_text(detail: &str) -> Text<'static> {
             if matches!(line, "aliases" | "tags" | "parameters" | "references") {
                 in_tags = line == "tags";
                 return Line::from(Span::styled(
-                    line.to_owned(),
+                    format!("\n{line}"),
                     Style::default()
                         .fg(Color::Cyan)
                         .add_modifier(Modifier::BOLD),
@@ -2247,6 +3644,220 @@ fn detail_text(detail: &str) -> Text<'static> {
     Text::from(lines)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PurchaseDetailRow {
+    line_id: String,
+    component: String,
+    required: String,
+    available: String,
+    missing: String,
+    received: String,
+    reason: String,
+}
+
+fn is_purchase_list_detail(detail: &str) -> bool {
+    detail.lines().any(|line| line.starts_with("list="))
+        && detail.lines().any(|line| line.starts_with("component="))
+}
+
+fn purchase_list_detail_rows(detail: &str) -> Vec<PurchaseDetailRow> {
+    let mut blocks = Vec::<Vec<&str>>::new();
+    let mut current = Vec::new();
+    for line in detail.lines() {
+        if line.starts_with("line=") && !current.is_empty() {
+            blocks.push(std::mem::take(&mut current));
+        }
+        if line.starts_with("line=")
+            || line.starts_with("component=")
+            || line.starts_with("required=")
+            || line.starts_with("available=")
+            || line.starts_with("missing=")
+            || line.starts_with("received=")
+            || line.starts_with("reason=")
+        {
+            current.push(line);
+        }
+    }
+    if !current.is_empty() {
+        blocks.push(current);
+    }
+
+    blocks
+        .into_iter()
+        .map(|block| PurchaseDetailRow {
+            line_id: purchase_detail_value(&block, "line="),
+            component: purchase_detail_value(&block, "component="),
+            required: purchase_detail_value(&block, "required="),
+            available: purchase_detail_value(&block, "available="),
+            missing: purchase_detail_value(&block, "missing="),
+            received: purchase_detail_value(&block, "received="),
+            reason: purchase_detail_value(&block, "reason="),
+        })
+        .collect()
+}
+
+fn purchase_detail_value(lines: &[&str], prefix: &str) -> String {
+    lines
+        .iter()
+        .find_map(|line| line.strip_prefix(prefix))
+        .unwrap_or("-")
+        .to_owned()
+}
+
+fn purchase_list_detail_text(detail: &str) -> Text<'static> {
+    let mut lines = Vec::new();
+    for line in detail.lines().take_while(|line| !line.starts_with("line=")) {
+        if !line.is_empty() {
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            lines.push(Line::from(vec![
+                Span::styled(format!("{key:<12}  =  "), Style::default().fg(Color::Gray)),
+                Span::raw(value.to_owned()),
+            ]));
+        }
+    }
+    let rows = purchase_list_detail_rows(detail);
+    if !rows.is_empty() {
+        lines.push(Line::raw(""));
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!("{:<18}", "Component"),
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!(" | {:>8}", "Required"),
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!(" | {:>9}", "Available"),
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!(" | {:>7}", "Missing"),
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!(" | {:>8}", "Received"),
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                " | Reason",
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]));
+    }
+
+    for row in rows {
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!("{:<18}", fixed_bom_text(&row.component, 18)),
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(format!(" | {:>8}", row.required)),
+            Span::raw(format!(" | {:>9}", row.available)),
+            Span::raw(format!(" | {:>7}", row.missing)),
+            Span::raw(format!(" | {:>8}", row.received)),
+            Span::raw(format!(" | {}", row.reason)),
+        ]));
+    }
+
+    Text::from(lines)
+}
+
+fn render_purchase_list_detail_table(
+    frame: &mut ratatui::Frame<'_>,
+    area: ratatui::layout::Rect,
+    detail: &str,
+    selected_row: usize,
+    pt: bool,
+) {
+    let rows = purchase_list_detail_rows(detail);
+    let list_id = detail
+        .lines()
+        .find_map(|line| line.strip_prefix("list="))
+        .unwrap_or("-");
+    let state = detail
+        .lines()
+        .find_map(|line| line.strip_prefix("state="))
+        .unwrap_or("-");
+    let table_rows = rows.iter().map(|row| {
+        Row::new([
+            Cell::from(fixed_bom_text(&row.component, 24)),
+            Cell::from(row.required.clone()),
+            Cell::from(row.available.clone()),
+            Cell::from(row.missing.clone()),
+            Cell::from(row.received.clone()),
+            Cell::from(fixed_bom_text(&row.reason, 24)),
+        ])
+    });
+    let headers = if pt {
+        [
+            "Componente",
+            "Necessário",
+            "Disponível",
+            "Faltante",
+            "Recebido",
+            "Motivo",
+        ]
+    } else {
+        [
+            "Component",
+            "Required",
+            "Available",
+            "Missing",
+            "Received",
+            "Reason",
+        ]
+    };
+    let widths = [
+        Constraint::Percentage(27),
+        Constraint::Percentage(13),
+        Constraint::Percentage(13),
+        Constraint::Percentage(13),
+        Constraint::Percentage(13),
+        Constraint::Percentage(21),
+    ];
+    let table = Table::new(table_rows, widths)
+        .header(Row::new(headers).style(Style::default().add_modifier(Modifier::BOLD)))
+        .column_spacing(1)
+        .row_highlight_style(
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        )
+        .block(Block::default().borders(Borders::ALL).title(format!(
+            "{} {} ({})",
+            if pt {
+                "Lista de compras"
+            } else {
+                "Purchase list"
+            },
+            list_id,
+            state
+        )));
+    let mut table_state = TableState::default();
+    if !rows.is_empty() {
+        table_state.select(Some(selected_row.min(rows.len() - 1)));
+    }
+    frame.render_stateful_widget(table, area, &mut table_state);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_table(
     frame: &mut ratatui::Frame<'_>,
@@ -2268,7 +3879,14 @@ fn render_table(
     let rows = raw
         .lines()
         .enumerate()
-        .filter(|(index, line)| !(skip_header && *index == 0 && line.starts_with("part\t")))
+        .filter(|(_, line)| !line.trim().is_empty())
+        .filter(|(index, line)| {
+            !(skip_header
+                && *index == 0
+                && (line.starts_with("part\t")
+                    || line.starts_with("order\t")
+                    || line.starts_with("list\t")))
+        })
         .filter(|(_, line)| {
             filter.is_empty() || line.to_lowercase().contains(&filter.to_lowercase())
         })
@@ -2279,7 +3897,11 @@ fn render_table(
                 .take(visible_headers.len())
                 .map(|value| Cell::from(display_cell(value)))
                 .collect::<Vec<_>>();
-            Row::new(cells)
+            let mut row = Row::new(cells);
+            if line.contains("purchase_list=") && !line.contains("purchase_list=0") {
+                row = row.style(Style::default().fg(Color::Red).add_modifier(Modifier::BOLD));
+            }
+            row
         })
         .collect::<Vec<_>>();
     let widths = visible_headers
@@ -2293,12 +3915,24 @@ fn render_table(
         .collect::<Vec<_>>();
     let styled_rows = rows.into_iter().enumerate().map(|(index, row)| {
         if index == selected_row {
-            row.style(
+            let linked = raw
+                .lines()
+                .filter(|line| !line.trim().is_empty())
+                .nth(index)
+                .is_some_and(|line| {
+                    line.contains("purchase_list=") && !line.contains("purchase_list=0")
+                });
+            row.style(if linked {
+                Style::default()
+                    .fg(Color::Red)
+                    .bg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD)
+            } else {
                 Style::default()
                     .fg(Color::Black)
                     .bg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD),
-            )
+                    .add_modifier(Modifier::BOLD)
+            })
         } else {
             row
         }
@@ -2318,7 +3952,11 @@ fn render_table(
 }
 
 fn sort_raw_lines(raw: &mut String, column: usize, descending: bool) {
-    let mut lines = raw.lines().map(str::to_owned).collect::<Vec<_>>();
+    let mut lines = raw
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
     lines.sort_by(|left, right| {
         let left_value = left.split('\t').nth(column).unwrap_or_default().trim();
         let right_value = right.split('\t').nth(column).unwrap_or_default().trim();
@@ -2338,7 +3976,7 @@ fn sort_raw_lines(raw: &mut String, column: usize, descending: bool) {
 }
 
 fn display_cell(value: &str) -> String {
-    [
+    let value = [
         "list=",
         "board=",
         "revision=",
@@ -2350,12 +3988,25 @@ fn display_cell(value: &str) -> String {
     ]
     .iter()
     .find_map(|prefix| value.strip_prefix(prefix))
-    .map_or_else(|| value.to_owned(), str::to_owned)
+    .map_or_else(|| value.to_owned(), str::to_owned);
+    if let Some((whole, fraction)) = value.split_once('.')
+        && fraction.chars().all(|character| character == '0')
+        && whole.parse::<i128>().is_ok()
+    {
+        return whole.to_owned();
+    }
+    value
 }
 
 fn selected_line<'a>(raw: &'a str, row_index: usize, filter: &str) -> Option<&'a str> {
     let filter = filter.to_lowercase();
     raw.lines()
+        .filter(|line| !line.trim().is_empty())
+        .filter(|line| {
+            !line.starts_with("order\t")
+                && !line.starts_with("part\t")
+                && !line.starts_with("list\t")
+        })
         .filter(|line| filter.is_empty() || line.to_lowercase().contains(&filter))
         .nth(row_index)
 }
@@ -2373,14 +4024,58 @@ fn selected_board(raw: &str, row_index: usize, filter: &str) -> Option<(String, 
 }
 
 fn selected_purchase_list_id(raw: &str, row_index: usize, filter: &str) -> Option<String> {
-    selected_line(raw, row_index, filter)?
-        .split('\t')
+    let line = selected_line(raw, row_index, filter)?;
+    let columns = line.split('\t').collect::<Vec<_>>();
+    columns
+        .iter()
         .find_map(|column| column.strip_prefix("list="))
         .map(str::to_owned)
+        .or_else(|| {
+            columns
+                .first()
+                .and_then(|column| column.strip_prefix("purchase:"))
+                .map(str::to_owned)
+        })
+        .or_else(|| {
+            (columns.get(1) == Some(&"receipt"))
+                .then(|| columns.last().copied())
+                .flatten()
+                .filter(|value| *value != "-")
+                .map(str::to_owned)
+        })
+}
+
+fn selected_movement(
+    raw: &str,
+    row_index: usize,
+    filter: &str,
+) -> Option<(String, String, String, String)> {
+    let columns = selected_line(raw, row_index, filter)?
+        .split('\t')
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    Some((
+        columns.first()?.clone(),
+        columns.get(1)?.clone(),
+        columns.get(6)?.clone(),
+        columns.get(8).cloned().unwrap_or_else(|| "-".to_owned()),
+    ))
 }
 
 fn selected_build_order_id(raw: &str, row_index: usize, filter: &str) -> Option<String> {
     selected_first_column(raw, row_index, filter)
+}
+
+fn selected_build_order_status(
+    raw: &str,
+    row_index: usize,
+    filter: &str,
+) -> Option<(String, String)> {
+    let columns = selected_line(raw, row_index, filter)?
+        .split('\t')
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    Some((columns.first()?.clone(), columns.get(3)?.clone()))
 }
 
 fn selected_build_board_revision(
@@ -2388,15 +4083,25 @@ fn selected_build_board_revision(
     row_index: usize,
     filter: &str,
 ) -> Option<(String, String)> {
-    let mut columns = selected_line(raw, row_index, filter)?.split('\t');
-    Some((columns.nth(1)?.to_owned(), columns.next()?.to_owned()))
+    let columns = selected_line(raw, row_index, filter)?
+        .split('\t')
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    Some((columns.get(1)?.clone(), columns.get(2)?.clone()))
 }
 
 fn visible_row_count(raw: &str, filter: &str, skip_header: bool) -> usize {
     let filter = filter.to_lowercase();
     raw.lines()
         .enumerate()
-        .filter(|(index, line)| !(skip_header && *index == 0 && line.starts_with("part\t")))
+        .filter(|(_, line)| !line.trim().is_empty())
+        .filter(|(index, line)| {
+            !(skip_header
+                && *index == 0
+                && (line.starts_with("part\t")
+                    || line.starts_with("order\t")
+                    || line.starts_with("list\t")))
+        })
         .filter(|(_, line)| !line.starts_with("No "))
         .filter(|(_, line)| filter.is_empty() || line.to_lowercase().contains(&filter))
         .count()
@@ -2424,6 +4129,12 @@ fn action_menu_text(language: Language, screen: Screen) -> String {
         }
         (Screen::Builds, false) => {
             "pLan, pRepare, reserVe, consume, Damage/loss, cAncel, reporT. Tab switches purchases; rEceive, Show and UpDate purchases."
+        }
+        (Screen::Movement, true) => {
+            "Adicionar chegada, Editar entrada, Deletar entrada, Visualizar lista."
+        }
+        (Screen::Movement, false) => {
+            "Add receipt, Edit receipt, Delete receipt, View purchase list."
         }
     };
     text.to_owned()
@@ -2626,6 +4337,22 @@ fn legacy_action_menu_lines(language: Language, screen: Screen) -> Vec<Line<'sta
                 Span::raw(" operate the list"),
             ]),
         ],
+        (Screen::Movement, true) => vec![Line::from(vec![
+            shortcut("A"),
+            Span::raw(" adicionar, "),
+            shortcut("E"),
+            Span::raw(" editar status, "),
+            shortcut("V"),
+            Span::raw(" visualizar componentes"),
+        ])],
+        (Screen::Movement, false) => vec![Line::from(vec![
+            shortcut("A"),
+            Span::raw(" add, "),
+            shortcut("E"),
+            Span::raw(" edit status, "),
+            shortcut("V"),
+            Span::raw(" view components"),
+        ])],
     }
 }
 
@@ -2698,6 +4425,497 @@ fn wizard_display(wizard: &Wizard, language: Language, screen: Screen) -> String
             } else {
                 "Choose an option or press Esc."
             }
+        );
+    }
+    if matches!(wizard.kind, Some(WizardKind::BoardAddMenu)) {
+        if matches!(screen, Screen::Movement) {
+            let rows = wizard
+                .options
+                .iter()
+                .enumerate()
+                .map(|(index, option)| {
+                    let marker = if index == wizard.selected_option {
+                        ">"
+                    } else {
+                        " "
+                    };
+                    format!("{marker} {option}")
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            return format!(
+                "{}\n\n{}\n\n{}",
+                if pt {
+                    "Adicionar movimentação"
+                } else {
+                    "Add movement"
+                },
+                rows,
+                if pt {
+                    "↑↓ selecionar  Enter confirmar  Esc cancelar"
+                } else {
+                    "↑↓ select  Enter confirm  Esc cancel"
+                }
+            );
+        }
+        return if matches!(language, Language::PortugueseBrazil) {
+            "Adicionar placa\n\nC Criar placa\nI Incluir BOM CSV\nX Incluir BOM XML\n\nC/I/X selecionar  Esc cancelar".to_owned()
+        } else {
+            "Add board\n\nC Create board\nI Include CSV BOM\nX Include XML BOM\n\nC/I/X select  Esc cancel".to_owned()
+        };
+    }
+    if matches!(wizard.kind, Some(WizardKind::UpdateBuildStatus)) {
+        let current = wizard.values.get(1).map_or("-", String::as_str);
+        let rows = wizard
+            .options
+            .iter()
+            .enumerate()
+            .map(|(index, status)| {
+                let marker = if index == wizard.selected_option {
+                    ">"
+                } else {
+                    " "
+                };
+                format!("{marker} {status}")
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        return format!(
+            "{}\n\n{}: {}\n{}: {}\n\n{}\n\n{}",
+            if matches!(screen, Screen::Movement) {
+                if pt {
+                    "Editar status da compra"
+                } else {
+                    "Edit purchase status"
+                }
+            } else if pt {
+                "Editar status da montagem"
+            } else {
+                "Edit build status"
+            },
+            if matches!(screen, Screen::Movement) {
+                if pt { "Lista" } else { "List" }
+            } else if pt {
+                "Ordem"
+            } else {
+                "Order"
+            },
+            wizard.values.first().map_or("-", String::as_str),
+            if pt { "Status atual" } else { "Current status" },
+            current,
+            rows,
+            if pt {
+                "↑↓ selecionar status  Enter aplicar  Esc cancelar"
+            } else {
+                "↑↓ select status  Enter apply  Esc cancel"
+            }
+        );
+    }
+    if matches!(wizard.kind, Some(WizardKind::UpdatePurchaseLine)) {
+        let fields = if pt {
+            ["Componente", "Quantidade necessária", "Confirmar"]
+        } else {
+            ["Component", "Required quantity", "Confirm"]
+        };
+        if wizard.step == 0 {
+            let rows = fields
+                .iter()
+                .enumerate()
+                .map(|(index, field)| {
+                    let marker = if index == wizard.edit_field { ">" } else { " " };
+                    if index == 2 {
+                        format!("{marker} {field}")
+                    } else {
+                        format!(
+                            "{marker} {field}: {}",
+                            wizard.values.get(index + 2).map_or("", String::as_str)
+                        )
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            return format!(
+                "{}\n\n{}\n\n{}",
+                if pt {
+                    "Editar componente da compra"
+                } else {
+                    "Edit purchase component"
+                },
+                rows,
+                if pt {
+                    "↑↓ selecionar  Enter editar/aplicar  Esc cancelar"
+                } else {
+                    "↑↓ select  Enter edit/apply  Esc cancel"
+                }
+            );
+        }
+        return format!(
+            "{}\n\n{}: {}\n\n{}: {}",
+            if pt {
+                "Editar componente da compra"
+            } else {
+                "Edit purchase component"
+            },
+            fields[wizard.edit_field],
+            wizard
+                .values
+                .get(wizard.edit_field + 2)
+                .map_or("", String::as_str),
+            if pt { "Novo valor" } else { "New value" },
+            wizard.input
+        );
+    }
+    if matches!(
+        wizard.kind,
+        Some(WizardKind::ImportBom | WizardKind::ImportBomXml)
+    ) {
+        let kind = wizard.kind.expect("BOM import kind");
+        let fields: Vec<&str> = if matches!(kind, WizardKind::ImportBom) {
+            if pt {
+                vec!["Placa", "Revisão", "Arquivo CSV", "Confirmar"]
+            } else {
+                vec!["Board", "Revision", "CSV file", "Confirm"]
+            }
+        } else if pt {
+            vec!["Placa", "Revisão", "Arquivo XML", "Confirmar"]
+        } else {
+            vec!["Board", "Revision", "XML file", "Confirm"]
+        };
+        if wizard.step == 0 {
+            let rows = fields
+                .iter()
+                .enumerate()
+                .map(|(index, field)| {
+                    let marker = if index == wizard.edit_field { ">" } else { " " };
+                    if index == 3 {
+                        format!("{marker} {field}")
+                    } else {
+                        format!(
+                            "{marker} {field}: {}",
+                            wizard.values.get(index).map_or("", String::as_str)
+                        )
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            return format!(
+                "{}\n\n{}\n\n{}",
+                wizard_title(kind, language),
+                rows,
+                if pt {
+                    "↑↓ selecionar campo  Enter editar  Esc cancelar"
+                } else {
+                    "↑↓ select field  Enter edit  Esc cancel"
+                }
+            );
+        }
+        return format!(
+            "{}\n\n{}: {}\n{}\n\n{}",
+            wizard_title(kind, language),
+            if pt { "Campo" } else { "Field" },
+            fields[wizard.edit_field],
+            if pt { "Valor" } else { "Value" },
+            wizard.input
+        );
+    }
+    if matches!(
+        wizard.kind,
+        Some(WizardKind::ReceiveStock | WizardKind::IssueStock | WizardKind::MoveStock)
+    ) {
+        let kind = wizard.kind.expect("stock wizard kind");
+        let fields = stock_field_labels(kind, language);
+        if wizard.step == 2 {
+            let rows = wizard
+                .options
+                .iter()
+                .enumerate()
+                .map(|(index, option)| {
+                    let marker = if index == wizard.selected_option {
+                        ">"
+                    } else {
+                        " "
+                    };
+                    format!("{marker} {option}")
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            return format!(
+                "{}\n\n{}\n\n{}",
+                if pt {
+                    "Selecionar componente"
+                } else {
+                    "Select component"
+                },
+                if rows.is_empty() {
+                    if pt {
+                        "Nenhum componente cadastrado."
+                    } else {
+                        "No components registered."
+                    }
+                    .to_owned()
+                } else {
+                    rows
+                },
+                if pt {
+                    "↑↓ selecionar  Enter confirmar  Esc voltar"
+                } else {
+                    "↑↓ select  Enter confirm  Esc back"
+                }
+            );
+        }
+        if wizard.step == 0 {
+            let mut rows = fields
+                .iter()
+                .enumerate()
+                .map(|(index, field)| {
+                    let marker = if index == wizard.edit_field { ">" } else { " " };
+                    format!(
+                        "{marker} {field}: {}",
+                        wizard.values.get(index).map_or("", String::as_str)
+                    )
+                })
+                .collect::<Vec<_>>();
+            rows.push(format!(
+                "{} {}",
+                if wizard.edit_field == fields.len() {
+                    ">"
+                } else {
+                    " "
+                },
+                if pt { "Confirmar" } else { "Confirm" }
+            ));
+            return format!(
+                "{}\n\n{}\n\n{}",
+                wizard_title(kind, language),
+                rows.join("\n"),
+                if pt {
+                    "↑↓ selecionar campo  Enter editar  Esc cancelar"
+                } else {
+                    "↑↓ select field  Enter edit  Esc cancel"
+                }
+            );
+        }
+        return format!(
+            "{}\n\n{}: {}\n{}\n\n{}",
+            wizard_title(kind, language),
+            if pt { "Campo" } else { "Field" },
+            fields[wizard.edit_field],
+            if pt { "Valor" } else { "Value" },
+            wizard.input
+        );
+    }
+    if matches!(
+        wizard.kind,
+        Some(WizardKind::CreateBoard | WizardKind::EditBoard)
+    ) {
+        let fields: Vec<&str> = if matches!(wizard.kind, Some(WizardKind::CreateBoard)) {
+            if pt {
+                vec!["Nome da placa", "Descrição (opcional)", "Confirmar"]
+            } else {
+                vec!["Board name", "Description (optional)", "Confirm"]
+            }
+        } else if pt {
+            vec![
+                "Nome da placa",
+                "Revisão",
+                "Descrição",
+                "Arquivo fonte",
+                "Confirmar",
+            ]
+        } else {
+            vec![
+                "Board name",
+                "Revision",
+                "Description",
+                "Source file",
+                "Confirm",
+            ]
+        };
+        if wizard.step == 0 {
+            let field_count = fields.len().saturating_sub(1);
+            let rows = fields
+                .iter()
+                .enumerate()
+                .map(|(index, field)| {
+                    let marker = if index == wizard.edit_field { ">" } else { " " };
+                    if index == field_count {
+                        format!("{marker} {field}")
+                    } else {
+                        format!(
+                            "{marker} {field}: {}",
+                            wizard.values.get(index).map_or("", String::as_str)
+                        )
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            return format!(
+                "{}\n\n{}\n\n{}",
+                wizard_title(wizard.kind.expect("board wizard kind"), language),
+                rows,
+                if pt {
+                    "↑↓ selecionar campo  Enter editar  Esc cancelar"
+                } else {
+                    "↑↓ select field  Enter edit  Esc cancel"
+                }
+            );
+        }
+        return format!(
+            "{}\n\n{}: {}\n{}\n\n{}",
+            wizard_title(wizard.kind.expect("board wizard kind"), language),
+            if pt { "Campo" } else { "Field" },
+            fields[wizard.edit_field],
+            if pt { "Valor" } else { "Value" },
+            wizard.input
+        );
+    }
+    if matches!(
+        wizard.kind,
+        Some(
+            WizardKind::PlanBuild
+                | WizardKind::PrepareBuild
+                | WizardKind::ReserveBuild
+                | WizardKind::ConsumeBuild
+                | WizardKind::RegisterLoss
+                | WizardKind::PurchaseReceive
+                | WizardKind::UpdatePurchaseLine
+        )
+    ) {
+        let kind = wizard.kind.expect("build wizard kind");
+        if matches!(kind, WizardKind::RegisterLoss | WizardKind::PurchaseReceive)
+            && wizard.step == 2
+        {
+            let rows = wizard
+                .options
+                .iter()
+                .enumerate()
+                .map(|(index, component)| {
+                    let marker = if index == wizard.selected_option {
+                        ">"
+                    } else {
+                        " "
+                    };
+                    format!("{marker} {component}")
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            return format!(
+                "{}\n\n{}\n\n{}",
+                if kind == WizardKind::RegisterLoss {
+                    if pt {
+                        "Selecionar componente da BOM"
+                    } else {
+                        "Select BOM component"
+                    }
+                } else if pt {
+                    "Selecionar ordem de compra"
+                } else {
+                    "Select purchase order"
+                },
+                if rows.is_empty() {
+                    if pt {
+                        if kind == WizardKind::RegisterLoss {
+                            "Nenhum componente disponível na BOM."
+                        } else {
+                            "Nenhuma ordem de compra disponível."
+                        }
+                    } else {
+                        if kind == WizardKind::RegisterLoss {
+                            "No components available in the BOM."
+                        } else {
+                            "No purchase orders available."
+                        }
+                    }
+                    .to_owned()
+                } else {
+                    rows
+                },
+                if pt {
+                    "↑↓ selecionar  Enter confirmar  Esc voltar"
+                } else {
+                    "↑↓ select  Enter confirm  Esc back"
+                }
+            );
+        }
+        if kind == WizardKind::PrepareBuild && wizard.step == 2 {
+            let rows = wizard
+                .options
+                .iter()
+                .enumerate()
+                .map(|(index, option)| {
+                    let marker = if index == wizard.selected_option {
+                        ">"
+                    } else {
+                        " "
+                    };
+                    format!("{marker} {option}")
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            return format!(
+                "{}\n\n{}\n\n{}",
+                if pt {
+                    "Selecionar placa e revisão"
+                } else {
+                    "Select board and revision"
+                },
+                if rows.is_empty() {
+                    if pt {
+                        "Nenhuma placa cadastrada."
+                    } else {
+                        "No boards registered."
+                    }
+                    .to_owned()
+                } else {
+                    rows
+                },
+                if pt {
+                    "↑↓ selecionar  Enter confirmar  Esc cancelar"
+                } else {
+                    "↑↓ select  Enter confirm  Esc cancel"
+                }
+            );
+        }
+        let fields = build_field_labels(kind, language);
+        if wizard.step == 0 {
+            let mut rows = fields
+                .iter()
+                .enumerate()
+                .map(|(index, field)| {
+                    let marker = if index == wizard.edit_field { ">" } else { " " };
+                    format!(
+                        "{marker} {field}: {}",
+                        wizard.values.get(index).map_or("", String::as_str)
+                    )
+                })
+                .collect::<Vec<_>>();
+            rows.push(format!(
+                "{} {}",
+                if wizard.edit_field == fields.len() {
+                    ">"
+                } else {
+                    " "
+                },
+                if pt { "Confirmar" } else { "Confirm" }
+            ));
+            return format!(
+                "{}\n\n{}\n\n{}",
+                wizard_title(kind, language),
+                rows.join("\n"),
+                if pt {
+                    "↑↓ selecionar campo  Enter editar  Esc cancelar"
+                } else {
+                    "↑↓ select field  Enter edit  Esc cancel"
+                }
+            );
+        }
+        return format!(
+            "{}\n\n{}: {}\n{}\n\n{}",
+            wizard_title(kind, language),
+            if pt { "Campo" } else { "Field" },
+            fields[wizard.edit_field],
+            if pt { "Valor" } else { "Value" },
+            wizard.input
         );
     }
     if matches!(wizard.kind, Some(WizardKind::AddPart)) {
@@ -2820,6 +5038,113 @@ fn wizard_display(wizard: &Wizard, language: Language, screen: Screen) -> String
     )
 }
 
+const fn stock_field_count(kind: WizardKind) -> usize {
+    match kind {
+        WizardKind::ReceiveStock | WizardKind::IssueStock | WizardKind::MoveStock => 4,
+        _ => 0,
+    }
+}
+
+const fn build_field_count(kind: WizardKind) -> usize {
+    match kind {
+        WizardKind::PrepareBuild
+        | WizardKind::ReserveBuild
+        | WizardKind::UpdatePurchaseLine
+        | WizardKind::PlanBuild => 3,
+        WizardKind::BomContents | WizardKind::ConsumeBuild => 2,
+        WizardKind::RegisterLoss => 4,
+        WizardKind::PurchaseReceive => 6,
+        _ => 0,
+    }
+}
+
+fn build_field_labels(kind: WizardKind, language: Language) -> Vec<&'static str> {
+    let pt = matches!(language, Language::PortugueseBrazil);
+    match kind {
+        WizardKind::UpdateBuildStatus => {
+            vec!["Status"]
+        }
+        WizardKind::PlanBuild | WizardKind::PrepareBuild | WizardKind::ReserveBuild => {
+            if pt {
+                vec!["Placa", "Revisão", "Quantidade"]
+            } else {
+                vec!["Board", "Revision", "Quantity"]
+            }
+        }
+        WizardKind::ConsumeBuild => {
+            if pt {
+                vec!["ID da ordem", "Quantidade"]
+            } else {
+                vec!["Order ID", "Quantity"]
+            }
+        }
+        WizardKind::RegisterLoss => {
+            if pt {
+                vec!["ID da ordem", "Componente", "Quantidade", "Motivo"]
+            } else {
+                vec!["Order ID", "Part", "Quantity", "Reason"]
+            }
+        }
+        WizardKind::PurchaseReceive => {
+            if pt {
+                vec![
+                    "ID da lista",
+                    "Componente",
+                    "Quantidade",
+                    "Local",
+                    "Lote (opcional)",
+                    "Custo unitário (opcional)",
+                ]
+            } else {
+                vec![
+                    "List ID",
+                    "Part",
+                    "Quantity",
+                    "Location",
+                    "Lot (optional)",
+                    "Unit cost (optional)",
+                ]
+            }
+        }
+        WizardKind::UpdatePurchaseLine => {
+            if pt {
+                vec!["ID da lista", "ID da linha", "Quantidade necessária"]
+            } else {
+                vec!["List ID", "Line ID", "Required quantity"]
+            }
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn stock_field_labels(kind: WizardKind, language: Language) -> [&'static str; 4] {
+    let pt = matches!(language, Language::PortugueseBrazil);
+    match kind {
+        WizardKind::ReceiveStock => {
+            if pt {
+                ["Componente", "Quantidade", "Local", "Lote (opcional)"]
+            } else {
+                ["Part", "Quantity", "Location", "Lot (optional)"]
+            }
+        }
+        WizardKind::IssueStock => {
+            if pt {
+                ["Componente", "Quantidade", "Local", "Motivo"]
+            } else {
+                ["Part", "Quantity", "Location", "Reason"]
+            }
+        }
+        WizardKind::MoveStock => {
+            if pt {
+                ["Componente", "Quantidade", "Origem", "Destino"]
+            } else {
+                ["Part", "Quantity", "From", "To"]
+            }
+        }
+        _ => ["", "", "", ""],
+    }
+}
+
 fn add_part_field_labels(language: Language) -> [&'static str; 18] {
     if matches!(language, Language::PortugueseBrazil) {
         [
@@ -2900,38 +5225,24 @@ fn edit_action_display(action: &EditAction, values: &[String], language: Languag
             labels[*index],
             values.get(index + 1).map_or("", String::as_str)
         ),
-        EditAction::Alias { value, kind, .. } => format!("Alias: {value} ({kind})"),
-        EditAction::Tag { tag, .. } => format!("Tag: {tag}"),
-        EditAction::Parameter {
-            name,
-            value,
-            unit,
-            tolerance,
-            ..
-        } => {
-            let suffix = if tolerance.is_empty() {
-                String::new()
-            } else {
-                format!(" ±{tolerance}")
-            };
-            format!(
-                "{}: {name}={value} {}{suffix}",
-                if matches!(language, Language::PortugueseBrazil) {
-                    "Parâmetro"
-                } else {
-                    "Parameter"
-                },
-                unit
-            )
+        EditAction::AliasValue { value, .. } => format!("Alias: {value}"),
+        EditAction::AliasKind { kind, .. } => format!("Tipo do alias: {kind}"),
+        EditAction::TagValue { tag, .. } => format!("Tag: {tag}"),
+        EditAction::ParameterName { name, .. } => format!("Nome do parâmetro: {name}"),
+        EditAction::ParameterValue { value, .. } => format!("Valor do parâmetro: {value}"),
+        EditAction::ParameterUnit { unit, .. } => format!("Unidade do parâmetro: {unit}"),
+        EditAction::ParameterTolerance { tolerance, .. } => {
+            format!("Tolerância do parâmetro: {tolerance}")
         }
-        EditAction::Reference { kind, title, .. } => format!(
-            "{}: {title} [{kind}]",
-            if matches!(language, Language::PortugueseBrazil) {
-                "Referência"
-            } else {
-                "Reference"
-            }
-        ),
+        EditAction::ReferenceType { kind, .. } => format!("Tipo da referência: {kind}"),
+        EditAction::ReferenceTitle { title, .. } => format!("Título da referência: {title}"),
+        EditAction::ReferenceUrl { url, .. } => format!("URL da referência: {url}"),
+        EditAction::ReferenceLocalPath { local_path, .. } => {
+            format!("Arquivo local da referência: {local_path}")
+        }
+        EditAction::ReferenceDescription { description, .. } => {
+            format!("Descrição da referência: {description}")
+        }
         EditAction::NewAlias { .. } => {
             if matches!(language, Language::PortugueseBrazil) {
                 "Novo alias".to_owned()
@@ -2963,10 +5274,194 @@ fn edit_action_display(action: &EditAction, values: &[String], language: Languag
     }
 }
 
+fn edit_action_value(action: &EditAction) -> Option<String> {
+    match action {
+        EditAction::AliasValue { value, .. }
+        | EditAction::AliasKind { kind: value, .. }
+        | EditAction::TagValue { tag: value, .. }
+        | EditAction::ParameterValue { value, .. } => Some(value.clone()),
+        EditAction::ParameterName { name, .. } => Some(name.clone()),
+        EditAction::ParameterUnit { unit, .. } => Some(unit.clone()),
+        EditAction::ParameterTolerance { tolerance, .. } => Some(tolerance.clone()),
+        EditAction::ReferenceType { kind, .. } => Some(kind.clone()),
+        EditAction::ReferenceTitle { title, .. } => Some(title.clone()),
+        EditAction::ReferenceUrl { url, .. } => Some(url.clone()),
+        EditAction::ReferenceLocalPath { local_path, .. } => Some(local_path.clone()),
+        EditAction::ReferenceDescription { description, .. } => Some(description.clone()),
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn edit_action_update_tokens(action: EditAction, value: &str) -> Option<Vec<String>> {
+    match action {
+        EditAction::AliasValue { id, part, kind, .. } => Some(wizard_tokens(
+            WizardKind::UpdateAlias,
+            &[id, part, value.to_owned(), kind],
+        )),
+        EditAction::AliasKind {
+            id,
+            part,
+            value: alias,
+            ..
+        } => Some(wizard_tokens(
+            WizardKind::UpdateAlias,
+            &[id, part, alias, value.to_owned()],
+        )),
+        EditAction::TagValue { part, tag } => Some(wizard_tokens(
+            WizardKind::UpdateTag,
+            &[part, tag, value.to_owned()],
+        )),
+        EditAction::ParameterName {
+            id,
+            part,
+            value: old_value,
+            unit,
+            tolerance,
+            ..
+        } => Some(wizard_tokens(
+            WizardKind::UpdateParameter,
+            &[id, part, value.to_owned(), old_value, unit, tolerance],
+        )),
+        EditAction::ParameterValue {
+            id,
+            part,
+            name,
+            unit,
+            tolerance,
+            ..
+        } => Some(wizard_tokens(
+            WizardKind::UpdateParameter,
+            &[id, part, name, value.to_owned(), unit, tolerance],
+        )),
+        EditAction::ParameterUnit {
+            id,
+            part,
+            name,
+            value: old_value,
+            tolerance,
+            ..
+        } => Some(wizard_tokens(
+            WizardKind::UpdateParameter,
+            &[id, part, name, old_value, value.to_owned(), tolerance],
+        )),
+        EditAction::ParameterTolerance {
+            id,
+            part,
+            name,
+            value: old_value,
+            unit,
+            ..
+        } => Some(wizard_tokens(
+            WizardKind::UpdateParameter,
+            &[id, part, name, old_value, unit, value.to_owned()],
+        )),
+        EditAction::ReferenceType {
+            id,
+            part,
+            title,
+            url,
+            local_path,
+            description,
+            ..
+        } => Some(wizard_tokens(
+            WizardKind::UpdateReference,
+            &[
+                id,
+                part,
+                value.to_owned(),
+                title,
+                url,
+                local_path,
+                description,
+            ],
+        )),
+        EditAction::ReferenceTitle {
+            id,
+            part,
+            kind,
+            url,
+            local_path,
+            description,
+            ..
+        } => Some(wizard_tokens(
+            WizardKind::UpdateReference,
+            &[
+                id,
+                part,
+                kind,
+                value.to_owned(),
+                url,
+                local_path,
+                description,
+            ],
+        )),
+        EditAction::ReferenceUrl {
+            id,
+            part,
+            kind,
+            title,
+            local_path,
+            description,
+            ..
+        } => Some(wizard_tokens(
+            WizardKind::UpdateReference,
+            &[
+                id,
+                part,
+                kind,
+                title,
+                value.to_owned(),
+                local_path,
+                description,
+            ],
+        )),
+        EditAction::ReferenceLocalPath {
+            id,
+            part,
+            kind,
+            title,
+            url,
+            description,
+            ..
+        } => Some(wizard_tokens(
+            WizardKind::UpdateReference,
+            &[id, part, kind, title, url, value.to_owned(), description],
+        )),
+        EditAction::ReferenceDescription {
+            id,
+            part,
+            kind,
+            title,
+            url,
+            local_path,
+            ..
+        } => Some(wizard_tokens(
+            WizardKind::UpdateReference,
+            &[id, part, kind, title, url, local_path, value.to_owned()],
+        )),
+        _ => None,
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 fn wizard_title(kind: WizardKind, language: Language) -> &'static str {
     let pt = matches!(language, Language::PortugueseBrazil);
     match kind {
+        WizardKind::UpdateBuildStatus => {
+            if pt {
+                "Alterar status da montagem"
+            } else {
+                "Update build status"
+            }
+        }
+        WizardKind::BoardAddMenu => {
+            if pt {
+                "Adicionar placa"
+            } else {
+                "Add board"
+            }
+        }
         WizardKind::ReceiveStock => {
             if pt {
                 "Receber estoque"
@@ -3049,6 +5544,13 @@ fn wizard_title(kind: WizardKind, language: Language) -> &'static str {
                 "Criar placa"
             } else {
                 "Create board"
+            }
+        }
+        WizardKind::EditBoard => {
+            if pt {
+                "Editar placa"
+            } else {
+                "Edit board"
             }
         }
         WizardKind::ImportBom => {
@@ -3299,6 +5801,8 @@ fn wizard_tokens(kind: WizardKind, values: &[String]) -> Vec<String> {
             values[0].clone(),
             "--revision".to_owned(),
             values[1].clone(),
+            "--quantity".to_owned(),
+            values[2].clone(),
         ],
         WizardKind::PrepareBuild => vec![
             "build".to_owned(),
@@ -3370,6 +5874,9 @@ fn wizard_tokens(kind: WizardKind, values: &[String]) -> Vec<String> {
                 tokens.extend(["--description".to_owned(), values[1].clone()]);
             }
             tokens
+        }
+        WizardKind::UpdateBuildStatus | WizardKind::EditBoard | WizardKind::BoardAddMenu => {
+            Vec::new()
         }
         WizardKind::ImportBom => vec![
             "bom".to_owned(),
@@ -3659,6 +6166,14 @@ fn wizard_tokens(kind: WizardKind, values: &[String]) -> Vec<String> {
     }
 }
 
+fn token_option(tokens: &[String], option: &str) -> Option<String> {
+    tokens
+        .iter()
+        .position(|token| token == option)
+        .and_then(|index| tokens.get(index + 1))
+        .cloned()
+}
+
 fn tokenize(command: &str) -> std::result::Result<Vec<String>, String> {
     let mut tokens = Vec::new();
     let mut current = String::new();
@@ -3690,12 +6205,134 @@ fn io_error(error: impl std::fmt::Display) -> AppError {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use crossterm::event::{
         KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
     };
     use ratatui::{layout::Rect, style::Modifier};
 
-    use super::{App, Language, Screen};
+    use super::{App, Language, Screen, WizardKind};
+
+    #[test]
+    fn selected_build_opens_its_board_bom() {
+        let raw = "1\tcontroller\tA\tplanned\t10\t0\t0\t0\tpurchase_list=1\t0";
+        assert_eq!(
+            super::selected_build_board_revision(raw, 0, ""),
+            Some(("controller".to_owned(), "A".to_owned()))
+        );
+        assert_eq!(
+            super::wizard_tokens(
+                super::WizardKind::BomContents,
+                &["controller".to_owned(), "A".to_owned()],
+            ),
+            vec![
+                "bom",
+                "contents",
+                "--board",
+                "controller",
+                "--revision",
+                "A"
+            ]
+        );
+    }
+
+    #[test]
+    fn detail_text_tabbed_lines_start_below_panel_title() {
+        let text = super::detail_text(
+            "movement=receipt\nquantity=2\nsource=-\ndestination=Drawer\nreason=manual\ncreated_at=2026",
+        );
+        assert!(text.lines.len() >= 6);
+    }
+
+    #[test]
+    fn purchase_list_details_render_as_component_rows() {
+        let text = super::detail_text(
+            "list=7\nstate=waiting\n\ncomponent=LM7805\nrequired=2\navailable=0\nmissing=2\nreceived=0\nreason=build",
+        );
+        assert!(
+            text.lines
+                .iter()
+                .flat_map(|line| line.spans.iter())
+                .any(|span| span.content.contains("Required"))
+        );
+        assert!(
+            text.lines
+                .iter()
+                .flat_map(|line| line.spans.iter())
+                .any(|span| span.content.contains("LM7805"))
+        );
+    }
+
+    #[test]
+    fn editing_purchase_detail_replaces_detail_with_wizard() {
+        let mut app = App::new(PathBuf::from("."), Language::English);
+        app.screen = Screen::Movement;
+        app.detail = Some(
+            "list=7\nstate=waiting\n\nline=11\ncomponent=LM7805\nrequired=2\navailable=0\nmissing=2\nreceived=0\nreason=build"
+                .to_owned(),
+        );
+
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+
+        assert!(app.detail.is_none());
+        assert_eq!(
+            app.wizard.as_ref().and_then(|wizard| wizard.kind),
+            Some(WizardKind::UpdatePurchaseLine)
+        );
+    }
+
+    #[test]
+    fn display_cell_keeps_currency_decimal_and_normalizes_counts() {
+        assert_eq!(super::display_cell("1.000"), "1");
+        assert_eq!(super::display_cell("0.50"), "0.50");
+    }
+
+    #[test]
+    fn bom_component_and_description_have_fixed_width() {
+        assert_eq!(super::fixed_bom_text("LM7805", 18), "LM7805");
+        assert_eq!(
+            super::fixed_bom_text("Descricao extremamente longa do componente", 32)
+                .chars()
+                .count(),
+            32
+        );
+    }
+
+    #[test]
+    fn bom_details_render_with_aligned_columns() {
+        let text = super::detail_text(
+            "board=controller\nrevision=A\n\nbom lines\nR1\tLM7805\tRegulator\t1.000\tfalse\t0.000",
+        );
+        let header = text.lines.iter().find(|line| {
+            line.spans
+                .iter()
+                .any(|span| span.content.contains("Referência"))
+        });
+        assert!(header.is_some());
+        let header_width = header
+            .and_then(|line| line.spans.first())
+            .map_or(0, |span| span.content.chars().count());
+        assert_eq!(header_width, 14);
+        assert!(
+            text.lines
+                .iter()
+                .flat_map(|line| line.spans.iter())
+                .any(|span| span.content.contains("Referência"))
+        );
+        assert!(
+            text.lines
+                .iter()
+                .flat_map(|line| line.spans.iter())
+                .any(|span| span.content.contains("LM7805"))
+        );
+        assert!(
+            text.lines
+                .iter()
+                .flat_map(|line| line.spans.iter())
+                .any(|span| span.content.contains(" | "))
+        );
+    }
 
     #[test]
     fn sorts_table_rows_by_clicked_column() {
@@ -3704,6 +6341,16 @@ mod tests {
         assert_eq!(raw, "A\t10\tred\nB\t20\tblue\nC\t30\tgreen");
         super::sort_raw_lines(&mut raw, 1, true);
         assert_eq!(raw, "C\t30\tgreen\nB\t20\tblue\nA\t10\tred");
+    }
+
+    #[test]
+    fn build_header_is_not_a_selectable_row() {
+        let raw = "order\tboard\trevision\tstatus\tplanned\tconsumed\tinstalled\tlost\testimated_cost\n1\tcontroller\tA\tplanned\t10\t0\t0\t0\t0";
+        assert_eq!(super::visible_row_count(raw, "", true), 1);
+        assert_eq!(
+            super::selected_line(raw, 0, "").map(str::to_owned),
+            Some("1\tcontroller\tA\tplanned\t10\t0\t0\t0\t0".to_owned())
+        );
     }
 
     #[test]
@@ -3942,13 +6589,208 @@ mod tests {
         let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
         app.handle_key(key(KeyCode::Char('s')));
         app.handle_key(key(KeyCode::Char('A')));
-        for value in ["LM7805", "2", "Drawer", ""] {
+        app.handle_key(key(KeyCode::Enter));
+        app.handle_key(key(KeyCode::Enter));
+        app.handle_key(key(KeyCode::Down));
+        for value in ["2", "Drawer", ""] {
+            app.handle_key(key(KeyCode::Enter));
             for character in value.chars() {
                 app.handle_key(key(KeyCode::Char(character)));
             }
             app.handle_key(key(KeyCode::Enter));
+            app.handle_key(key(KeyCode::Down));
         }
+        app.handle_key(key(KeyCode::Enter));
         assert!(app.status.contains("Added 2.000 units"));
+        std::fs::remove_dir_all(data_dir).expect("temporary data should be removed");
+    }
+
+    #[test]
+    fn stock_component_field_opens_component_table() {
+        let data_dir =
+            std::env::temp_dir().join(format!("partnest-tui-stock-picker-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data_dir);
+        let mut app = App::new(data_dir.clone(), Language::English);
+        app.execute_command("init");
+        app.execute_command(
+            "add-part --part-number PART-1 --company-part-number CMP-1 \
+             --manufacturer TI --manufacturer-part-number LM7805 --description Regulator",
+        );
+        app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('A'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let wizard = app.wizard.as_ref().expect("stock form should open");
+        assert_eq!(wizard.step, 2);
+        assert_eq!(wizard.option_values, vec!["PART-1".to_owned()]);
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let wizard = app.wizard.as_ref().expect("stock form should remain open");
+        assert_eq!(wizard.step, 0);
+        assert_eq!(wizard.values[0], "PART-1");
+        std::fs::remove_dir_all(data_dir).expect("temporary data should be removed");
+    }
+
+    #[test]
+    fn build_commands_use_navigable_fields() {
+        let data_dir =
+            std::env::temp_dir().join(format!("partnest-tui-build-actions-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data_dir);
+        let mut app = App::new(data_dir.clone(), Language::English);
+        app.execute_command("init");
+        app.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('A'), KeyModifiers::NONE));
+        let wizard = app.wizard.as_ref().expect("build add form should open");
+        assert_eq!(wizard.kind, Some(super::WizardKind::PrepareBuild));
+        assert_eq!(wizard.values.len(), 3);
+        assert_eq!(wizard.step, 2);
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('E'), KeyModifiers::NONE));
+        let wizard = app.wizard.as_ref();
+        if let Some(wizard) = wizard {
+            assert_eq!(wizard.kind, Some(super::WizardKind::UpdateBuildStatus));
+        }
+        std::fs::remove_dir_all(data_dir).expect("temporary data should be removed");
+    }
+
+    #[test]
+    fn edit_build_status_directly() {
+        let data_dir =
+            std::env::temp_dir().join(format!("partnest-tui-build-status-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data_dir);
+        let mut app = App::new(data_dir.clone(), Language::English);
+        app.execute_command("init");
+        app.execute_command("board create --name controller --description Main");
+        app.execute_command(
+            "add-part --part-number PART-1 --company-part-number CMP-1 \
+             --manufacturer TI --manufacturer-part-number LM7805 --description Regulator",
+        );
+        let bom_path =
+            std::env::temp_dir().join(format!("partnest-status-bom-{}.csv", std::process::id()));
+        std::fs::write(&bom_path, "Reference,Quantity,MPN\nU1,1,LM7805\n")
+            .expect("BOM fixture should be written");
+        app.execute_command(&format!(
+            "bom import --board controller --revision A --file {}",
+            bom_path.display()
+        ));
+        app.execute_command("build prepare --board controller --revision A --quantity 2");
+        app.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('E'), KeyModifiers::NONE));
+        {
+            let wizard = app.wizard.as_ref().expect("build status form should open");
+            assert_eq!(wizard.kind, Some(super::WizardKind::UpdateBuildStatus));
+            assert_eq!(wizard.values[0], "1");
+            assert!(wizard.options.contains(&"perda".to_owned()));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.status.contains("in_progress") || app.status.contains("updated"));
+        assert!(app.build_orders.contains("in_progress"));
+        let _ = std::fs::remove_file(bom_path);
+        std::fs::remove_dir_all(data_dir).expect("temporary data should be removed");
+    }
+
+    #[test]
+    fn shortage_create_build_and_purchase_list() {
+        let data_dir = std::env::temp_dir().join(format!(
+            "partnest-tui-build-shortage-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&data_dir);
+        let mut app = App::new(data_dir.clone(), Language::English);
+        app.execute_command("init");
+        app.execute_command(
+            "add-part --part-number PART-1 --company-part-number CMP-1 \
+             --manufacturer TI --manufacturer-part-number LM7805 --description Regulator",
+        );
+        app.execute_command("stock-in --part LM7805 --quantity 1 --location Drawer");
+        app.execute_command("board create --name controller --description Main");
+        let bom_path =
+            std::env::temp_dir().join(format!("partnest-build-bom-{}.csv", std::process::id()));
+        std::fs::write(&bom_path, "Reference,Quantity,MPN\nU1,1,LM7805\n")
+            .expect("BOM fixture should be written");
+        app.execute_command(&format!(
+            "bom import --board controller --revision A --file {}",
+            bom_path.display()
+        ));
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('A'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        for character in "10".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(character), KeyModifiers::NONE));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+
+        assert!(app.status.to_lowercase().contains("planned"));
+        assert!(app.build_orders.contains("planned"));
+        assert!(!app.purchase_lists.starts_with("No purchase"));
+
+        let _ = std::fs::remove_file(bom_path);
+        std::fs::remove_dir_all(data_dir).expect("temporary data should be removed");
+    }
+
+    #[test]
+    fn board_commands_use_navigable_fields_and_details() {
+        let data_dir =
+            std::env::temp_dir().join(format!("partnest-tui-board-actions-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data_dir);
+        let mut app = App::new(data_dir.clone(), Language::English);
+        app.execute_command("init");
+        app.execute_command("board create --name controller --description Main");
+        app.handle_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE));
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('E'), KeyModifiers::NONE));
+        let wizard = app.wizard.as_ref().expect("board edit should open");
+        assert_eq!(wizard.kind, Some(super::WizardKind::EditBoard));
+        assert_eq!(wizard.values[0], "controller");
+        assert_eq!(wizard.values[2], "Main");
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.wizard.as_ref().map(|wizard| wizard.step), Some(1));
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.wizard.as_ref().map(|wizard| wizard.step), Some(0));
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('A'), KeyModifiers::NONE));
+        let wizard = app.wizard.as_ref().expect("board add menu should open");
+        assert_eq!(wizard.kind, Some(super::WizardKind::BoardAddMenu));
+        app.handle_key(KeyEvent::new(KeyCode::Char('I'), KeyModifiers::NONE));
+        let wizard = app.wizard.as_ref().expect("CSV BOM form should open");
+        assert_eq!(wizard.kind, Some(super::WizardKind::ImportBom));
+        assert_eq!(wizard.values[0], "controller");
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('V'), KeyModifiers::NONE));
+        assert!(
+            app.detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains("board=controller"))
+        );
+        std::fs::remove_dir_all(data_dir).expect("temporary data should be removed");
+    }
+
+    #[test]
+    fn stock_view_opens_selected_history() {
+        let data_dir =
+            std::env::temp_dir().join(format!("partnest-tui-stock-view-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data_dir);
+        let mut app = App::new(data_dir.clone(), Language::English);
+        app.execute_command("init");
+        app.execute_command(
+            "add-part --part-number PART-1 --company-part-number CMP-1 \
+             --manufacturer TI --manufacturer-part-number LM7805 --description Regulator",
+        );
+        app.execute_command("stock-in --part LM7805 --quantity 2 --location Drawer");
+        app.execute_command("stock");
+        app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('V'), KeyModifiers::NONE));
+        assert!(app.detail.is_some(), "stock history detail should open");
+        assert!(
+            app.detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains("receipt") || detail.contains("issue"))
+        );
         std::fs::remove_dir_all(data_dir).expect("temporary data should be removed");
     }
 
@@ -4012,7 +6854,7 @@ mod tests {
         app.handle_key(key(KeyCode::Char('E')));
         {
             let wizard = app.wizard.as_ref().expect("edit wizard should start");
-            assert_eq!(wizard.edit_actions.len(), 15);
+            assert_eq!(wizard.edit_actions.len(), 19);
         }
         for _ in 0..3 {
             app.handle_key(key(KeyCode::Down));

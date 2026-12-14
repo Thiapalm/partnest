@@ -553,12 +553,17 @@ pub(crate) fn show_part(connection: &Connection, identifier: &str) -> Result<Str
     )?;
     append_rows(
         "parameters",
-        "SELECT name || '=' || value || COALESCE(' ' || unit, '')
+        "SELECT name || '=' || value || COALESCE(' ' || unit, '') ||
+                CASE WHEN tolerance IS NULL OR tolerance = '' THEN ''
+                     ELSE ' tolerance=' || tolerance END
          FROM part_parameters WHERE part_id = ?1 ORDER BY name",
     )?;
     append_rows(
         "references",
-        "SELECT title || ' [' || reference_type || ']'
+        "SELECT title || '\n  type=' || reference_type ||
+                '\n  url=' || COALESCE(url, '-') ||
+                '\n  local_path=' || COALESCE(local_path, '-') ||
+                '\n  description=' || COALESCE(description, '-')
          FROM catalog_references cr
          JOIN part_references pr ON pr.reference_id = cr.id
          WHERE pr.part_id = ?1 ORDER BY title",
@@ -833,6 +838,7 @@ mod tests {
     use super::{
         AliasInput, ParameterInput, PartInput, ReferenceInput, SearchField, SearchQuery, add_alias,
         add_parameter, add_part, add_reference, add_tag, apply_migration, list_parts, search_parts,
+        show_part,
     };
 
     fn connection() -> Connection {
@@ -882,6 +888,28 @@ mod tests {
         assert_eq!(cells.len(), 9);
         assert_eq!(cells[5], "regulator");
         assert_eq!(cells[8], "BRL");
+    }
+
+    #[test]
+    fn shows_complete_reference_fields() {
+        let connection = connection();
+        add_part(&connection, &part()).expect("part should be created");
+        add_reference(
+            &connection,
+            &ReferenceInput {
+                part_identifier: "PART-0001".to_owned(),
+                reference_type: "datasheet".to_owned(),
+                title: "LM7805 datasheet".to_owned(),
+                url: Some("https://example.com/datasheet".to_owned()),
+                local_path: Some("/docs/lm7805.pdf".to_owned()),
+                description: Some("Official datasheet".to_owned()),
+            },
+        )
+        .expect("reference should be added");
+        let details = show_part(&connection, "PART-0001").expect("part should be shown");
+        assert!(details.contains("url=https://example.com/datasheet"));
+        assert!(details.contains("local_path=/docs/lm7805.pdf"));
+        assert!(details.contains("description=Official datasheet"));
     }
 
     #[test]
