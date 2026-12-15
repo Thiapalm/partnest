@@ -523,7 +523,19 @@ pub(crate) fn list_parts(connection: &Connection) -> Result<String> {
             "SELECT p.part_number, p.company_part_number, m.name,
                     p.manufacturer_part_number, p.description,
                     COALESCE(p.category, ''), COALESCE(p.value, ''),
-                    COALESCE(p.unit, ''), COALESCE(p.footprint, ''), p.currency
+                    COALESCE(p.unit, ''), COALESCE(p.footprint, ''),
+                    COALESCE((
+                        SELECT NULLIF(TRIM(cr.url), '')
+                        FROM catalog_references cr
+                        JOIN part_references pr ON pr.reference_id = cr.id
+                        WHERE pr.part_id = p.id
+                          AND NULLIF(TRIM(cr.url), '') IS NOT NULL
+                        ORDER BY CASE LOWER(TRIM(cr.reference_type))
+                            WHEN 'datasheet' THEN 0
+                            ELSE 1
+                        END, cr.id
+                        LIMIT 1
+                    ), '')
              FROM parts p
              JOIN manufacturers m ON m.id = p.manufacturer_id
              ORDER BY p.part_number",
@@ -654,7 +666,19 @@ pub(crate) fn search_parts(connection: &Connection, query: &SearchQuery) -> Resu
             "SELECT p.part_number, p.company_part_number, m.name,
                     p.manufacturer_part_number, p.description,
                     COALESCE(p.category, ''), COALESCE(p.value, ''),
-                    COALESCE(p.unit, ''), COALESCE(p.footprint, ''), p.currency
+                    COALESCE(p.unit, ''), COALESCE(p.footprint, ''),
+                    COALESCE((
+                        SELECT NULLIF(TRIM(cr.url), '')
+                        FROM catalog_references cr
+                        JOIN part_references pr ON pr.reference_id = cr.id
+                        WHERE pr.part_id = p.id
+                          AND NULLIF(TRIM(cr.url), '') IS NOT NULL
+                        ORDER BY CASE LOWER(TRIM(cr.reference_type))
+                            WHEN 'datasheet' THEN 0
+                            ELSE 1
+                        END, cr.id
+                        LIMIT 1
+                    ), '')
              FROM parts p
              JOIN manufacturers m ON m.id = p.manufacturer_id
              WHERE p.part_number LIKE ?1 OR p.company_part_number LIKE ?1
@@ -1044,6 +1068,18 @@ mod tests {
     fn lists_all_component_fields() {
         let connection = connection();
         add_part(&connection, &part()).expect("part should be created");
+        add_reference(
+            &connection,
+            &ReferenceInput {
+                part_identifier: "PART-0001".to_owned(),
+                reference_type: "datasheet".to_owned(),
+                title: "LM7805 datasheet".to_owned(),
+                url: Some("https://example.com/datasheet".to_owned()),
+                local_path: None,
+                description: None,
+            },
+        )
+        .expect("datasheet should be added");
         let listed = list_parts(&connection).expect("parts should be listed");
         let cells = listed
             .lines()
@@ -1054,7 +1090,33 @@ mod tests {
         assert_eq!(cells.len(), 10);
         assert_eq!(cells[5], "regulator");
         assert_eq!(cells[8], "Package_TO_SOT_THT:TO-220-3");
-        assert_eq!(cells[9], "BRL");
+        assert_eq!(cells[9], "https://example.com/datasheet");
+    }
+
+    #[test]
+    fn lists_any_reference_url_as_datasheet() {
+        let connection = connection();
+        add_part(&connection, &part()).expect("part should be created");
+        add_reference(
+            &connection,
+            &ReferenceInput {
+                part_identifier: "PART-0001".to_owned(),
+                reference_type: "manual".to_owned(),
+                title: "LM7805 documentation".to_owned(),
+                url: Some("https://example.com/product".to_owned()),
+                local_path: None,
+                description: None,
+            },
+        )
+        .expect("product reference should be added");
+
+        let listed = list_parts(&connection).expect("parts should be listed");
+        let datasheet = listed
+            .lines()
+            .next()
+            .and_then(|line| line.split('\t').nth(9))
+            .expect("datasheet column should be present");
+        assert_eq!(datasheet, "https://example.com/product");
     }
 
     #[test]

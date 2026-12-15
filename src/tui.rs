@@ -1,4 +1,5 @@
 use std::{
+    env,
     fmt::Write as _,
     io::{self, Stdout},
     panic::{self, AssertUnwindSafe},
@@ -22,11 +23,11 @@ use ratatui::{
     text::{Line, Span, Text},
     widgets::{Block, Borders, Cell, Paragraph, Row, Table, TableState, Tabs, Wrap},
 };
-use rusqlite::params;
+use rusqlite::{OptionalExtension, params};
 
 use crate::{
-    AppError, Language, Result, bom, build, catalog, database_path, digikey, inventory,
-    open_database,
+    AppError, Language, Result, bom, build, catalog, database_path, digikey, farnell, inventory,
+    mouser, open_database,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -211,6 +212,7 @@ struct Wizard {
     part_value: Option<String>,
     part_unit: Option<String>,
     part_identifier: Option<String>,
+    imported_parameters: Vec<(String, String)>,
 }
 
 impl Wizard {
@@ -231,6 +233,7 @@ impl Wizard {
             part_value: None,
             part_unit: None,
             part_identifier: None,
+            imported_parameters: Vec::new(),
         }
     }
 
@@ -245,6 +248,7 @@ impl Wizard {
         self.values.clear();
         self.input.clear();
         self.edit_actions.clear();
+        self.imported_parameters.clear();
     }
 
     #[allow(clippy::too_many_lines)]
@@ -1632,7 +1636,7 @@ impl App {
             selected_first_column(&self.parts, self.selected_row, &self.filter)
         {
             match self.selected_part_edit_data(&identifier) {
-                Ok(Some((values, _edit_actions))) => {
+                Ok(Some((values, edit_actions))) => {
                     let mut wizard = Wizard::menu();
                     wizard.start(WizardKind::AddPart);
                     wizard.values = vec![
@@ -1647,6 +1651,48 @@ impl App {
                         values[9].clone(),
                     ];
                     wizard.values.resize(21, String::new());
+                    if let Some((kind, title, url, local_path, description)) = edit_actions
+                        .iter()
+                        .filter_map(|action| {
+                            if let EditAction::ReferenceType {
+                                kind,
+                                title,
+                                url,
+                                local_path,
+                                description,
+                                ..
+                            } = action
+                            {
+                                Some((kind, title, url, local_path, description))
+                            } else {
+                                None
+                            }
+                        })
+                        .find(|(kind, ..)| kind.eq_ignore_ascii_case("datasheet"))
+                        .or_else(|| {
+                            edit_actions.iter().find_map(|action| {
+                                if let EditAction::ReferenceType {
+                                    kind,
+                                    title,
+                                    url,
+                                    local_path,
+                                    description,
+                                    ..
+                                } = action
+                                {
+                                    Some((kind, title, url, local_path, description))
+                                } else {
+                                    None
+                                }
+                            })
+                        })
+                    {
+                        kind.clone_into(&mut wizard.values[16]);
+                        title.clone_into(&mut wizard.values[17]);
+                        url.clone_into(&mut wizard.values[18]);
+                        local_path.clone_into(&mut wizard.values[19]);
+                        description.clone_into(&mut wizard.values[20]);
+                    }
                     wizard.part_edit_form = true;
                     wizard.part_currency.clone_from(&values[8]);
                     wizard.part_value = Some(values[6].clone());
@@ -2990,6 +3036,8 @@ impl App {
                                 .part_identifier
                                 .clone()
                                 .unwrap_or_else(|| values[0].clone());
+                            let imported_parameters =
+                                std::mem::take(&mut wizard.imported_parameters);
                             self.wizard = None;
                             if editing {
                                 self.execute_edit_part_form(
@@ -2998,9 +3046,10 @@ impl App {
                                     part_identifier,
                                     part_value,
                                     part_unit,
+                                    &imported_parameters,
                                 );
                             } else {
-                                self.execute_add_part(&values);
+                                self.execute_add_part(&values, &imported_parameters);
                             }
                             return false;
                         }
@@ -3021,7 +3070,7 @@ impl App {
                     }
                     KeyCode::Enter => {
                         wizard.values[wizard.add_field] = std::mem::take(&mut wizard.input);
-                        if wizard.add_field == 3 && !wizard.part_edit_form {
+                        if wizard.add_field == 3 {
                             search_mpn = Some(wizard.values[3].clone());
                         }
                         wizard.add_field += 1;
@@ -3044,6 +3093,10 @@ impl App {
         match digikey::search(mpn, &self.data_dir) {
             Ok(products) => {
                 let Some(product) = products.iter().find(|product| product.matches_mpn(mpn)) else {
+                    if env::var_os("FARNELL_API_KEY").is_some() {
+                        self.fill_part_from_farnell(mpn);
+                        return;
+                    }
                     let returned = products
                         .first()
                         .and_then(|product| product.manufacturer_product_number.as_deref())
@@ -3088,6 +3141,18 @@ impl App {
                 {
                     footprint.clone_into(&mut wizard.values[8]);
                 }
+                wizard.imported_parameters = product
+                    .parameters
+                    .as_ref()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|parameter| {
+                        Some((
+                            parameter.parameter_text.as_deref()?.to_owned(),
+                            parameter.value_text.as_deref()?.to_owned(),
+                        ))
+                    })
+                    .collect();
                 if let Some(datasheet_url) = product.datasheet_url.as_deref() {
                     "datasheet".clone_into(&mut wizard.values[16]);
                     format!("{mpn} datasheet").clone_into(&mut wizard.values[17]);
@@ -3102,11 +3167,152 @@ impl App {
                 }
                 self.status = format!("Digi-Key: fields filled for {mpn}; review before saving");
             }
+            Err(error) => {
+                if env::var_os("FARNELL_API_KEY").is_some() {
+                    self.fill_part_from_farnell(mpn);
+                } else {
+                    self.status = error.to_string();
+                }
+            }
+        }
+    }
+
+    fn fill_part_from_farnell(&mut self, mpn: &str) {
+        match farnell::search(mpn) {
+            Ok(products) => {
+                let Some(product) = products.iter().find(|product| product.matches_mpn(mpn)) else {
+                    let returned = products
+                        .first()
+                        .map_or("unknown", |product| product.mpn().unwrap_or("unknown"));
+                    if env::var_os("MOUSER_API_KEY").is_some() {
+                        self.fill_part_from_mouser(mpn);
+                        return;
+                    }
+                    self.status = format!(
+                        "Farnell: no exact match for {mpn}; API returned {returned}; nothing applied"
+                    );
+                    return;
+                };
+                let Some(wizard) = self.wizard.as_mut() else {
+                    return;
+                };
+                if let Some(manufacturer) = product.brand_name.as_deref() {
+                    manufacturer.clone_into(&mut wizard.values[2]);
+                }
+                if let Some(description) = product.display_name.as_deref() {
+                    description.clone_into(&mut wizard.values[4]);
+                }
+                if let Some(footprint) = product.footprint() {
+                    footprint.clone_into(&mut wizard.values[8]);
+                }
+                if let Some(datasheet) = product.datasheets.as_ref().and_then(|items| items.first())
+                {
+                    "datasheet".clone_into(&mut wizard.values[16]);
+                    datasheet
+                        .description
+                        .as_deref()
+                        .unwrap_or("Farnell datasheet")
+                        .clone_into(&mut wizard.values[17]);
+                    datasheet.url.clone_into(&mut wizard.values[18]);
+                }
+                wizard.imported_parameters = product
+                    .attributes
+                    .as_ref()
+                    .into_iter()
+                    .flatten()
+                    .map(|attribute| {
+                        (
+                            attribute.attribute_label.clone(),
+                            attribute.attribute_value.clone(),
+                        )
+                    })
+                    .collect();
+                let imported_footprint = wizard.values[8].clone();
+                let footprint_status = if imported_footprint.is_empty() {
+                    "not provided".to_owned()
+                } else {
+                    imported_footprint
+                };
+                self.status = format!(
+                    "Farnell: fields filled for {mpn} (footprint: {footprint_status}); review before saving"
+                );
+            }
+            Err(error) => {
+                if env::var_os("MOUSER_API_KEY").is_some() {
+                    self.fill_part_from_mouser(mpn);
+                } else {
+                    self.status = error.to_string();
+                }
+            }
+        }
+    }
+
+    fn fill_part_from_mouser(&mut self, mpn: &str) {
+        match mouser::search(mpn) {
+            Ok(products) => {
+                let Some(product) = products.iter().find(|product| product.matches_mpn(mpn)) else {
+                    self.status = format!("Mouser: no exact match for {mpn}; nothing applied");
+                    return;
+                };
+                let Some(wizard) = self.wizard.as_mut() else {
+                    return;
+                };
+                if let Some(manufacturer) = product.manufacturer.as_deref() {
+                    manufacturer.clone_into(&mut wizard.values[2]);
+                }
+                if let Some(description) = product.description.as_deref() {
+                    description.clone_into(&mut wizard.values[4]);
+                }
+                if let Some(category) = product.category.as_deref() {
+                    category.clone_into(&mut wizard.values[5]);
+                }
+                if let Some(footprint) = product.footprint() {
+                    footprint.clone_into(&mut wizard.values[8]);
+                }
+                wizard.imported_parameters = product
+                    .attributes
+                    .as_ref()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|attribute| {
+                        Some((
+                            attribute.attribute_name.as_deref()?.to_owned(),
+                            attribute.attribute_value.as_deref()?.to_owned(),
+                        ))
+                    })
+                    .collect();
+                if let Some(url) = product
+                    .data_sheet_url
+                    .as_deref()
+                    .filter(|url| !url.trim().is_empty())
+                {
+                    "datasheet".clone_into(&mut wizard.values[16]);
+                    format!("{mpn} datasheet").clone_into(&mut wizard.values[17]);
+                    url.clone_into(&mut wizard.values[18]);
+                } else if let Some(url) = product
+                    .detail_url
+                    .as_deref()
+                    .filter(|url| !url.trim().is_empty())
+                {
+                    "product".clone_into(&mut wizard.values[16]);
+                    format!("{mpn} product page").clone_into(&mut wizard.values[17]);
+                    url.clone_into(&mut wizard.values[18]);
+                }
+                let imported_footprint = wizard.values[8].clone();
+                let footprint_status = if imported_footprint.is_empty() {
+                    "not provided".to_owned()
+                } else {
+                    imported_footprint
+                };
+                self.status = format!(
+                    "Mouser: fields filled for {mpn} (footprint: {footprint_status}); review before saving"
+                );
+            }
             Err(error) => self.status = error.to_string(),
         }
     }
 
-    fn execute_add_part(&mut self, values: &[String]) {
+    fn execute_add_part(&mut self, values: &[String], imported_parameters: &[(String, String)]) {
         self.execute_tokens(wizard_tokens(WizardKind::AddPart, values));
         if !values[9].is_empty() && !values[10].is_empty() {
             self.execute_tokens(vec![
@@ -3146,6 +3352,18 @@ impl App {
                 values[15].clone(),
             ]);
         }
+        for (name, value) in imported_parameters {
+            self.execute_tokens(vec![
+                "parameter".to_owned(),
+                "add".to_owned(),
+                "--part".to_owned(),
+                values[0].clone(),
+                "--name".to_owned(),
+                name.clone(),
+                "--value".to_owned(),
+                value.clone(),
+            ]);
+        }
         if !values[16].is_empty()
             && !values[17].is_empty()
             && (!values[18].is_empty() || !values[19].is_empty())
@@ -3180,6 +3398,7 @@ impl App {
         identifier: String,
         _part_value: Option<String>,
         _part_unit: Option<String>,
+        imported_parameters: &[(String, String)],
     ) {
         let mut update_values = vec![
             values[0].clone(),
@@ -3196,6 +3415,149 @@ impl App {
         update_values.push(values[8].clone());
         update_values.push(identifier);
         self.execute_tokens(wizard_tokens(WizardKind::EditPart, &update_values));
+        if let Err(error) = self.sync_part_reference(&values[0], values) {
+            self.status = error.to_string();
+            return;
+        }
+        if let Err(error) = self.sync_imported_parameters(&values[0], imported_parameters) {
+            self.status = error.to_string();
+            return;
+        }
+        if let Err(error) = self.refresh() {
+            self.status = error.to_string();
+        }
+    }
+
+    fn sync_part_reference(&mut self, identifier: &str, values: &[String]) -> Result<()> {
+        let reference_type = values.get(16).map_or_default(String::as_str);
+        let title = values.get(17).map_or_default(String::as_str);
+        let url = values
+            .get(18)
+            .map(String::as_str)
+            .filter(|value| !value.trim().is_empty())
+            .map(str::to_owned);
+        let local_path = values
+            .get(19)
+            .map(String::as_str)
+            .filter(|value| !value.trim().is_empty())
+            .map(str::to_owned);
+        if reference_type.trim().is_empty()
+            || title.trim().is_empty()
+            || url.is_none() && local_path.is_none()
+        {
+            return Ok(());
+        }
+        let description = values
+            .get(20)
+            .map(String::as_str)
+            .filter(|value| !value.trim().is_empty())
+            .map(str::to_owned);
+        let connection = open_database(&database_path(&self.data_dir))?;
+        let reference_id = connection
+            .query_row(
+                "SELECT cr.id
+                 FROM catalog_references cr
+                 JOIN part_references pr ON pr.reference_id = cr.id
+                 JOIN parts p ON p.id = pr.part_id
+                 WHERE (p.part_number = ?1 OR p.company_part_number = ?1
+                        OR p.manufacturer_part_number = ?1)
+                   AND (NULLIF(TRIM(cr.url), '') IS NOT NULL
+                        OR NULLIF(TRIM(cr.local_path), '') IS NOT NULL)
+                 ORDER BY CASE LOWER(TRIM(cr.reference_type))
+                            WHEN 'datasheet' THEN 0
+                            ELSE 1
+                          END, cr.id
+                 LIMIT 1",
+                [identifier],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()
+            .map_err(|error| AppError::Operation(error.to_string()))?;
+        drop(connection);
+        if let Some(id) = reference_id {
+            catalog::update_reference(
+                &open_database(&database_path(&self.data_dir))?,
+                &catalog::ReferenceUpdateInput {
+                    id,
+                    part_identifier: identifier.to_owned(),
+                    reference_type: reference_type.to_owned(),
+                    title: title.to_owned(),
+                    url,
+                    local_path,
+                    description,
+                },
+            )?;
+        } else {
+            catalog::add_reference(
+                &open_database(&database_path(&self.data_dir))?,
+                &catalog::ReferenceInput {
+                    part_identifier: identifier.to_owned(),
+                    reference_type: reference_type.to_owned(),
+                    title: title.to_owned(),
+                    url,
+                    local_path,
+                    description,
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    fn sync_imported_parameters(
+        &mut self,
+        identifier: &str,
+        imported_parameters: &[(String, String)],
+    ) -> Result<()> {
+        if imported_parameters.is_empty() {
+            return Ok(());
+        }
+        let connection = open_database(&database_path(&self.data_dir))?;
+        let part_id = catalog::find_part_id(&connection, identifier)?;
+        for (name, value) in imported_parameters {
+            let existing = connection
+                .query_row(
+                    "SELECT id, COALESCE(unit, ''), COALESCE(tolerance, '')
+                     FROM part_parameters
+                     WHERE part_id = ?1 AND LOWER(name) = LOWER(?2)
+                     ORDER BY id
+                     LIMIT 1",
+                    params![part_id, name],
+                    |row| {
+                        Ok((
+                            row.get::<_, i64>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                        ))
+                    },
+                )
+                .optional()
+                .map_err(|error| AppError::Operation(error.to_string()))?;
+            if let Some((id, unit, tolerance)) = existing {
+                catalog::update_parameter(
+                    &connection,
+                    &catalog::ParameterUpdateInput {
+                        id,
+                        part_identifier: identifier.to_owned(),
+                        name: name.clone(),
+                        value: value.clone(),
+                        unit: (!unit.is_empty()).then_some(unit),
+                        tolerance: (!tolerance.is_empty()).then_some(tolerance),
+                    },
+                )?;
+            } else {
+                catalog::add_parameter(
+                    &connection,
+                    &catalog::ParameterInput {
+                        part_identifier: identifier.to_owned(),
+                        name: name.clone(),
+                        value: value.clone(),
+                        unit: None,
+                        tolerance: None,
+                    },
+                )?;
+            }
+        }
+        Ok(())
     }
 
     fn handle_update_tag_selection(&mut self, key: KeyEvent) -> bool {
@@ -3641,7 +4003,7 @@ fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
                     if pt { "Valor" } else { "Value" },
                     if pt { "Unidade" } else { "Unit" },
                     "Footprint",
-                    if pt { "Moeda" } else { "Currency" },
+                    "Datasheet",
                 ],
                 &app.filter,
                 app.column_offset,
@@ -4622,6 +4984,8 @@ fn action_menu_lines(language: Language, screen: Screen) -> Vec<Line<'static>> {
             ("E", "Editar"),
             ("D", "Deletar"),
             ("V", "Visualizar"),
+            ("l", "Alias"),
+            ("g", "Tag"),
         ])],
         (Screen::Parts, false) => vec![action_line(&[
             ("/", "Search"),
@@ -4629,6 +4993,8 @@ fn action_menu_lines(language: Language, screen: Screen) -> Vec<Line<'static>> {
             ("E", "Edit"),
             ("D", "Delete"),
             ("V", "View"),
+            ("l", "Alias"),
+            ("g", "Tag"),
         ])],
         (_, true) => vec![action_line(&[
             ("A", "Adicionar"),
@@ -6793,6 +7159,22 @@ mod tests {
     }
 
     #[test]
+    fn shows_part_alias_and_tag_actions() {
+        let line =
+            super::action_menu_lines(super::Language::PortugueseBrazil, super::Screen::Parts)
+                .into_iter()
+                .next()
+                .expect("parts action line should exist");
+        let rendered = line
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect::<String>();
+        assert!(rendered.contains("Alias"));
+        assert!(rendered.contains("Tag"));
+    }
+
+    #[test]
     fn builds_tokens_for_guided_component_and_bom_actions() {
         assert_eq!(
             super::wizard_tokens(
@@ -7184,6 +7566,10 @@ mod tests {
         app.execute_command("alias add --part PART-1 --value 7805 --kind legacy");
         app.execute_command("tag add --part PART-1 --tag power");
         app.execute_command("parameter add --part PART-1 --name voltage --value 5 --unit V");
+        app.execute_command(
+            "reference add --part PART-1 --type datasheet --title datasheet \
+             --url https://example.com/datasheet.pdf --description Official",
+        );
         let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
         app.handle_key(key(KeyCode::Char('E')));
         {
@@ -7191,6 +7577,8 @@ mod tests {
             assert_eq!(wizard.kind, Some(super::WizardKind::AddPart));
             assert!(wizard.part_edit_form);
             assert_eq!(wizard.values.len(), 21);
+            assert_eq!(wizard.values[16], "datasheet");
+            assert_eq!(wizard.values[18], "https://example.com/datasheet.pdf");
         }
         for _ in 0..4 {
             app.handle_key(key(KeyCode::Down));
