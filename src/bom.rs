@@ -838,6 +838,20 @@ pub(crate) fn update_purchase_line(
     let transaction = connection
         .unchecked_transaction()
         .map_err(operation_error)?;
+    let status: String = transaction
+        .query_row(
+            "SELECT status FROM purchase_lists WHERE id = ?1",
+            params![list_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(operation_error)?
+        .ok_or_else(|| AppError::Operation(format!("purchase list not found: {list_id}")))?;
+    if status != "waiting" {
+        return Err(AppError::Operation(
+            "executed purchase lists cannot be edited".to_owned(),
+        ));
+    }
     let received: f64 = transaction
         .query_row(
             "SELECT received_quantity

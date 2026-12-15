@@ -12,6 +12,7 @@ use rusqlite::{Connection, OpenFlags, params};
 mod bom;
 mod build;
 mod catalog;
+mod digikey;
 mod inventory;
 mod transfer;
 mod tui;
@@ -939,6 +940,7 @@ fn parse_tag_command(arguments: &[String]) -> Result<(Command, usize)> {
 
 fn parse_part_update(arguments: &[String]) -> Result<catalog::PartUpdateInput> {
     let mut identifier = None;
+    let mut part_number = None;
     let mut company_part_number = None;
     let mut manufacturer = None;
     let mut manufacturer_part_number = None;
@@ -946,10 +948,15 @@ fn parse_part_update(arguments: &[String]) -> Result<catalog::PartUpdateInput> {
     let mut category = None;
     let mut value = None;
     let mut unit = None;
+    let mut footprint = None;
     let mut currency = "BRL".to_owned();
     parse_pairs(arguments, |option, option_value| match option {
         "--part" | "--identifier" => {
             identifier = Some(option_value);
+            Ok(())
+        }
+        "--part-number" => {
+            part_number = Some(option_value);
             Ok(())
         }
         "--company-part-number" => {
@@ -980,6 +987,10 @@ fn parse_part_update(arguments: &[String]) -> Result<catalog::PartUpdateInput> {
             unit = Some(option_value);
             Ok(())
         }
+        "--footprint" => {
+            footprint = Some(option_value);
+            Ok(())
+        }
         "--currency" => {
             currency = option_value;
             Ok(())
@@ -988,8 +999,10 @@ fn parse_part_update(arguments: &[String]) -> Result<catalog::PartUpdateInput> {
             "error: unexpected part-update option '{option}'"
         ))),
     })?;
+    let identifier = required_value(identifier, "--part")?;
     Ok(catalog::PartUpdateInput {
-        identifier: required_value(identifier, "--part")?,
+        part_number: part_number.unwrap_or_else(|| identifier.clone()),
+        identifier,
         company_part_number: required_value(company_part_number, "--company-part-number")?,
         manufacturer: required_value(manufacturer, "--manufacturer")?,
         manufacturer_part_number: required_value(
@@ -1000,6 +1013,7 @@ fn parse_part_update(arguments: &[String]) -> Result<catalog::PartUpdateInput> {
         category,
         value,
         unit,
+        footprint,
         currency,
     })
 }
@@ -1906,6 +1920,26 @@ fn apply_migrations(connection: &Connection) -> Result<()> {
             .map_err(operation_error)?;
     }
 
+    if !migration_applied(connection, 11)? {
+        catalog::apply_footprint_migration(connection)?;
+        connection
+            .execute(
+                "INSERT INTO _partnest_migrations (version, name) VALUES (?1, ?2)",
+                params![11, "part footprint"],
+            )
+            .map_err(operation_error)?;
+    }
+
+    if !migration_applied(connection, 12)? {
+        catalog::apply_text_normalization_migration(connection)?;
+        connection
+            .execute(
+                "INSERT INTO _partnest_migrations (version, name) VALUES (?1, ?2)",
+                params![12, "catalog text normalization"],
+            )
+            .map_err(operation_error)?;
+    }
+
     Ok(())
 }
 
@@ -2027,7 +2061,7 @@ mod tests {
                 row.get(0)
             })
             .expect("migration count should be available");
-        assert_eq!(migration_count, 10);
+        assert_eq!(migration_count, 12);
 
         fs::remove_dir_all(data_dir).expect("temporary directory should be removed");
     }

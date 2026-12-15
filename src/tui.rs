@@ -1,5 +1,7 @@
 use std::{
+    fmt::Write as _,
     io::{self, Stdout},
+    panic::{self, AssertUnwindSafe},
     path::PathBuf,
     time::Duration,
 };
@@ -23,7 +25,8 @@ use ratatui::{
 use rusqlite::params;
 
 use crate::{
-    AppError, Language, Result, bom, build, catalog, database_path, inventory, open_database,
+    AppError, Language, Result, bom, build, catalog, database_path, digikey, inventory,
+    open_database,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -203,6 +206,11 @@ struct Wizard {
     values: Vec<String>,
     input: String,
     edit_actions: Vec<EditAction>,
+    part_edit_form: bool,
+    part_currency: String,
+    part_value: Option<String>,
+    part_unit: Option<String>,
+    part_identifier: Option<String>,
 }
 
 impl Wizard {
@@ -218,6 +226,11 @@ impl Wizard {
             values: Vec::new(),
             input: String::new(),
             edit_actions: Vec::new(),
+            part_edit_form: false,
+            part_currency: "BRL".to_owned(),
+            part_value: None,
+            part_unit: None,
+            part_identifier: None,
         }
     }
 
@@ -1058,8 +1071,13 @@ impl App {
             return false;
         };
         match (self.screen, choice) {
+            (Screen::Parts, '/') => {
+                self.search_line = Some(self.filter.clone());
+            }
             (Screen::Parts, 'A') => self.start_wizard(WizardKind::AddPart),
             (Screen::Parts, 'E') => self.edit_selected_part(),
+            (Screen::Parts, 'l') => self.add_alias_to_selected_part(),
+            (Screen::Parts, 'g') => self.add_tag_to_selected_part(),
             (Screen::Parts, 'D') => {
                 self.status = if matches!(self.language, Language::PortugueseBrazil) {
                     "Exclusão de componentes ainda não implementada.".to_owned()
@@ -1106,11 +1124,29 @@ impl App {
         true
     }
 
+    fn add_alias_to_selected_part(&mut self) {
+        if let Some(part) = selected_first_column(&self.parts, self.selected_row, &self.filter) {
+            let mut wizard = Wizard::menu();
+            wizard.start(WizardKind::AddAlias);
+            wizard.values = vec![part];
+            self.wizard = Some(wizard);
+        }
+    }
+
+    fn add_tag_to_selected_part(&mut self) {
+        if let Some(part) = selected_first_column(&self.parts, self.selected_row, &self.filter) {
+            let mut wizard = Wizard::menu();
+            wizard.start(WizardKind::AddTag);
+            wizard.values = vec![part];
+            self.wizard = Some(wizard);
+        }
+    }
+
     fn start_wizard(&mut self, kind: WizardKind) {
         let mut wizard = Wizard::menu();
         wizard.start(kind);
         if matches!(kind, WizardKind::AddPart) {
-            wizard.values = vec![String::new(); 18];
+            wizard.values = vec![String::new(); 21];
         }
         if matches!(kind, WizardKind::CreateBoard) {
             wizard.values = vec![String::new(); 2];
@@ -1219,6 +1255,28 @@ impl App {
 
     #[allow(clippy::too_many_lines)]
     fn handle_mouse(&mut self, mouse: MouseEvent, area: Rect) {
+        if matches!(
+            mouse.kind,
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+        ) {
+            if self.wizard.is_some()
+                || self.detail.is_some()
+                || self.search_line.is_some()
+                || self.command_line.is_some()
+            {
+                return;
+            }
+            let count = self.current_row_count();
+            if count == 0 {
+                return;
+            }
+            self.selected_row = match mouse.kind {
+                MouseEventKind::ScrollUp => self.selected_row.saturating_sub(1),
+                MouseEventKind::ScrollDown => (self.selected_row + 1).min(count - 1),
+                _ => self.selected_row,
+            };
+            return;
+        }
         if !matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
             return;
         }
@@ -1299,7 +1357,7 @@ impl App {
                         (sections[1], 8)
                     }
                 }
-                Screen::Parts => (content_area, 9),
+                Screen::Parts => (content_area, 10),
                 Screen::Stock => (content_area, 7),
                 Screen::Boards => (content_area, 4),
                 Screen::Movement => (content_area, 8),
@@ -1397,8 +1455,33 @@ impl App {
                 }
             }
             KeyCode::Enter => {
-                self.filter = self.search_line.take().unwrap_or_default();
-                self.selected_row = 0;
+                let search = self.search_line.take().unwrap_or_default();
+                if matches!(self.screen, Screen::Parts) {
+                    let connection = match open_database(&database_path(&self.data_dir)) {
+                        Ok(connection) => connection,
+                        Err(error) => {
+                            self.status = error.to_string();
+                            return false;
+                        }
+                    };
+                    match catalog::search_parts(
+                        &connection,
+                        &catalog::SearchQuery {
+                            field: catalog::SearchField::Text,
+                            value: search,
+                        },
+                    ) {
+                        Ok(parts) => {
+                            self.parts = parts;
+                            self.filter.clear();
+                            self.selected_row = 0;
+                        }
+                        Err(error) => self.status = error.to_string(),
+                    }
+                } else {
+                    self.filter = search;
+                    self.selected_row = 0;
+                }
             }
             _ => {}
         }
@@ -1549,11 +1632,26 @@ impl App {
             selected_first_column(&self.parts, self.selected_row, &self.filter)
         {
             match self.selected_part_edit_data(&identifier) {
-                Ok(Some((values, edit_actions))) => {
+                Ok(Some((values, _edit_actions))) => {
                     let mut wizard = Wizard::menu();
-                    wizard.start(WizardKind::EditPart);
-                    wizard.values = values;
-                    wizard.edit_actions = edit_actions;
+                    wizard.start(WizardKind::AddPart);
+                    wizard.values = vec![
+                        values[0].clone(),
+                        values[1].clone(),
+                        values[2].clone(),
+                        values[3].clone(),
+                        values[4].clone(),
+                        values[5].clone(),
+                        values[6].clone(),
+                        values[7].clone(),
+                        values[9].clone(),
+                    ];
+                    wizard.values.resize(21, String::new());
+                    wizard.part_edit_form = true;
+                    wizard.part_currency.clone_from(&values[8]);
+                    wizard.part_value = Some(values[6].clone());
+                    wizard.part_unit = Some(values[7].clone());
+                    wizard.part_identifier = Some(values[0].clone());
                     self.wizard = Some(wizard);
                 }
                 Ok(None) => {
@@ -1576,7 +1674,8 @@ impl App {
             "SELECT p.part_number, p.company_part_number, m.name,
                     p.manufacturer_part_number, p.description,
                     COALESCE(p.category, ''), COALESCE(p.value, ''),
-                    COALESCE(p.unit, ''), COALESCE(p.currency, 'BRL')
+                    COALESCE(p.unit, ''), COALESCE(p.currency, 'BRL'),
+                    COALESCE(p.footprint, '')
              FROM parts p
              JOIN manufacturers m ON m.id = p.manufacturer_id
              WHERE p.part_number = ?1
@@ -1594,6 +1693,7 @@ impl App {
                     row.get::<_, String>(6)?,
                     row.get::<_, String>(7)?,
                     row.get::<_, String>(8)?,
+                    row.get::<_, String>(9)?,
                 ])
             },
         ) {
@@ -2869,6 +2969,7 @@ impl App {
     }
 
     fn handle_add_part_key(&mut self, key: KeyEvent) -> bool {
+        let mut search_mpn = None;
         if let Some(wizard) = &mut self.wizard {
             if wizard.step == 0 {
                 match key.code {
@@ -2876,11 +2977,39 @@ impl App {
                         wizard.add_field = wizard.add_field.saturating_sub(1);
                     }
                     KeyCode::Down => {
-                        wizard.add_field = (wizard.add_field + 1).min(17);
+                        wizard.add_field = (wizard.add_field + 1).min(21);
                     }
                     KeyCode::Enter => {
+                        if wizard.add_field == 21 {
+                            let values = std::mem::take(&mut wizard.values);
+                            let editing = wizard.part_edit_form;
+                            let currency = wizard.part_currency.clone();
+                            let part_value = wizard.part_value.clone();
+                            let part_unit = wizard.part_unit.clone();
+                            let part_identifier = wizard
+                                .part_identifier
+                                .clone()
+                                .unwrap_or_else(|| values[0].clone());
+                            self.wizard = None;
+                            if editing {
+                                self.execute_edit_part_form(
+                                    &values,
+                                    &currency,
+                                    part_identifier,
+                                    part_value,
+                                    part_unit,
+                                );
+                            } else {
+                                self.execute_add_part(&values);
+                            }
+                            return false;
+                        }
                         wizard.step = 1;
-                        wizard.input = wizard.values[wizard.add_field].clone();
+                        wizard.input = if wizard.part_edit_form {
+                            String::new()
+                        } else {
+                            wizard.values[wizard.add_field].clone()
+                        };
                     }
                     _ => {}
                 }
@@ -2892,65 +3021,134 @@ impl App {
                     }
                     KeyCode::Enter => {
                         wizard.values[wizard.add_field] = std::mem::take(&mut wizard.input);
-                        if wizard.add_field == 17 {
-                            let values = std::mem::take(&mut wizard.values);
-                            self.wizard = None;
-                            self.execute_add_part(&values);
-                        } else {
-                            wizard.add_field += 1;
-                            wizard.step = 0;
+                        if wizard.add_field == 3 && !wizard.part_edit_form {
+                            search_mpn = Some(wizard.values[3].clone());
                         }
+                        wizard.add_field += 1;
+                        wizard.step = 0;
                     }
                     _ => {}
                 }
             }
         }
+        if let Some(mpn) = search_mpn {
+            self.fill_part_from_digikey(&mpn);
+        }
         false
+    }
+
+    fn fill_part_from_digikey(&mut self, mpn: &str) {
+        if mpn.trim().is_empty() {
+            return;
+        }
+        match digikey::search(mpn, &self.data_dir) {
+            Ok(products) => {
+                let Some(product) = products.iter().find(|product| product.matches_mpn(mpn)) else {
+                    let returned = products
+                        .first()
+                        .and_then(|product| product.manufacturer_product_number.as_deref())
+                        .unwrap_or("unknown");
+                    self.status = format!(
+                        "Digi-Key: no exact match for {mpn}; API returned {returned}; nothing applied"
+                    );
+                    return;
+                };
+                let Some(wizard) = self.wizard.as_mut() else {
+                    return;
+                };
+                if let Some(manufacturer) = product
+                    .manufacturer
+                    .as_ref()
+                    .and_then(|manufacturer| manufacturer.name.as_deref())
+                {
+                    manufacturer.clone_into(&mut wizard.values[2]);
+                }
+                if let Some(description) = product
+                    .description
+                    .as_ref()
+                    .and_then(digikey::ProductDescription::text)
+                {
+                    description.clone_into(&mut wizard.values[4]);
+                }
+                if let Some(category) = product
+                    .category
+                    .as_ref()
+                    .and_then(|category| category.name.as_deref())
+                {
+                    category.clone_into(&mut wizard.values[5]);
+                }
+                if let Some(parameter) = product.parameters.as_ref().and_then(|parameters| {
+                    parameters.iter().find(|parameter| {
+                        parameter
+                            .parameter_text
+                            .as_deref()
+                            .is_some_and(|name| name.eq_ignore_ascii_case("Package / Case"))
+                    })
+                }) && let Some(footprint) = parameter.value_text.as_deref()
+                {
+                    footprint.clone_into(&mut wizard.values[8]);
+                }
+                if let Some(datasheet_url) = product.datasheet_url.as_deref() {
+                    "datasheet".clone_into(&mut wizard.values[16]);
+                    format!("{mpn} datasheet").clone_into(&mut wizard.values[17]);
+                    datasheet_url.clone_into(&mut wizard.values[18]);
+                }
+                if let Some(description) = product.detailed_description.as_deref() {
+                    description.clone_into(&mut wizard.values[20]);
+                } else if let Some(product_url) = product.url.as_deref() {
+                    "product".clone_into(&mut wizard.values[16]);
+                    format!("{mpn} product page").clone_into(&mut wizard.values[17]);
+                    product_url.clone_into(&mut wizard.values[18]);
+                }
+                self.status = format!("Digi-Key: fields filled for {mpn}; review before saving");
+            }
+            Err(error) => self.status = error.to_string(),
+        }
     }
 
     fn execute_add_part(&mut self, values: &[String]) {
         self.execute_tokens(wizard_tokens(WizardKind::AddPart, values));
-        if !values[6].is_empty() && !values[7].is_empty() {
+        if !values[9].is_empty() && !values[10].is_empty() {
             self.execute_tokens(vec![
                 "alias".to_owned(),
                 "add".to_owned(),
                 "--part".to_owned(),
                 values[0].clone(),
                 "--value".to_owned(),
-                values[6].clone(),
+                values[9].clone(),
                 "--kind".to_owned(),
-                values[7].clone(),
+                values[10].clone(),
             ]);
         }
-        if !values[8].is_empty() {
+        if !values[11].is_empty() {
             self.execute_tokens(vec![
                 "tag".to_owned(),
                 "add".to_owned(),
                 "--part".to_owned(),
                 values[0].clone(),
                 "--tag".to_owned(),
-                values[8].clone(),
+                values[11].clone(),
             ]);
         }
-        if !values[9].is_empty() && !values[10].is_empty() {
+        if !values[12].is_empty() && !values[13].is_empty() {
             self.execute_tokens(vec![
                 "parameter".to_owned(),
                 "add".to_owned(),
                 "--part".to_owned(),
                 values[0].clone(),
                 "--name".to_owned(),
-                values[9].clone(),
-                "--value".to_owned(),
-                values[10].clone(),
-                "--unit".to_owned(),
-                values[11].clone(),
-                "--tolerance".to_owned(),
                 values[12].clone(),
+                "--value".to_owned(),
+                values[13].clone(),
+                "--unit".to_owned(),
+                values[14].clone(),
+                "--tolerance".to_owned(),
+                values[15].clone(),
             ]);
         }
-        if !values[13].is_empty()
-            && !values[14].is_empty()
-            && (!values[15].is_empty() || !values[16].is_empty())
+        if !values[16].is_empty()
+            && !values[17].is_empty()
+            && (!values[18].is_empty() || !values[19].is_empty())
         {
             let mut tokens = vec![
                 "reference".to_owned(),
@@ -2958,21 +3156,46 @@ impl App {
                 "--part".to_owned(),
                 values[0].clone(),
                 "--type".to_owned(),
-                values[13].clone(),
+                values[16].clone(),
                 "--title".to_owned(),
-                values[14].clone(),
+                values[17].clone(),
             ];
-            if !values[15].is_empty() {
-                tokens.extend(["--url".to_owned(), values[15].clone()]);
+            if !values[18].is_empty() {
+                tokens.extend(["--url".to_owned(), values[18].clone()]);
             }
-            if !values[16].is_empty() {
-                tokens.extend(["--local-path".to_owned(), values[16].clone()]);
+            if !values[19].is_empty() {
+                tokens.extend(["--local-path".to_owned(), values[19].clone()]);
             }
-            if !values[17].is_empty() {
-                tokens.extend(["--description".to_owned(), values[17].clone()]);
+            if !values[20].is_empty() {
+                tokens.extend(["--description".to_owned(), values[20].clone()]);
             }
             self.execute_tokens(tokens);
         }
+    }
+
+    fn execute_edit_part_form(
+        &mut self,
+        values: &[String],
+        currency: &str,
+        identifier: String,
+        _part_value: Option<String>,
+        _part_unit: Option<String>,
+    ) {
+        let mut update_values = vec![
+            values[0].clone(),
+            values[1].clone(),
+            values[2].clone(),
+            values[3].clone(),
+            values[4].clone(),
+            values[5].clone(),
+            values[6].clone(),
+            values[7].clone(),
+            currency.to_owned(),
+        ];
+        update_values.resize(18, String::new());
+        update_values.push(values[8].clone());
+        update_values.push(identifier);
+        self.execute_tokens(wizard_tokens(WizardKind::EditPart, &update_values));
     }
 
     fn handle_update_tag_selection(&mut self, key: KeyEvent) -> bool {
@@ -3204,9 +3427,35 @@ impl App {
 
 pub(crate) fn run(data_dir: PathBuf, language: Language) -> Result<String> {
     let mut terminal = setup_terminal()?;
-    let result = run_loop(&mut terminal, data_dir, language);
-    restore_terminal(&mut terminal)?;
-    result
+    let previous_hook = panic::take_hook();
+    panic::set_hook(Box::new(|_| {}));
+    let result = panic::catch_unwind(AssertUnwindSafe(|| {
+        run_loop(&mut terminal, data_dir, language)
+    }));
+    panic::set_hook(previous_hook);
+    let restore_result = restore_terminal(&mut terminal);
+    match (result, restore_result) {
+        (Ok(result), Ok(())) => result,
+        (Ok(_), Err(error)) => Err(error),
+        (Err(payload), Ok(())) => Err(AppError::Operation(format!(
+            "TUI panicked: {}",
+            panic_message(&payload)
+        ))),
+        (Err(payload), Err(error)) => Err(AppError::Operation(format!(
+            "TUI panicked: {}; terminal restoration also failed: {error}",
+            panic_message(&payload)
+        ))),
+    }
+}
+
+fn panic_message(payload: &Box<dyn std::any::Any + Send>) -> String {
+    if let Some(message) = payload.downcast_ref::<&str>() {
+        (*message).to_owned()
+    } else if let Some(message) = payload.downcast_ref::<String>() {
+        message.clone()
+    } else {
+        "unknown panic".to_owned()
+    }
 }
 
 fn setup_terminal() -> Result<Terminal<CrosstermBackend<Stdout>>> {
@@ -3234,6 +3483,7 @@ fn run_loop(
 ) -> Result<String> {
     let mut app = App::new(data_dir, language);
     app.refresh()?;
+    let mut mouse_capture = true;
 
     loop {
         terminal.draw(|frame| draw(frame, &app)).map_err(io_error)?;
@@ -3249,6 +3499,15 @@ fn run_loop(
                 }
                 _ => {}
             }
+        }
+        let should_capture_mouse = app.detail.is_none();
+        if should_capture_mouse != mouse_capture {
+            if should_capture_mouse {
+                execute!(terminal.backend_mut(), EnableMouseCapture).map_err(io_error)?;
+            } else {
+                execute!(terminal.backend_mut(), DisableMouseCapture).map_err(io_error)?;
+            }
+            mouse_capture = should_capture_mouse;
         }
     }
 }
@@ -3381,6 +3640,7 @@ fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
                     if pt { "Categoria" } else { "Category" },
                     if pt { "Valor" } else { "Value" },
                     if pt { "Unidade" } else { "Unit" },
+                    "Footprint",
                     if pt { "Moeda" } else { "Currency" },
                 ],
                 &app.filter,
@@ -4110,12 +4370,8 @@ fn visible_row_count(raw: &str, filter: &str, skip_header: bool) -> usize {
 fn action_menu_text(language: Language, screen: Screen) -> String {
     let pt = matches!(language, Language::PortugueseBrazil);
     let text = match (screen, pt) {
-        (Screen::Parts, true) => {
-            "a adicionar, d detalhes, E Editar, r referência, R editar Referência, l alias, A editar Alias, t parâmetro, P editar Parâmetro, g tag, T editar Tag."
-        }
-        (Screen::Parts, false) => {
-            "a add, d details, E Edit, r reference, R edit Reference, l alias, A edit Alias, t parameter, P edit Parameter, g tag, T edit Tag."
-        }
+        (Screen::Parts, true) => "/ buscar, a adicionar, d detalhes, E editar, l alias, g tag.",
+        (Screen::Parts, false) => "/ search, a add, d details, E edit, l alias, g tag.",
         (Screen::Stock, true) => "rEceber, reTirar, Mover, Conferir saldos, Relatório de estoque.",
         (Screen::Stock, false) => "rEceive, isSue, Move, Check balances, Report stock.",
         (Screen::Boards, true) => {
@@ -4360,6 +4616,20 @@ fn legacy_action_menu_lines(language: Language, screen: Screen) -> Vec<Line<'sta
 fn action_menu_lines(language: Language, screen: Screen) -> Vec<Line<'static>> {
     let pt = matches!(language, Language::PortugueseBrazil);
     match (screen, pt) {
+        (Screen::Parts, true) => vec![action_line(&[
+            ("/", "Buscar"),
+            ("A", "Adicionar"),
+            ("E", "Editar"),
+            ("D", "Deletar"),
+            ("V", "Visualizar"),
+        ])],
+        (Screen::Parts, false) => vec![action_line(&[
+            ("/", "Search"),
+            ("A", "Add"),
+            ("E", "Edit"),
+            ("D", "Delete"),
+            ("V", "View"),
+        ])],
         (_, true) => vec![action_line(&[
             ("A", "Adicionar"),
             ("E", "Editar"),
@@ -4921,7 +5191,7 @@ fn wizard_display(wizard: &Wizard, language: Language, screen: Screen) -> String
     if matches!(wizard.kind, Some(WizardKind::AddPart)) {
         let fields = add_part_field_labels(language);
         if wizard.step == 0 {
-            let rows = fields
+            let mut rows = fields
                 .iter()
                 .enumerate()
                 .map(|(index, field)| {
@@ -4933,24 +5203,46 @@ fn wizard_display(wizard: &Wizard, language: Language, screen: Screen) -> String
                 })
                 .collect::<Vec<_>>()
                 .join("\n");
+            let _ = write!(
+                rows,
+                "\n{} {}",
+                if wizard.add_field == fields.len() {
+                    ">"
+                } else {
+                    " "
+                },
+                if pt {
+                    "Confirmar cadastro"
+                } else {
+                    "Confirm registration"
+                }
+            );
             return format!(
                 "{}\n\n{}\n\n{}",
-                if pt {
+                if wizard.part_edit_form && pt {
+                    "Editar componente"
+                } else if wizard.part_edit_form {
+                    "Edit component"
+                } else if pt {
                     "Adicionar componente"
                 } else {
                     "Add part"
                 },
                 rows,
                 if pt {
-                    "↑↓ selecionar campo  Enter editar  Esc cancelar"
+                    "↑↓ selecionar campo  Enter editar/confirmar  Esc cancelar"
                 } else {
-                    "↑↓ select field  Enter edit  Esc cancel"
+                    "↑↓ select field  Enter edit/confirm  Esc cancel"
                 }
             );
         }
         return format!(
             "{}\n\n{}: {}\n{}\n\n{}",
-            if pt {
+            if wizard.part_edit_form && pt {
+                "Editar componente"
+            } else if wizard.part_edit_form {
+                "Edit component"
+            } else if pt {
                 "Adicionar componente"
             } else {
                 "Add part"
@@ -5145,7 +5437,7 @@ fn stock_field_labels(kind: WizardKind, language: Language) -> [&'static str; 4]
     }
 }
 
-fn add_part_field_labels(language: Language) -> [&'static str; 18] {
+fn add_part_field_labels(language: Language) -> [&'static str; 21] {
     if matches!(language, Language::PortugueseBrazil) {
         [
             "Número da peça",
@@ -5154,6 +5446,9 @@ fn add_part_field_labels(language: Language) -> [&'static str; 18] {
             "MPN",
             "Descrição",
             "Categoria (opcional)",
+            "Valor (opcional)",
+            "Unidade (opcional)",
+            "Footprint (opcional)",
             "Alias (opcional)",
             "Tipo do alias (opcional)",
             "Tag (opcional)",
@@ -5175,6 +5470,9 @@ fn add_part_field_labels(language: Language) -> [&'static str; 18] {
             "MPN",
             "Description",
             "Category (optional)",
+            "Value (optional)",
+            "Unit (optional)",
+            "Footprint (optional)",
             "Alias (optional)",
             "Alias kind (optional)",
             "Tag (optional)",
@@ -5861,6 +6159,15 @@ fn wizard_tokens(kind: WizardKind, values: &[String]) -> Vec<String> {
             if !values[5].is_empty() {
                 tokens.extend(["--category".to_owned(), values[5].clone()]);
             }
+            if values.len() > 6 && !values[6].is_empty() {
+                tokens.extend(["--value".to_owned(), values[6].clone()]);
+            }
+            if values.len() > 7 && !values[7].is_empty() {
+                tokens.extend(["--unit".to_owned(), values[7].clone()]);
+            }
+            if values.len() > 8 && !values[8].is_empty() {
+                tokens.extend(["--footprint".to_owned(), values[8].clone()]);
+            }
             tokens
         }
         WizardKind::CreateBoard => {
@@ -5971,9 +6278,12 @@ fn wizard_tokens(kind: WizardKind, values: &[String]) -> Vec<String> {
             tokens
         }
         WizardKind::EditPart => {
+            let identifier = values.get(19).cloned().unwrap_or_else(|| values[0].clone());
             let mut tokens = vec![
                 "part-update".to_owned(),
                 "--part".to_owned(),
+                identifier,
+                "--part-number".to_owned(),
                 values[0].clone(),
                 "--company-part-number".to_owned(),
                 values[1].clone(),
@@ -5994,6 +6304,9 @@ fn wizard_tokens(kind: WizardKind, values: &[String]) -> Vec<String> {
                 if !value.is_empty() {
                     tokens.extend([option.to_owned(), value.clone()]);
                 }
+            }
+            if values.len() > 18 && !values[18].is_empty() {
+                tokens.extend(["--footprint".to_owned(), values[18].clone()]);
             }
             tokens
         }
@@ -6383,7 +6696,7 @@ mod tests {
         app.handle_mouse(
             MouseEvent {
                 kind: MouseEventKind::Down(MouseButton::Left),
-                column: 2,
+                column: 14,
                 row: 4,
                 modifiers: KeyModifiers::NONE,
             },
@@ -6393,6 +6706,22 @@ mod tests {
             app.wizard.as_ref().and_then(|wizard| wizard.kind),
             Some(super::WizardKind::AddPart)
         );
+    }
+
+    #[test]
+    fn mouse_clicks_component_search_action() {
+        let mut app = App::new("/tmp/partnest-test".into(), Language::English);
+        let area = Rect::new(0, 0, 100, 30);
+        app.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 2,
+                row: 4,
+                modifiers: KeyModifiers::NONE,
+            },
+            area,
+        );
+        assert_eq!(app.search_line, Some(String::new()));
     }
 
     #[test]
@@ -6822,6 +7151,8 @@ mod tests {
             "",
             "",
             "",
+            "",
+            "",
         ] {
             app.handle_key(key(KeyCode::Enter));
             for character in value.chars() {
@@ -6829,6 +7160,9 @@ mod tests {
             }
             app.handle_key(key(KeyCode::Enter));
         }
+        app.handle_key(key(KeyCode::Down));
+        app.handle_key(key(KeyCode::Down));
+        app.handle_key(key(KeyCode::Enter));
         assert!(app.parts.contains("PART-1"), "{}", app.status);
         app.execute_command("part-show --part PART-1");
         assert!(app.status.contains("7805"));
@@ -6854,14 +7188,20 @@ mod tests {
         app.handle_key(key(KeyCode::Char('E')));
         {
             let wizard = app.wizard.as_ref().expect("edit wizard should start");
-            assert_eq!(wizard.edit_actions.len(), 19);
+            assert_eq!(wizard.kind, Some(super::WizardKind::AddPart));
+            assert!(wizard.part_edit_form);
+            assert_eq!(wizard.values.len(), 21);
         }
-        for _ in 0..3 {
+        for _ in 0..4 {
             app.handle_key(key(KeyCode::Down));
         }
         app.handle_key(key(KeyCode::Enter));
         for character in "Novo regulador".chars() {
             app.handle_key(key(KeyCode::Char(character)));
+        }
+        app.handle_key(key(KeyCode::Enter));
+        for _ in 0..16 {
+            app.handle_key(key(KeyCode::Down));
         }
         app.handle_key(key(KeyCode::Enter));
         assert!(app.parts.contains("Novo regulador"), "{}", app.status);

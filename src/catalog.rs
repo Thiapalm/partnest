@@ -31,7 +31,7 @@ pub(crate) fn update_alias(connection: &Connection, input: &AliasUpdateInput) ->
     let part_id = find_part_id(connection, &input.part_identifier)?;
     let updated = connection
         .execute(
-            "UPDATE part_aliases SET value = ?1, kind = ?2
+            "UPDATE part_aliases SET value = ltrim(?1), kind = ltrim(?2)
              WHERE id = ?3 AND part_id = ?4",
             params![input.value, input.kind, input.id, part_id],
         )
@@ -63,7 +63,8 @@ pub(crate) fn update_parameter(
     let updated = connection
         .execute(
             "UPDATE part_parameters
-             SET name = ?1, value = ?2, unit = ?3, tolerance = ?4
+             SET name = ltrim(?1), value = ltrim(?2), unit = ltrim(?3),
+                 tolerance = ltrim(?4)
              WHERE id = ?5 AND part_id = ?6",
             params![
                 input.name,
@@ -87,6 +88,7 @@ pub(crate) fn update_parameter(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PartUpdateInput {
     pub(crate) identifier: String,
+    pub(crate) part_number: String,
     pub(crate) company_part_number: String,
     pub(crate) manufacturer: String,
     pub(crate) manufacturer_part_number: String,
@@ -94,6 +96,7 @@ pub(crate) struct PartUpdateInput {
     pub(crate) category: Option<String>,
     pub(crate) value: Option<String>,
     pub(crate) unit: Option<String>,
+    pub(crate) footprint: Option<String>,
     pub(crate) currency: String,
 }
 
@@ -115,7 +118,7 @@ pub(crate) fn update_tag(
         .map_err(operation_error)?;
     transaction
         .execute(
-            "INSERT INTO part_tags (part_id, tag) VALUES (?1, ?2)",
+            "INSERT INTO part_tags (part_id, tag) VALUES (?1, ltrim(?2))",
             params![part_id, tag],
         )
         .map_err(operation_error)?;
@@ -280,6 +283,59 @@ pub(crate) fn apply_currency_migration(connection: &Connection) -> Result<()> {
         .map_err(operation_error)
 }
 
+pub(crate) fn apply_footprint_migration(connection: &Connection) -> Result<()> {
+    let has_footprint: bool = connection
+        .query_row(
+            "SELECT EXISTS(
+               SELECT 1 FROM pragma_table_info('parts') WHERE name = 'footprint'
+             )",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(operation_error)?;
+    if has_footprint {
+        return Ok(());
+    }
+    connection
+        .execute("ALTER TABLE parts ADD COLUMN footprint TEXT", [])
+        .map(|_| ())
+        .map_err(operation_error)
+}
+
+pub(crate) fn apply_text_normalization_migration(connection: &Connection) -> Result<()> {
+    connection
+        .execute_batch(
+            "
+            UPDATE manufacturers SET name = ltrim(name);
+            UPDATE parts SET
+                part_number = ltrim(part_number),
+                company_part_number = ltrim(company_part_number),
+                manufacturer_part_number = ltrim(manufacturer_part_number),
+                description = ltrim(description),
+                category = ltrim(category),
+                value = ltrim(value),
+                unit = ltrim(unit),
+                footprint = ltrim(footprint),
+                symbol = ltrim(symbol),
+                currency = ltrim(currency);
+            UPDATE part_aliases SET value = ltrim(value), kind = ltrim(kind);
+            UPDATE part_tags SET tag = ltrim(tag);
+            UPDATE part_parameters SET
+                name = ltrim(name),
+                value = ltrim(value),
+                unit = ltrim(unit),
+                tolerance = ltrim(tolerance);
+            UPDATE catalog_references SET
+                reference_type = ltrim(reference_type),
+                title = ltrim(title),
+                url = ltrim(url),
+                local_path = ltrim(local_path),
+                description = ltrim(description);
+            ",
+        )
+        .map_err(operation_error)
+}
+
 pub(crate) fn add_part(connection: &Connection, input: &PartInput) -> Result<String> {
     add_part_bundle(
         connection,
@@ -298,9 +354,15 @@ pub(crate) fn add_part_bundle(connection: &Connection, input: &PartBundleInput) 
     let transaction = connection
         .unchecked_transaction()
         .map_err(operation_error)?;
+    ensure_unique_part_numbers(
+        &transaction,
+        &input.part.part_number,
+        &input.part.company_part_number,
+        None,
+    )?;
     transaction
         .execute(
-            "INSERT INTO manufacturers (name) VALUES (?1)
+            "INSERT INTO manufacturers (name) VALUES (ltrim(?1))
              ON CONFLICT(name) DO NOTHING",
             params![input.part.manufacturer],
         )
@@ -319,7 +381,9 @@ pub(crate) fn add_part_bundle(connection: &Connection, input: &PartBundleInput) 
                 part_number, company_part_number, manufacturer_id,
                 manufacturer_part_number, description, category, value, unit,
                 currency, footprint, symbol
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, COALESCE(?9, 'BRL'), ?10, ?11)",
+             ) VALUES (ltrim(?1), ltrim(?2), ?3, ltrim(?4), ltrim(?5),
+                       ltrim(?6), ltrim(?7), ltrim(?8), COALESCE(ltrim(?9), 'BRL'),
+                       ltrim(?10), ltrim(?11))",
             params![
                 input.part.part_number,
                 input.part.company_part_number,
@@ -349,7 +413,7 @@ pub(crate) fn add_part_bundle(connection: &Connection, input: &PartBundleInput) 
             .query_row(
                 "INSERT INTO catalog_references
                     (reference_type, title, url, local_path, description)
-                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 VALUES (ltrim(?1), ltrim(?2), ltrim(?3), ltrim(?4), ltrim(?5))
                  RETURNING id",
                 params![reference_type, title, url, local_path, description],
                 |row| row.get::<_, i64>(0),
@@ -391,9 +455,15 @@ pub(crate) fn update_part(connection: &Connection, input: &PartUpdateInput) -> R
     let transaction = connection
         .unchecked_transaction()
         .map_err(operation_error)?;
+    ensure_unique_part_numbers(
+        &transaction,
+        &input.part_number,
+        &input.company_part_number,
+        Some(&input.identifier),
+    )?;
     transaction
         .execute(
-            "INSERT INTO manufacturers (name) VALUES (?1)
+            "INSERT INTO manufacturers (name) VALUES (ltrim(?1))
              ON CONFLICT(name) DO NOTHING",
             params![input.manufacturer],
         )
@@ -408,19 +478,22 @@ pub(crate) fn update_part(connection: &Connection, input: &PartUpdateInput) -> R
     let updated = transaction
         .execute(
             "UPDATE parts
-             SET company_part_number = ?1,
-                 manufacturer_id = ?2,
-                 manufacturer_part_number = ?3,
-                 description = ?4,
-                 category = ?5,
-                 value = ?6,
-                 unit = ?7,
-                 currency = ?8,
+             SET part_number = ltrim(?1),
+                 company_part_number = ltrim(?2),
+                 manufacturer_id = ?3,
+                 manufacturer_part_number = ltrim(?4),
+                 description = ltrim(?5),
+                 category = ltrim(?6),
+                 value = ltrim(?7),
+                 unit = ltrim(?8),
+                 footprint = ltrim(?9),
+                 currency = ltrim(?10),
                  updated_at = CURRENT_TIMESTAMP
-             WHERE part_number = ?9
-                OR company_part_number = ?9
-                OR manufacturer_part_number = ?9",
+             WHERE part_number = ?11
+                OR company_part_number = ?11
+                OR manufacturer_part_number = ?11",
             params![
+                input.part_number,
                 input.company_part_number,
                 manufacturer_id,
                 input.manufacturer_part_number,
@@ -428,6 +501,7 @@ pub(crate) fn update_part(connection: &Connection, input: &PartUpdateInput) -> R
                 input.category,
                 input.value,
                 input.unit,
+                input.footprint,
                 input.currency,
                 input.identifier
             ],
@@ -449,7 +523,7 @@ pub(crate) fn list_parts(connection: &Connection) -> Result<String> {
             "SELECT p.part_number, p.company_part_number, m.name,
                     p.manufacturer_part_number, p.description,
                     COALESCE(p.category, ''), COALESCE(p.value, ''),
-                    COALESCE(p.unit, ''), p.currency
+                    COALESCE(p.unit, ''), COALESCE(p.footprint, ''), p.currency
              FROM parts p
              JOIN manufacturers m ON m.id = p.manufacturer_id
              ORDER BY p.part_number",
@@ -458,7 +532,7 @@ pub(crate) fn list_parts(connection: &Connection) -> Result<String> {
     let rows = statement
         .query_map([], |row| {
             Ok(format!(
-                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
                 row.get::<_, String>(2)?,
@@ -467,7 +541,8 @@ pub(crate) fn list_parts(connection: &Connection) -> Result<String> {
                 row.get::<_, String>(5)?,
                 row.get::<_, String>(6)?,
                 row.get::<_, String>(7)?,
-                row.get::<_, String>(8)?
+                row.get::<_, String>(8)?,
+                row.get::<_, String>(9)?
             ))
         })
         .map_err(operation_error)?;
@@ -504,14 +579,14 @@ pub(crate) fn show_part(connection: &Connection, identifier: &str) -> Result<Str
             "SELECT p.part_number, p.company_part_number, m.name,
                     p.manufacturer_part_number, p.description,
                     COALESCE(p.category, ''), COALESCE(p.value, ''),
-                    COALESCE(p.unit, ''), p.currency
+                    COALESCE(p.unit, ''), COALESCE(p.footprint, ''), p.currency
              FROM parts p
              JOIN manufacturers m ON m.id = p.manufacturer_id
              WHERE p.id = ?1",
             params![part_id],
             |row| {
                 Ok(format!(
-                    "part_number={}\ncompany_part_number={}\nmanufacturer={}\nmanufacturer_part_number={}\ndescription={}\ncategory={}\nvalue={}\nunit={}\ncurrency={}",
+                    "part_number={}\ncompany_part_number={}\nmanufacturer={}\nmanufacturer_part_number={}\ndescription={}\ncategory={}\nvalue={}\nunit={}\nfootprint={}\ncurrency={}",
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
                     row.get::<_, String>(2)?,
@@ -520,7 +595,8 @@ pub(crate) fn show_part(connection: &Connection, identifier: &str) -> Result<Str
                     row.get::<_, String>(5)?,
                     row.get::<_, String>(6)?,
                     row.get::<_, String>(7)?,
-                    row.get::<_, String>(8)?
+                    row.get::<_, String>(8)?,
+                    row.get::<_, String>(9)?
                 ))
             },
         )
@@ -571,17 +647,34 @@ pub(crate) fn show_part(connection: &Connection, identifier: &str) -> Result<Str
     Ok(output)
 }
 
+#[allow(clippy::too_many_lines)]
 pub(crate) fn search_parts(connection: &Connection, query: &SearchQuery) -> Result<String> {
     let (sql, value) = match &query.field {
         SearchField::Text => (
-            "SELECT DISTINCT p.part_number, p.company_part_number, m.name,
-                    p.manufacturer_part_number, p.description
+            "SELECT p.part_number, p.company_part_number, m.name,
+                    p.manufacturer_part_number, p.description,
+                    COALESCE(p.category, ''), COALESCE(p.value, ''),
+                    COALESCE(p.unit, ''), COALESCE(p.footprint, ''), p.currency
              FROM parts p
              JOIN manufacturers m ON m.id = p.manufacturer_id
-             LEFT JOIN part_aliases a ON a.part_id = p.id
              WHERE p.part_number LIKE ?1 OR p.company_part_number LIKE ?1
-                OR p.manufacturer_part_number LIKE ?1 OR p.description LIKE ?1
-                OR a.value LIKE ?1
+                OR m.name LIKE ?1 OR p.manufacturer_part_number LIKE ?1
+                OR p.description LIKE ?1 OR p.category LIKE ?1
+                OR p.value LIKE ?1 OR p.unit LIKE ?1 OR p.footprint LIKE ?1
+                OR EXISTS (
+                    SELECT 1 FROM part_aliases a
+                    WHERE a.part_id = p.id AND (a.value LIKE ?1 OR a.kind LIKE ?1)
+                )
+                OR EXISTS (
+                    SELECT 1 FROM part_tags t
+                    WHERE t.part_id = p.id AND t.tag LIKE ?1
+                )
+                OR EXISTS (
+                    SELECT 1 FROM part_parameters pp
+                    WHERE pp.part_id = p.id
+                      AND (pp.name LIKE ?1 OR pp.value LIKE ?1
+                           OR pp.unit LIKE ?1 OR pp.tolerance LIKE ?1)
+                )
              ORDER BY p.part_number",
             format!("%{}%", query.value),
         ),
@@ -627,7 +720,7 @@ pub(crate) fn search_parts(connection: &Connection, query: &SearchQuery) -> Resu
     };
 
     let mut statement = connection.prepare(sql).map_err(operation_error)?;
-    let rows = match &query.field {
+    let rows: Vec<String> = match &query.field {
         SearchField::Parameter { .. } => {
             let mut values = value.splitn(2, '\n');
             let name = values.next().unwrap_or_default();
@@ -635,15 +728,24 @@ pub(crate) fn search_parts(connection: &Connection, query: &SearchQuery) -> Resu
             statement
                 .query_map(params![name, format!("%{parameter_value}%")], row_to_line)
                 .map_err(operation_error)?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(operation_error)?
         }
+        SearchField::Text => statement
+            .query_map(params![value], row_to_detailed_line)
+            .map_err(operation_error)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(operation_error)?,
         _ => statement
             .query_map(params![value], row_to_line)
+            .map_err(operation_error)?
+            .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(operation_error)?,
     };
 
     let mut output = String::new();
     for row in rows {
-        output.push_str(&row.map_err(operation_error)?);
+        output.push_str(&row);
         output.push('\n');
     }
     if output.is_empty() {
@@ -698,8 +800,8 @@ pub(crate) fn update_reference(
     let updated = connection
         .execute(
             "UPDATE catalog_references
-             SET reference_type = ?1, title = ?2, url = ?3,
-                 local_path = ?4, description = ?5
+             SET reference_type = ltrim(?1), title = ltrim(?2), url = ltrim(?3),
+                 local_path = ltrim(?4), description = ltrim(?5)
              WHERE id = ?6 AND EXISTS (
                SELECT 1 FROM part_references
                WHERE reference_id = ?6 AND part_id = ?7
@@ -736,7 +838,8 @@ pub(crate) fn add_alias(connection: &Connection, input: &AliasInput) -> Result<S
     let part_id = find_part_id(connection, &input.part_identifier)?;
     connection
         .execute(
-            "INSERT INTO part_aliases (part_id, value, kind) VALUES (?1, ?2, ?3)",
+            "INSERT INTO part_aliases (part_id, value, kind)
+             VALUES (?1, ltrim(?2), ltrim(?3))",
             params![part_id, input.value, input.kind],
         )
         .map_err(catalog_constraint_error)?;
@@ -758,7 +861,7 @@ pub(crate) fn add_parameter(connection: &Connection, input: &ParameterInput) -> 
     connection
         .execute(
             "INSERT INTO part_parameters (part_id, name, value, unit, tolerance)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
+             VALUES (?1, ltrim(?2), ltrim(?3), ltrim(?4), ltrim(?5))",
             params![
                 part_id,
                 input.name,
@@ -775,7 +878,7 @@ pub(crate) fn add_tag(connection: &Connection, part_identifier: &str, tag: &str)
     let part_id = find_part_id(connection, part_identifier)?;
     connection
         .execute(
-            "INSERT INTO part_tags (part_id, tag) VALUES (?1, ?2)",
+            "INSERT INTO part_tags (part_id, tag) VALUES (?1, ltrim(?2))",
             params![part_id, tag],
         )
         .map_err(catalog_constraint_error)?;
@@ -816,6 +919,69 @@ fn row_to_line(row: &rusqlite::Row<'_>) -> rusqlite::Result<String> {
         row.get::<_, String>(3)?,
         row.get::<_, String>(4)?
     ))
+}
+
+fn row_to_detailed_line(row: &rusqlite::Row<'_>) -> rusqlite::Result<String> {
+    Ok(format!(
+        "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+        row.get::<_, String>(0)?,
+        row.get::<_, String>(1)?,
+        row.get::<_, String>(2)?,
+        row.get::<_, String>(3)?,
+        row.get::<_, String>(4)?,
+        row.get::<_, String>(5)?,
+        row.get::<_, String>(6)?,
+        row.get::<_, String>(7)?,
+        row.get::<_, String>(8)?,
+        row.get::<_, String>(9)?
+    ))
+}
+
+fn ensure_unique_part_numbers(
+    connection: &Connection,
+    part_number: &str,
+    company_part_number: &str,
+    identifier: Option<&str>,
+) -> Result<()> {
+    let excluded = identifier.unwrap_or_default();
+    let existing_part_number: Option<String> = connection
+        .query_row(
+            "SELECT part_number FROM parts
+             WHERE ltrim(part_number) = ltrim(?1)
+               AND ( ?3 = '' OR NOT (
+                    part_number = ?3 OR company_part_number = ?3
+                    OR manufacturer_part_number = ?3
+               ))",
+            params![part_number, company_part_number, excluded],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(operation_error)?;
+    if let Some(existing) = existing_part_number {
+        return Err(AppError::Operation(format!(
+            "part number already exists: {existing}"
+        )));
+    }
+
+    let existing_company_part_number: Option<String> = connection
+        .query_row(
+            "SELECT company_part_number FROM parts
+             WHERE ltrim(company_part_number) = ltrim(?2)
+               AND ( ?3 = '' OR NOT (
+                    part_number = ?3 OR company_part_number = ?3
+                    OR manufacturer_part_number = ?3
+               ))",
+            params![part_number, company_part_number, excluded],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(operation_error)?;
+    if let Some(existing) = existing_company_part_number {
+        return Err(AppError::Operation(format!(
+            "company part number already exists: {existing}"
+        )));
+    }
+    Ok(())
 }
 
 fn catalog_constraint_error(error: rusqlite::Error) -> AppError {
@@ -885,9 +1051,10 @@ mod tests {
             .expect("one part should be listed")
             .split('\t')
             .collect::<Vec<_>>();
-        assert_eq!(cells.len(), 9);
+        assert_eq!(cells.len(), 10);
         assert_eq!(cells[5], "regulator");
-        assert_eq!(cells[8], "BRL");
+        assert_eq!(cells[8], "Package_TO_SOT_THT:TO-220-3");
+        assert_eq!(cells[9], "BRL");
     }
 
     #[test]
@@ -922,7 +1089,11 @@ mod tests {
         duplicate.manufacturer_part_number = "LM7805A".to_owned();
         let error = add_part(&connection, &duplicate).expect_err("duplicate should fail");
 
-        assert!(error.to_string().contains("catalog constraint failed"));
+        assert!(
+            error
+                .to_string()
+                .contains("company part number already exists: CMP-0001")
+        );
     }
 
     #[test]

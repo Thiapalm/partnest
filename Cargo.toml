@@ -9,14 +9,20 @@ repository = "https://github.com/thiago/partnest"
 
 [dependencies]
 axum = { version = "0.8", features = ["multipart"] }
+axum-server = { version = "0.7", features = ["tls-rustls"] }
 csv = "1"
 crossterm = "0.28"
+rcgen = "0.13"
 ratatui = "0.29"
 quick-xml = "0.37"
+rand = "0.9"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = ["net", "rt-multi-thread"] }
+tokio = { version = "1", features = ["net", "rt-multi-thread", "sync"] }
+url = "2"
 
 [lints.rust]
 unsafe_code = "forbid"

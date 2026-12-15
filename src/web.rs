@@ -47,6 +47,7 @@ struct PartForm {
     category: Option<String>,
     value: Option<String>,
     unit: Option<String>,
+    footprint: Option<String>,
     currency: Option<String>,
     alias_value: Option<String>,
     alias_kind: Option<String>,
@@ -105,6 +106,7 @@ struct PartUpdateForm {
     category: Option<String>,
     value: Option<String>,
     unit: Option<String>,
+    footprint: Option<String>,
     currency: Option<String>,
 }
 
@@ -154,6 +156,7 @@ struct ApiPart {
     category: Option<String>,
     value: Option<String>,
     unit: Option<String>,
+    footprint: Option<String>,
     currency: String,
 }
 
@@ -318,6 +321,17 @@ struct PurchaseListQuery {
 }
 
 #[derive(Debug, Deserialize)]
+struct PurchaseStatusForm {
+    list_id: i64,
+    status: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct PurchaseDeleteForm {
+    list_id: i64,
+}
+
+#[derive(Debug, Deserialize)]
 struct PurchaseLineUpdateForm {
     list_id: i64,
     line_id: i64,
@@ -465,6 +479,7 @@ fn router(state: Arc<AppState>) -> Router {
         .route("/parameters/add", post(add_parameter))
         .route("/tags/add", post(add_tag))
         .route("/stock", get(stock))
+        .route("/movements", get(movements))
         .route("/stock/in", post(stock_in))
         .route("/stock/out", post(stock_out))
         .route("/stock/move", post(stock_move))
@@ -485,6 +500,8 @@ fn router(state: Arc<AppState>) -> Router {
             get(show_purchase_list).post(purchase_list),
         )
         .route("/bom/purchase-line/update", post(update_purchase_line))
+        .route("/bom/purchase-status", post(update_purchase_status))
+        .route("/bom/purchase-delete", post(delete_purchase_list))
         .route("/bom/substitute", post(add_substitute))
         .route("/bom/receive", post(receive_purchase))
         .route("/build/plan", get(build_plan))
@@ -636,7 +653,7 @@ async fn api_parts(
         .prepare(
             "SELECT p.part_number, p.company_part_number, m.name,
                     p.manufacturer_part_number, p.description, p.category,
-                    p.value, p.unit, p.currency
+                    p.value, p.unit, p.footprint, p.currency
              FROM parts p
              JOIN manufacturers m ON m.id = p.manufacturer_id
              WHERE (?1 IS NULL OR p.part_number LIKE ?1
@@ -657,7 +674,8 @@ async fn api_parts(
                 category: row.get(5)?,
                 value: row.get(6)?,
                 unit: row.get(7)?,
-                currency: row.get(8)?,
+                footprint: row.get(8)?,
+                currency: row.get(9)?,
             })
         })
         .map_err(operation_error)?;
@@ -953,7 +971,7 @@ fn parts_table(connection: &rusqlite::Connection, pt: bool) -> Result<String> {
         .prepare(
             "SELECT p.part_number, p.company_part_number, m.name,
                     p.manufacturer_part_number, p.description,
-                    p.value, p.unit, p.currency
+                    p.value, p.unit, p.footprint, p.currency
              FROM parts p
              JOIN manufacturers m ON m.id = p.manufacturer_id
              ORDER BY p.part_number",
@@ -969,7 +987,8 @@ fn parts_table(connection: &rusqlite::Connection, pt: bool) -> Result<String> {
                 row.get::<_, String>(4)?,
                 row.get::<_, Option<String>>(5)?,
                 row.get::<_, Option<String>>(6)?,
-                row.get::<_, String>(7)?,
+                row.get::<_, Option<String>>(7)?,
+                row.get::<_, String>(8)?,
             ))
         })
         .map_err(operation_error)?;
@@ -989,6 +1008,7 @@ fn parts_table(connection: &rusqlite::Connection, pt: bool) -> Result<String> {
         },
         if pt { "Descrição" } else { "Description" },
         if pt { "Valor" } else { "Value" },
+        "Footprint",
         if pt { "Moeda" } else { "Currency" },
         if pt { "Ações" } else { "Actions" },
     ] {
@@ -997,12 +1017,12 @@ fn parts_table(connection: &rusqlite::Connection, pt: bool) -> Result<String> {
     html.push_str("</tr></thead><tbody>");
     let mut count = 0;
     for row in rows {
-        let (part, company, manufacturer, mpn, description, value, unit, currency) =
+        let (part, company, manufacturer, mpn, description, value, unit, footprint, currency) =
             row.map_err(operation_error)?;
         count += 1;
         let _ = write!(
             html,
-            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{} {}</td><td>{}</td>\
+            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{} {}</td><td>{}</td><td>{}</td>\
              <td><a class=\"button secondary\" href=\"/parts/view?part={}\">{}</a>\
              <a class=\"button secondary\" href=\"/parts/view?part={}#component-edit\">{}</a></td></tr>",
             escape_html(&part),
@@ -1012,6 +1032,7 @@ fn parts_table(connection: &rusqlite::Connection, pt: bool) -> Result<String> {
             escape_html(&description),
             escape_html(value.as_deref().unwrap_or("")),
             escape_html(unit.as_deref().unwrap_or("")),
+            escape_html(footprint.as_deref().unwrap_or("")),
             escape_html(&currency),
             escape_html(&part),
             if pt { "Abrir" } else { "Open" },
@@ -1098,7 +1119,7 @@ async fn index(State(state): State<Arc<AppState>>) -> ResultHtml {
              </form></section>
              <section class=\"card\"><h2>{}</h2><form method=\"post\" action=\"/backup\">
                <label>{}<input name=\"output\" required></label>
-               <button type=\"submit\">{}</button>
+               <button class=\"confirm-button\" type=\"submit\">{}</button>
              </form></section>
              <section class=\"card\"><h2>{}</h2><form method=\"post\" action=\"/restore\">
                <label>{}<input name=\"input\" required></label>
@@ -1185,6 +1206,7 @@ async fn parts(State(state): State<Arc<AppState>>) -> ResultHtml {
            <label>{}<input name=\"manufacturer_part_number\" required></label>
            <label>{}<input name=\"description\" required></label>
            <label>{}<input name=\"category\"></label>
+           <label>{}<input name=\"footprint\"></label>
            <label>{}<input name=\"value\"></label>
            <label>{}<input name=\"unit\"></label>
            <label>{}<input name=\"currency\" value=\"BRL\" maxlength=\"3\"></label>
@@ -1225,6 +1247,7 @@ async fn parts(State(state): State<Arc<AppState>>) -> ResultHtml {
         },
         if pt { "Descrição" } else { "Description" },
         if pt { "Categoria" } else { "Category" },
+        "Footprint",
         if pt { "Valor" } else { "Value" },
         if pt { "Unidade do valor" } else { "Value unit" },
         if pt { "Moeda" } else { "Currency" },
@@ -1269,9 +1292,9 @@ async fn parts(State(state): State<Arc<AppState>>) -> ResultHtml {
         if pt { "Tolerância" } else { "Tolerance" },
         "Tag",
         if pt {
-            "Salvar componente"
+            "Confirmar cadastro"
         } else {
-            "Save component"
+            "Confirm registration"
         },
     );
     Ok(Html(page(
@@ -1307,7 +1330,8 @@ async fn part_view(
     let part = connection
         .query_row(
             "SELECT p.part_number, p.company_part_number, m.name,
-                    p.manufacturer_part_number, p.description, p.category
+                    p.manufacturer_part_number, p.description, p.category,
+                    p.value, p.unit, p.footprint, p.currency
              FROM parts p JOIN manufacturers m ON m.id = p.manufacturer_id
              WHERE p.part_number = ?1",
             [&query.part],
@@ -1321,14 +1345,25 @@ async fn part_view(
                     row.get::<_, Option<String>>(5)?,
                     row.get::<_, Option<String>>(6)?,
                     row.get::<_, Option<String>>(7)?,
-                    row.get::<_, String>(8)?,
+                    row.get::<_, Option<String>>(8)?,
+                    row.get::<_, String>(9)?,
                 ))
             },
         )
         .map_err(operation_error)?;
     let pt = matches!(state.language, Language::PortugueseBrazil);
-    let (part_number, company, manufacturer, mpn, description, category, value, unit, currency) =
-        part;
+    let (
+        part_number,
+        company,
+        manufacturer,
+        mpn,
+        description,
+        category,
+        value,
+        unit,
+        footprint,
+        currency,
+    ) = part;
     let mut body = format!(
         "<p><a href=\"/parts\">← {}</a></p>
          <section class=\"card\" id=\"component-edit\"><h2>{}</h2>
@@ -1341,6 +1376,7 @@ async fn part_view(
            <label>{}<input name=\"category\" value=\"{}\"></label>
            <label>{}<input name=\"value\" value=\"{}\"></label>
            <label>{}<input name=\"unit\" value=\"{}\"></label>
+           <label>{}<input name=\"footprint\" value=\"{}\"></label>
            <label>{}<input name=\"currency\" value=\"{}\" maxlength=\"3\" required></label>
            <button type=\"submit\">{}</button>
          </form></section>",
@@ -1373,6 +1409,8 @@ async fn part_view(
         escape_html(value.as_deref().unwrap_or("")),
         if pt { "Unidade do valor" } else { "Value unit" },
         escape_html(unit.as_deref().unwrap_or("")),
+        "Footprint",
+        escape_html(footprint.as_deref().unwrap_or("")),
         if pt { "Moeda" } else { "Currency" },
         escape_html(&currency),
         if pt {
@@ -1632,7 +1670,7 @@ async fn add_part(State(state): State<Arc<AppState>>, Form(form): Form<PartForm>
                 category: form.category,
                 value: form.value,
                 unit: form.unit,
-                footprint: None,
+                footprint: form.footprint,
                 symbol: None,
             },
             currency: form
@@ -1675,9 +1713,9 @@ async fn update_part(
         .execute(
             "UPDATE parts SET company_part_number = ?1, manufacturer_id = ?2,
                     manufacturer_part_number = ?3, description = ?4, category = ?5,
-                    value = ?6, unit = ?7, currency = ?8,
+                    value = ?6, unit = ?7, footprint = ?8, currency = ?9,
                     updated_at = CURRENT_TIMESTAMP
-             WHERE part_number = ?9",
+             WHERE part_number = ?10",
             params![
                 form.company_part_number,
                 manufacturer_id,
@@ -1686,6 +1724,7 @@ async fn update_part(
                 form.category,
                 form.value,
                 form.unit,
+                form.footprint,
                 form.currency.as_deref().unwrap_or("BRL").to_uppercase(),
                 form.part
             ],
@@ -2076,6 +2115,151 @@ async fn stock(State(state): State<Arc<AppState>>, Query(query): Query<StockQuer
                 true,
             ),
             if pt { "Transferir" } else { "Transfer" },
+        ),
+    )))
+}
+
+fn movement_type_label(event_type: &str, pt: bool) -> &str {
+    match (event_type, pt) {
+        ("purchase", true) => "Compra",
+        ("purchase", false) => "Purchase",
+        ("receipt", true) => "Chegada",
+        ("receipt", false) => "Receipt",
+        ("in", true) => "Entrada",
+        ("in", false) => "Stock in",
+        ("issue", true) => "Saída",
+        ("issue", false) => "Stock out",
+        ("transfer", true) => "Transferência",
+        ("transfer", false) => "Transfer",
+        ("loss", true) => "Perda",
+        ("loss", false) => "Loss",
+        ("build-consumption" | "consumption", true) => "Consumo",
+        ("build-consumption" | "consumption", false) => "Consumption",
+        (other, _) => other,
+    }
+}
+
+fn movements_table(connection: &rusqlite::Connection, pt: bool) -> Result<String> {
+    let raw = inventory::movement_feed(connection)?;
+    if raw.starts_with("No movements") {
+        return Ok(format!(
+            "<div class=\"empty\">{}</div>",
+            if pt {
+                "Nenhuma movimentação encontrada."
+            } else {
+                "No movements found."
+            }
+        ));
+    }
+    let mut html = String::from(
+        "<div class=\"table-wrap\"><table><thead><tr>\
+         <th>Tipo</th><th>Componente</th><th>Quantidade</th><th>Origem</th>\
+         <th>Destino</th><th>Status</th><th>Data</th><th>Ações</th>\
+         </tr></thead><tbody>",
+    );
+    if !pt {
+        html = html
+            .replace("<th>Tipo</th>", "<th>Type</th>")
+            .replace("<th>Componente</th>", "<th>Component</th>")
+            .replace("<th>Quantidade</th>", "<th>Quantity</th>")
+            .replace("<th>Origem</th>", "<th>Source</th>")
+            .replace("<th>Destino</th>", "<th>Destination</th>")
+            .replace("<th>Data</th>", "<th>Date</th>")
+            .replace("<th>Ações</th>", "<th>Actions</th>");
+    }
+    for line in raw.lines() {
+        let fields = line.split('\t').collect::<Vec<_>>();
+        if fields.len() != 9 {
+            continue;
+        }
+        let event_id = fields[0];
+        let event_type = fields[1];
+        let purchase_id = fields[8];
+        let mut actions = String::new();
+        if event_type == "purchase" && purchase_id != "-" {
+            let _ = write!(
+                actions,
+                "<a class=\"button secondary\" href=\"/bom/purchase-list?list_id={}\">{}</a>\
+                 <form class=\"inline-form\" method=\"post\" action=\"/bom/purchase-status\">\
+                 <input type=\"hidden\" name=\"list_id\" value=\"{}\">\
+                 <select name=\"status\" aria-label=\"status\">\
+                 <option value=\"waiting\" {}>{}</option>\
+                 <option value=\"executed\" {}>{}</option></select>\
+                 <button type=\"submit\">Status</button></form>",
+                escape_html(purchase_id),
+                if pt { "Visualizar" } else { "View" },
+                escape_html(purchase_id),
+                if fields[6] == "waiting" {
+                    "selected"
+                } else {
+                    ""
+                },
+                if pt { "Pendente" } else { "Waiting" },
+                if fields[6] == "executed" {
+                    "selected"
+                } else {
+                    ""
+                },
+                if pt { "Executada" } else { "Executed" }
+            );
+            if fields[6] == "waiting" {
+                let _ = write!(
+                    actions,
+                    "<form class=\"inline-form\" method=\"post\" action=\"/bom/purchase-delete\">\
+                     <input type=\"hidden\" name=\"list_id\" value=\"{}\">\
+                     <button class=\"danger\" type=\"submit\">{}</button></form>",
+                    escape_html(purchase_id),
+                    if pt { "Excluir" } else { "Delete" }
+                );
+            }
+        } else {
+            actions.push_str("<span class=\"muted\">—</span>");
+        }
+        let _ = write!(
+            html,
+            "<tr data-event-id=\"{}\"><td><span class=\"badge\">{}</span></td>\
+             <td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+            escape_html(event_id),
+            escape_html(movement_type_label(event_type, pt)),
+            escape_html(fields[2]),
+            escape_html(fields[3]),
+            escape_html(fields[4]),
+            escape_html(fields[5]),
+            escape_html(fields[6]),
+            escape_html(fields[7]),
+            actions
+        );
+    }
+    html.push_str("</tbody></table></div>");
+    Ok(html)
+}
+
+async fn movements(State(state): State<Arc<AppState>>) -> ResultHtml {
+    let connection = connection(&state)?;
+    let pt = matches!(state.language, Language::PortugueseBrazil);
+    let table = movements_table(&connection, pt)?;
+    Ok(Html(page(
+        &state,
+        if pt { "Movimentação" } else { "Movements" },
+        &format!(
+            "<div class=\"toolbar\"><p>{}</p><a class=\"button\" href=\"/stock\">{}</a></div>{}
+             <p class=\"muted\">{}</p>",
+            if pt {
+                "Compras, chegadas e movimentações de estoque em uma única tabela."
+            } else {
+                "Purchases, receipts, and stock movements in one table."
+            },
+            if pt {
+                "Adicionar movimento"
+            } else {
+                "Add movement"
+            },
+            table,
+            if pt {
+                "Ordens executadas e movimentos de estoque são preservados para auditoria."
+            } else {
+                "Executed orders and stock movements are preserved for audit."
+            }
         ),
     )))
 }
@@ -2598,8 +2782,8 @@ async fn show_purchase_list(
              <td><form class=\"inline-form\" method=\"post\" action=\"/bom/purchase-line/update\">
                <input type=\"hidden\" name=\"list_id\" value=\"{}\">
                <input type=\"hidden\" name=\"line_id\" value=\"{}\">
-               <input name=\"required_quantity\" type=\"number\" step=\"any\" min=\"{}\" value=\"{}\" required>
-               <button type=\"submit\">{}</button>
+               <input name=\"required_quantity\" type=\"number\" step=\"any\" min=\"{}\" value=\"{}\" required {}>
+               <button type=\"submit\" {}>{}</button>
              </form>
              <form class=\"inline-form purchase-actions\" method=\"post\" action=\"/bom/receive\">
                <input type=\"hidden\" name=\"list_id\" value=\"{}\">
@@ -2619,6 +2803,8 @@ async fn show_purchase_list(
             line_id,
             received,
             required,
+            if status == "waiting" { "" } else { "disabled" },
+            if status == "waiting" { "" } else { "disabled" },
             if pt { "Salvar" } else { "Save" },
             query.list_id,
             escape_html(&identifier),
@@ -2666,11 +2852,11 @@ async fn show_purchase_list(
             "Purchase list"
         },
         &format!(
-            "<div class=\"toolbar\"><p><a href=\"/builds\">{}</a></p><span class=\"badge\">{}</span></div>{}",
+            "<div class=\"toolbar\"><p><a href=\"/movements\">{}</a></p><span class=\"badge\">{}</span></div>{}",
             if pt {
-                "Voltar para montagens"
+                "Voltar para movimentação"
             } else {
-                "Back to builds"
+                "Back to movements"
             },
             escape_html(&status),
             table
@@ -2682,51 +2868,32 @@ async fn update_purchase_line(
     State(state): State<Arc<AppState>>,
     Form(form): Form<PurchaseLineUpdateForm>,
 ) -> ResultResponse {
-    inventory::validate_quantity(form.required_quantity)?;
-    let mut connection = connection(&state)?;
-    let transaction = connection.transaction().map_err(operation_error)?;
-    let received: f64 = transaction
-        .query_row(
-            "SELECT received_quantity FROM purchase_lines
-             WHERE id = ?1 AND purchase_list_id = ?2",
-            params![form.line_id, form.list_id],
-            |row| row.get(0),
-        )
-        .map_err(operation_error)?;
-    if form.required_quantity + f64::EPSILON < received {
-        return Err(AppError::InvalidArguments(
-            "required quantity cannot be lower than received quantity".to_owned(),
-        ));
-    }
-    transaction
-        .execute(
-            "UPDATE purchase_lines
-             SET required_quantity = ?1,
-                 missing_quantity = MAX(?1 - available_quantity, 0)
-             WHERE id = ?2 AND purchase_list_id = ?3",
-            params![form.required_quantity, form.line_id, form.list_id],
-        )
-        .map_err(operation_error)?;
-    transaction
-        .execute(
-            "UPDATE purchase_lists SET status = CASE
-               WHEN NOT EXISTS (
-                 SELECT 1 FROM purchase_lines
-                 WHERE purchase_list_id = ?1
-                   AND received_quantity < missing_quantity
-               ) THEN 'received'
-               WHEN EXISTS (
-                 SELECT 1 FROM purchase_lines
-                 WHERE purchase_list_id = ?1 AND received_quantity > 0
-               ) THEN 'partial'
-               ELSE 'open'
-             END WHERE id = ?1",
-            params![form.list_id],
-        )
-        .map_err(operation_error)?;
-    transaction.commit().map_err(operation_error)?;
-    let _ = (state, form);
-    Ok(Redirect::to("/builds").into_response())
+    let connection = connection(&state)?;
+    bom::update_purchase_line(
+        &connection,
+        form.list_id,
+        form.line_id,
+        form.required_quantity,
+    )?;
+    Ok(Redirect::to(&format!("/bom/purchase-list?list_id={}", form.list_id)).into_response())
+}
+
+async fn update_purchase_status(
+    State(state): State<Arc<AppState>>,
+    Form(form): Form<PurchaseStatusForm>,
+) -> ResultResponse {
+    let connection = connection(&state)?;
+    bom::update_purchase_status(&connection, form.list_id, &form.status)?;
+    Ok(Redirect::to("/movements").into_response())
+}
+
+async fn delete_purchase_list(
+    State(state): State<Arc<AppState>>,
+    Form(form): Form<PurchaseDeleteForm>,
+) -> ResultResponse {
+    let connection = connection(&state)?;
+    bom::delete_purchase_list(&connection, form.list_id)?;
+    Ok(Redirect::to("/movements").into_response())
 }
 
 async fn add_substitute(
@@ -3600,6 +3767,8 @@ fn page(state: &AppState, title: &str, body: &str) -> String {
                           border: 1px solid var(--border); color: var(--muted); background: var(--surface-alt); }}
           dialog.modal form {{ padding: 18px; max-height: calc(100vh - 110px); overflow: auto; }}
           dialog.modal form button[type=submit] {{ grid-column: 1 / -1; justify-self: start; }}
+          .confirm-button {{ position: sticky; bottom: 0; z-index: 1; min-width: 180px;
+                             box-shadow: 0 -8px 16px color-mix(in srgb, var(--surface) 85%, transparent); }}
           form {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
                  gap: 10px; align-items: end; }}
           form.inline {{ display: flex; flex-wrap: wrap; align-items: center; }}
@@ -3612,6 +3781,8 @@ fn page(state: &AppState, title: &str, body: &str) -> String {
           button {{ width: auto; min-width: 88px; color: white; background: var(--primary);
                     border-color: var(--primary); cursor: pointer; font-weight: 750; }}
           button:hover {{ background: var(--primary-strong); }}
+          .danger {{ color: white; background: #c2414b; border-color: #c2414b; }}
+          .danger:hover {{ background: #9f2833; }}
           .button {{ display: inline-flex; align-items: center; justify-content: center; width: auto;
                      min-width: 84px; padding: 7px 10px; border: 1px solid var(--primary);
                      border-radius: 10px; color: white; background: var(--primary);
@@ -3667,6 +3838,7 @@ fn page(state: &AppState, title: &str, body: &str) -> String {
                 <div class=\"sidebar-section\">{}</div>
                 <a href=\"/parts\">◈ <span>{}</span></a>
                 <a href=\"/stock\">▣ <span>{}</span></a>
+                <a href=\"/movements\">⇄ <span>{}</span></a>
                 <div class=\"sidebar-section\">{}</div>
                 <a href=\"/boards\">▤ <span>{}</span></a>
                 <a href=\"/builds\">⚙ <span>{}</span></a>
@@ -3744,6 +3916,7 @@ fn page(state: &AppState, title: &str, body: &str) -> String {
          if pt { "Inventário" } else { "Inventory" },
          if pt { "Componentes" } else { "Parts" },
          if pt { "Estoque" } else { "Stock" },
+         if pt { "Movimentação" } else { "Movements" },
          if pt { "Engenharia" } else { "Engineering" },
          if pt { "Placas e BOMs" } else { "Boards and BOMs" },
          if pt { "Montagens" } else { "Builds" },
