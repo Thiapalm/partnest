@@ -1,0 +1,173 @@
+# PartNest
+
+Gerenciador offline-first de componentes eletrônicos, estoque, placas,
+listas de compras e montagens. O projeto é uma aplicação Rust de binário
+único que usa SQLite local e oferece interfaces CLI, TUI e Web.
+
+## Requisitos
+
+- Rust stable
+- SQLite não é necessário no sistema: o projeto usa a biblioteca SQLite
+  bundled pelo `rusqlite`
+
+## Compilação
+
+```bash
+cargo build --locked
+cargo test --locked
+cargo clippy --locked --all-targets -- -D warnings
+cargo fmt --all -- --check
+```
+
+Para gerar uma versão otimizada:
+
+```bash
+cargo build --release --locked
+```
+
+## Uso rápido
+
+Inicialize um diretório de dados e abra a TUI:
+
+```bash
+cargo run -- --data-dir ./data init
+cargo run -- --data-dir ./data tui
+```
+
+O diretório de dados contém o banco `partnest.db`, backups e os tokens locais
+da autenticação Digi-Key. Use `--data-dir` para manter bancos separados.
+
+Verifique a instalação:
+
+```bash
+cargo run -- --data-dir ./data doctor
+```
+
+## Interfaces
+
+### CLI
+
+```bash
+cargo run -- --help
+cargo run -- --data-dir ./data list-parts
+cargo run -- --data-dir ./data part-show --part PART-001
+cargo run -- --data-dir ./data stock
+```
+
+Exporte todos os componentes em CSV, usando as mesmas colunas da tabela
+principal da TUI:
+
+```bash
+cargo run -- --data-dir ./data export \
+  --format csv --output ./components.csv
+```
+
+### TUI
+
+```bash
+cargo run -- --data-dir ./data tui
+```
+
+Na aba Componentes, use `/` para pesquisar, `A` para adicionar, `E` para
+editar, `V` para visualizar, `l` para adicionar alias, `g` para adicionar tag
+e `x` para exportar a tabela em CSV. A TUI oferece fluxos guiados para
+catálogo, estoque, BOMs, compras e montagens.
+
+### Web
+
+Inicie o serviço local:
+
+```bash
+cargo run -- --data-dir ./data daemon --bind 127.0.0.1 --port 8080
+```
+
+Depois acesse <http://127.0.0.1:8080>. O serviço permanece local por padrão e
+usa o mesmo banco da TUI.
+
+## BOMs e montagens
+
+Importe BOMs do KiCad e consulte disponibilidade:
+
+```bash
+cargo run -- --data-dir ./data bom import \
+  --board nanolink --revision A --file ./nanolink.csv
+
+cargo run -- --data-dir ./data bom check \
+  --board nanolink --revision A
+```
+
+O fluxo de montagens permite planejar, reservar, consumir estoque, registrar
+perdas e cancelar ordens. Quando houver falta de componentes, o PartNest pode
+gerar uma lista de compras.
+
+## Busca em distribuidores
+
+As consultas online são opcionais. O cadastro manual continua funcionando sem
+internet ou credenciais.
+
+### Digi-Key
+
+Configure:
+
+```bash
+export DIGIKEY_CLIENT_ID='...'
+export DIGIKEY_CLIENT_SECRET='...'
+```
+
+O fluxo OAuth salva os tokens localmente no diretório de dados. A API de
+produção é usada por padrão; `DIGIKEY_API_BASE_URL` pode alterar o endpoint.
+
+### Farnell
+
+Configure:
+
+```bash
+export FARNELL_API_KEY='...'
+export FARNELL_STORE_ID='pt.farnell.com'
+```
+
+### Mouser Electronics
+
+Configure:
+
+```bash
+export MOUSER_API_KEY='...'
+```
+
+Durante o cadastro ou edição de um MPN, a ordem de consulta é Digi-Key,
+Farnell e Mouser. Resultados só são aplicados quando o MPN retornado coincide
+com o pesquisado. Os dados importados podem incluir fabricante, descrição,
+categoria, footprint, parâmetros e referências URL.
+
+Nunca versionar chaves de API, tokens OAuth ou arquivos de credenciais.
+
+## Banco de dados e backups
+
+Crie um backup pelo comando da aplicação:
+
+```bash
+cargo run -- --data-dir ./data backup
+```
+
+Também é possível restaurar um backup usando o comando `restore`. Faça cópias
+antes de operações de manutenção e confirme a integridade do banco após a
+restauração.
+
+## Arquitetura
+
+- `src/catalog.rs`: componentes, fabricantes, aliases, tags, parâmetros e
+  referências
+- `src/inventory.rs`: estoque, lotes, locais, movimentações e custos
+- `src/bom.rs`: placas, revisões, BOMs, compras e recebimentos
+- `src/build.rs`: planejamento, reservas, consumo e perdas
+- `src/transfer.rs`: exportação, backup e restauração
+- `src/tui.rs`: interface de terminal
+- `src/web.rs`: servidor Web, API e apresentação local
+- `src/digikey.rs`, `src/farnell.rs`, `src/mouser.rs`: integrações de busca
+
+As regras de negócio são compartilhadas entre CLI, TUI e Web e permanecem
+centradas nos módulos de domínio.
+
+## Licença
+
+MIT OR Apache-2.0

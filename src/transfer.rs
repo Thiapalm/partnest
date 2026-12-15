@@ -1,5 +1,6 @@
 use std::{fs, path::Path};
 
+use csv::Writer;
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
 
@@ -195,6 +196,71 @@ pub(crate) fn backup(data_dir: &Path, output: &Path) -> Result<String> {
     Ok(format!("Created database backup at {}", output.display()))
 }
 
+pub(crate) fn export_components_csv(data_dir: &Path, output: &Path) -> Result<String> {
+    let connection = open_existing_database(data_dir)?;
+    let mut writer = Writer::from_path(output).map_err(operation_error)?;
+    writer
+        .write_record([
+            "part_number",
+            "company_part_number",
+            "manufacturer",
+            "manufacturer_part_number",
+            "description",
+            "category",
+            "value",
+            "unit",
+            "footprint",
+            "datasheet",
+        ])
+        .map_err(operation_error)?;
+    let mut statement = connection
+        .prepare(
+            "SELECT p.part_number, p.company_part_number, m.name,
+                    p.manufacturer_part_number, p.description,
+                    COALESCE(p.category, ''), COALESCE(p.value, ''),
+                    COALESCE(p.unit, ''), COALESCE(p.footprint, ''),
+                    COALESCE((
+                        SELECT NULLIF(TRIM(cr.url), '')
+                        FROM catalog_references cr
+                        JOIN part_references pr ON pr.reference_id = cr.id
+                        WHERE pr.part_id = p.id
+                          AND NULLIF(TRIM(cr.url), '') IS NOT NULL
+                        ORDER BY CASE LOWER(TRIM(cr.reference_type))
+                            WHEN 'datasheet' THEN 0
+                            ELSE 1
+                        END, cr.id
+                        LIMIT 1
+                    ), '')
+             FROM parts p
+             JOIN manufacturers m ON m.id = p.manufacturer_id
+             ORDER BY p.part_number",
+        )
+        .map_err(operation_error)?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok([
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, String>(6)?,
+                row.get::<_, String>(7)?,
+                row.get::<_, String>(8)?,
+                row.get::<_, String>(9)?,
+            ])
+        })
+        .map_err(operation_error)?;
+    for row in rows {
+        writer
+            .write_record(row.map_err(operation_error)?)
+            .map_err(operation_error)?;
+    }
+    writer.flush().map_err(operation_error)?;
+    Ok(format!("Exported component table to {}", output.display()))
+}
+
 pub(crate) fn restore(data_dir: &Path, input: &Path) -> Result<String> {
     validate_database(input)?;
     fs::create_dir_all(data_dir).map_err(operation_error)?;
@@ -263,7 +329,8 @@ fn operation_error(error: impl std::fmt::Display) -> AppError {
 mod tests {
     use std::fs;
 
-    use super::{export_json, validate_database};
+    use super::{export_components_csv, export_json, validate_database};
+    use crate::catalog::{PartInput, ReferenceInput, add_part, add_reference};
     use crate::{apply_migrations, database_path, open_database};
 
     #[test]
@@ -302,6 +369,53 @@ mod tests {
         let invalid = root.join("invalid.db");
         fs::write(&invalid, "not sqlite").expect("invalid file");
         assert!(validate_database(&invalid).is_err());
+        fs::remove_dir_all(root).expect("temporary directory should be removed");
+    }
+
+    #[test]
+    fn exports_component_table_as_csv() {
+        let root =
+            std::env::temp_dir().join(format!("partnest-components-csv-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("temporary directory");
+        let connection = open_database(&database_path(&root)).expect("database");
+        apply_migrations(&connection).expect("migrations");
+        add_part(
+            &connection,
+            &PartInput {
+                part_number: "PART-1".to_owned(),
+                company_part_number: "CMP-1".to_owned(),
+                manufacturer: "ACME".to_owned(),
+                manufacturer_part_number: "MPN-1".to_owned(),
+                description: "Part, test".to_owned(),
+                category: None,
+                value: None,
+                unit: None,
+                footprint: Some("SOT-23".to_owned()),
+                symbol: None,
+            },
+        )
+        .expect("part should be added");
+        add_reference(
+            &connection,
+            &ReferenceInput {
+                part_identifier: "PART-1".to_owned(),
+                reference_type: "datasheet".to_owned(),
+                title: "Datasheet".to_owned(),
+                url: Some("https://example.com/part-1.pdf".to_owned()),
+                local_path: None,
+                description: None,
+            },
+        )
+        .expect("reference should be added");
+        let output = root.join("components.csv");
+        export_components_csv(&root, &output).expect("CSV export should work");
+        let exported = fs::read_to_string(&output).expect("CSV should be readable");
+        assert!(exported.starts_with(
+            "part_number,company_part_number,manufacturer,manufacturer_part_number,description,category,value,unit,footprint,datasheet\n"
+        ));
+        assert!(exported.contains("\"Part, test\""));
+        assert!(exported.contains("https://example.com/part-1.pdf"));
         fs::remove_dir_all(root).expect("temporary directory should be removed");
     }
 }

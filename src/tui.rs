@@ -70,6 +70,7 @@ enum WizardKind {
     AddTag,
     UpdateTag,
     Export,
+    ExportComponentsCsv,
     Backup,
     Restore,
     CancelBuild,
@@ -540,6 +541,13 @@ impl Wizard {
                     ["Output JSON file"][self.step]
                 }
             }
+            Some(WizardKind::ExportComponentsCsv) => {
+                if pt {
+                    ["Arquivo CSV de componentes"][self.step]
+                } else {
+                    ["Component CSV file"][self.step]
+                }
+            }
             Some(WizardKind::Backup) => {
                 if pt {
                     ["Arquivo de backup de saída"][self.step]
@@ -616,6 +624,7 @@ impl Wizard {
                 WizardKind::PurchaseShow
                 | WizardKind::ShowPart
                 | WizardKind::Export
+                | WizardKind::ExportComponentsCsv
                 | WizardKind::Backup
                 | WizardKind::Restore
                 | WizardKind::CancelBuild,
@@ -1082,6 +1091,7 @@ impl App {
             (Screen::Parts, 'E') => self.edit_selected_part(),
             (Screen::Parts, 'l') => self.add_alias_to_selected_part(),
             (Screen::Parts, 'g') => self.add_tag_to_selected_part(),
+            (Screen::Parts, 'x') => self.start_wizard(WizardKind::ExportComponentsCsv),
             (Screen::Parts, 'D') => {
                 self.status = if matches!(self.language, Language::PortugueseBrazil) {
                     "Exclusão de componentes ainda não implementada.".to_owned()
@@ -4732,8 +4742,12 @@ fn visible_row_count(raw: &str, filter: &str, skip_header: bool) -> usize {
 fn action_menu_text(language: Language, screen: Screen) -> String {
     let pt = matches!(language, Language::PortugueseBrazil);
     let text = match (screen, pt) {
-        (Screen::Parts, true) => "/ buscar, a adicionar, d detalhes, E editar, l alias, g tag.",
-        (Screen::Parts, false) => "/ search, a add, d details, E edit, l alias, g tag.",
+        (Screen::Parts, true) => {
+            "/ buscar, a adicionar, d detalhes, E editar, l alias, g tag, x exportar CSV."
+        }
+        (Screen::Parts, false) => {
+            "/ search, a add, d details, E edit, l alias, g tag, x export CSV."
+        }
         (Screen::Stock, true) => "rEceber, reTirar, Mover, Conferir saldos, Relatório de estoque.",
         (Screen::Stock, false) => "rEceive, isSue, Move, Check balances, Report stock.",
         (Screen::Boards, true) => {
@@ -4986,6 +5000,7 @@ fn action_menu_lines(language: Language, screen: Screen) -> Vec<Line<'static>> {
             ("V", "Visualizar"),
             ("l", "Alias"),
             ("g", "Tag"),
+            ("x", "Exportar CSV"),
         ])],
         (Screen::Parts, false) => vec![action_line(&[
             ("/", "Search"),
@@ -4995,6 +5010,7 @@ fn action_menu_lines(language: Language, screen: Screen) -> Vec<Line<'static>> {
             ("V", "View"),
             ("l", "Alias"),
             ("g", "Tag"),
+            ("x", "Export CSV"),
         ])],
         (_, true) => vec![action_line(&[
             ("A", "Adicionar"),
@@ -6357,6 +6373,13 @@ fn wizard_title(kind: WizardKind, language: Language) -> &'static str {
                 "Export JSON"
             }
         }
+        WizardKind::ExportComponentsCsv => {
+            if pt {
+                "Exportar componentes em CSV"
+            } else {
+                "Export components as CSV"
+            }
+        }
         WizardKind::Backup => {
             if pt {
                 "Criar backup"
@@ -6823,6 +6846,13 @@ fn wizard_tokens(kind: WizardKind, values: &[String]) -> Vec<String> {
             "--output".to_owned(),
             values[0].clone(),
         ],
+        WizardKind::ExportComponentsCsv => vec![
+            "export".to_owned(),
+            "--format".to_owned(),
+            "csv".to_owned(),
+            "--output".to_owned(),
+            values[0].clone(),
+        ],
         WizardKind::Backup => vec![
             "backup".to_owned(),
             "--output".to_owned(),
@@ -7172,9 +7202,11 @@ mod tests {
             .collect::<String>();
         assert!(rendered.contains("Alias"));
         assert!(rendered.contains("Tag"));
+        assert!(rendered.contains("Exportar CSV"));
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn builds_tokens_for_guided_component_and_bom_actions() {
         assert_eq!(
             super::wizard_tokens(
@@ -7225,6 +7257,16 @@ mod tests {
         assert_eq!(
             super::wizard_tokens(super::WizardKind::Export, &["data.json".to_owned()]),
             vec!["export", "--format", "json", "--output", "data.json"]
+                .into_iter()
+                .map(String::from)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            super::wizard_tokens(
+                super::WizardKind::ExportComponentsCsv,
+                &["components.csv".to_owned()]
+            ),
+            vec!["export", "--format", "csv", "--output", "components.csv"]
                 .into_iter()
                 .map(String::from)
                 .collect::<Vec<_>>()

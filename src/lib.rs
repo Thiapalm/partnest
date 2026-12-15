@@ -100,7 +100,7 @@ COMMANDS:
     build consume     Consume stock for a build
     build loss        Register assembly loss
     build cancel      Cancel a build and release reservations
-    export            Export data as JSON
+    export            Export data as JSON or the component table as CSV
     backup            Create a database backup
     restore           Restore a database backup
     version          Show the application version
@@ -159,7 +159,7 @@ COMANDOS:
     build consume     Consome estoque de uma montagem
     build loss        Registra perda durante a montagem
     build cancel      Cancela montagem e libera reservas
-    export            Exporta dados em JSON
+    export            Exporta dados em JSON ou a tabela de componentes em CSV
     backup            Cria um backup do banco
     restore           Restaura um backup do banco
     version          Exibe a versão da aplicação
@@ -397,9 +397,11 @@ where
         Command::Export { format, output } => {
             if format == "json" {
                 transfer::export_json(&options.data_dir, &output)
+            } else if format == "csv" {
+                transfer::export_components_csv(&options.data_dir, &output)
             } else {
                 Err(AppError::InvalidArguments(
-                    "error: only --format json is currently supported".to_owned(),
+                    "error: supported export formats are json and csv".to_owned(),
                 ))
             }
         }
