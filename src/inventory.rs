@@ -1,5 +1,15 @@
-use std::fmt::Write as _;
+use std::{
+    collections::HashMap,
+    fmt::Write as _,
+    fs::File,
+    path::{Path, PathBuf},
+};
 
+use csv::StringRecord;
+use quick_xml::{
+    Reader,
+    events::{BytesStart, Event},
+};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 use crate::{AppError, Result, catalog};
@@ -12,6 +22,21 @@ pub(crate) struct StockInInput {
     pub(crate) lot: Option<String>,
     pub(crate) unit_cost: Option<f64>,
     pub(crate) source: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct StockImportInput {
+    pub(crate) file: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct StockImportRow {
+    part_identifier: String,
+    quantity: f64,
+    location: String,
+    lot: Option<String>,
+    unit_cost: Option<f64>,
+    source: String,
 }
 
 pub(crate) fn apply_cost_migration(connection: &Connection) -> Result<()> {
@@ -160,6 +185,258 @@ pub(crate) fn stock_in_transaction(
     ))
 }
 
+pub(crate) fn import_stock(connection: &Connection, input: &StockImportInput) -> Result<String> {
+    let file = normalized_import_path(&input.file);
+    let rows = match file
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("csv") => parse_stock_csv(&file)?,
+        Some("xml") => parse_stock_xml(&file)?,
+        _ => {
+            return Err(AppError::Operation(
+                "stock import file must have a .csv or .xml extension".to_owned(),
+            ));
+        }
+    };
+    if rows.is_empty() {
+        return Err(AppError::Operation(
+            "stock import contains no rows".to_owned(),
+        ));
+    }
+
+    let transaction = connection
+        .unchecked_transaction()
+        .map_err(operation_error)?;
+    for row in &rows {
+        stock_in_transaction(
+            &transaction,
+            &StockInInput {
+                part_identifier: row.part_identifier.clone(),
+                quantity: row.quantity,
+                location: row.location.clone(),
+                lot: row.lot.clone(),
+                unit_cost: row.unit_cost,
+                source: row.source.clone(),
+            },
+        )?;
+    }
+    transaction.commit().map_err(operation_error)?;
+    Ok(format!(
+        "Imported {} stock entr{} from {}",
+        rows.len(),
+        if rows.len() == 1 { "y" } else { "ies" },
+        file.display()
+    ))
+}
+
+fn normalized_import_path(file: &Path) -> PathBuf {
+    let value = file.to_string_lossy().trim().to_owned();
+    let value = value
+        .strip_prefix('"')
+        .and_then(|value| value.strip_suffix('"'))
+        .or_else(|| {
+            value
+                .strip_prefix('\'')
+                .and_then(|value| value.strip_suffix('\''))
+        })
+        .unwrap_or(&value);
+    PathBuf::from(value)
+}
+
+fn parse_stock_csv(file: &Path) -> Result<Vec<StockImportRow>> {
+    let source = format!("import:{}", file.display());
+    let mut reader = csv::ReaderBuilder::new()
+        .flexible(true)
+        .from_reader(File::open(file).map_err(operation_error)?);
+    let headers = reader.headers().map_err(operation_error)?.clone();
+    let header_map = StockHeaderMap::new(&headers);
+    let mut rows = Vec::new();
+    for (index, record) in reader.records().enumerate() {
+        let record = record.map_err(operation_error)?;
+        rows.push(stock_row_from_fields(
+            &header_map,
+            &record,
+            &source,
+            index + 2,
+        )?);
+    }
+    Ok(rows)
+}
+
+fn parse_stock_xml(file: &Path) -> Result<Vec<StockImportRow>> {
+    let source = format!("import:{}", file.display());
+    let content = std::fs::read_to_string(file).map_err(operation_error)?;
+    let mut reader = Reader::from_str(&content);
+    reader.config_mut().trim_text(true);
+    let mut rows = Vec::new();
+    loop {
+        match reader.read_event().map_err(operation_error)? {
+            Event::Empty(event) | Event::Start(event) if event.name().as_ref() == b"item" => {
+                rows.push(stock_row_from_xml(&event, &source)?);
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    Ok(rows)
+}
+
+struct StockHeaderMap {
+    columns: HashMap<String, usize>,
+}
+
+impl StockHeaderMap {
+    fn new(headers: &StringRecord) -> Self {
+        Self {
+            columns: headers
+                .iter()
+                .enumerate()
+                .map(|(index, value)| (normalize_stock_header(value), index))
+                .collect(),
+        }
+    }
+
+    fn value<'a>(&self, record: &'a StringRecord, names: &[&str]) -> Option<&'a str> {
+        names
+            .iter()
+            .map(|name| normalize_stock_header(name))
+            .find_map(|name| {
+                self.columns
+                    .get(&name)
+                    .and_then(|index| record.get(*index))
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+            })
+    }
+}
+
+fn normalize_stock_header(value: &str) -> String {
+    value
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn stock_row_from_fields(
+    headers: &StockHeaderMap,
+    record: &StringRecord,
+    source: &str,
+    line: usize,
+) -> Result<StockImportRow> {
+    let part_identifier = headers
+        .value(
+            record,
+            &[
+                "part_number",
+                "part",
+                "company_part_number",
+                "manufacturer_part_number",
+                "mpn",
+            ],
+        )
+        .ok_or_else(|| {
+            AppError::Operation(format!(
+                "stock CSV line {line} is missing a part identifier"
+            ))
+        })?
+        .to_owned();
+    let quantity = parse_import_number(
+        headers.value(record, &["quantity", "qty"]).ok_or_else(|| {
+            AppError::Operation(format!("stock CSV line {line} is missing quantity"))
+        })?,
+        "quantity",
+    )?;
+    let location = headers
+        .value(record, &["location", "local", "storage"])
+        .ok_or_else(|| AppError::Operation(format!("stock CSV line {line} is missing location")))?
+        .to_owned();
+    let lot = headers
+        .value(record, &["lot", "lot_code", "batch"])
+        .map(str::to_owned);
+    let unit_cost = headers
+        .value(record, &["unit_cost", "cost", "price"])
+        .map(|value| parse_import_number(value, "unit_cost"))
+        .transpose()?;
+    let row_source = headers
+        .value(record, &["source"])
+        .map_or_else(|| source.to_owned(), str::to_owned);
+    Ok(StockImportRow {
+        part_identifier,
+        quantity,
+        location,
+        lot,
+        unit_cost,
+        source: row_source,
+    })
+}
+
+fn stock_row_from_xml(event: &BytesStart<'_>, source: &str) -> Result<StockImportRow> {
+    let attributes = event
+        .attributes()
+        .map(|attribute| {
+            let attribute = attribute.map_err(operation_error)?;
+            let value = attribute.unescape_value().map_err(operation_error)?;
+            Ok((
+                normalize_stock_header(
+                    std::str::from_utf8(attribute.key.as_ref())
+                        .map_err(|error| AppError::Operation(error.to_string()))?,
+                ),
+                value.into_owned(),
+            ))
+        })
+        .collect::<Result<HashMap<_, _>>>()?;
+    let value = |names: &[&str]| {
+        names
+            .iter()
+            .map(|name| normalize_stock_header(name))
+            .find_map(|name| {
+                attributes
+                    .get(&name)
+                    .map(String::as_str)
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+            })
+    };
+    let part_identifier = value(&[
+        "part_number",
+        "part",
+        "company_part_number",
+        "manufacturer_part_number",
+        "mpn",
+    ])
+    .ok_or_else(|| AppError::Operation("stock XML item is missing a part identifier".to_owned()))?
+    .to_owned();
+    let quantity = parse_import_number(
+        value(&["quantity", "qty"])
+            .ok_or_else(|| AppError::Operation("stock XML item is missing quantity".to_owned()))?,
+        "quantity",
+    )?;
+    let location = value(&["location", "local", "storage"])
+        .ok_or_else(|| AppError::Operation("stock XML item is missing location".to_owned()))?
+        .to_owned();
+    Ok(StockImportRow {
+        part_identifier,
+        quantity,
+        location,
+        lot: value(&["lot", "lot_code", "batch"]).map(str::to_owned),
+        unit_cost: value(&["unit_cost", "cost", "price"])
+            .map(|value| parse_import_number(value, "unit_cost"))
+            .transpose()?,
+        source: value(&["source"]).map_or_else(|| source.to_owned(), str::to_owned),
+    })
+}
+
+fn parse_import_number(value: &str, field: &str) -> Result<f64> {
+    value
+        .trim()
+        .parse::<f64>()
+        .map_err(|error| AppError::Operation(format!("invalid {field} '{value}': {error}")))
+}
+
 pub(crate) fn stock_out(connection: &Connection, input: &StockOutInput) -> Result<String> {
     validate_quantity(input.quantity)?;
     let transaction = connection
@@ -239,7 +516,8 @@ pub(crate) fn stock(connection: &Connection, search: Option<&str>) -> Result<Str
         .prepare(
             "SELECT p.part_number, l.name, b.quantity_on_hand,
                     b.quantity_reserved, b.quantity_available,
-                    p.company_part_number, p.manufacturer_part_number
+                    p.company_part_number, p.manufacturer_part_number,
+                    COALESCE(p.value, ''), COALESCE(p.unit, '')
              FROM stock_balances b
              JOIN parts p ON p.id = b.part_id
              JOIN locations l ON l.id = b.location_id
@@ -252,14 +530,16 @@ pub(crate) fn stock(connection: &Connection, search: Option<&str>) -> Result<Str
     let rows = statement
         .query_map(params![pattern], |row| {
             Ok(format!(
-                "{}\t{}\t{:.0}\t{:.0}\t{:.0}\t{}\t{}",
+                "{}\t{}\t{:.0}\t{:.0}\t{:.0}\t{}\t{}\t{}\t{}",
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
                 row.get::<_, f64>(2)?,
                 row.get::<_, f64>(3)?,
                 row.get::<_, f64>(4)?,
                 row.get::<_, String>(5)?,
-                row.get::<_, String>(6)?
+                row.get::<_, String>(6)?,
+                row.get::<_, String>(7)?,
+                row.get::<_, String>(8)?
             ))
         })
         .map_err(operation_error)?;
@@ -712,11 +992,13 @@ fn operation_error(error: impl std::fmt::Display) -> AppError {
 
 #[cfg(test)]
 mod tests {
+    use std::{fs, path::PathBuf};
+
     use rusqlite::Connection;
 
     use super::{
-        StockInInput, StockMoveInput, StockOutInput, apply_migration, history, reconcile, report,
-        stock, stock_in, stock_move, stock_out,
+        StockImportInput, StockInInput, StockMoveInput, StockOutInput, apply_migration, history,
+        import_stock, reconcile, report, stock, stock_in, stock_move, stock_out,
     };
     use crate::catalog::{PartInput, add_part, apply_migration as apply_catalog_migration};
 
@@ -733,8 +1015,8 @@ mod tests {
                 manufacturer_part_number: "LM7805".to_owned(),
                 description: "Regulador linear 5 V".to_owned(),
                 category: None,
-                value: None,
-                unit: None,
+                value: Some("5".to_owned()),
+                unit: Some("V".to_owned()),
                 footprint: None,
                 symbol: None,
             },
@@ -771,6 +1053,7 @@ mod tests {
 
         let result = stock(&connection, Some("PART-0001")).expect("stock should be listed");
         assert!(result.contains('7'));
+        assert!(result.contains("\t5\tV"));
         assert!(!result.contains("7.000"));
         assert!(!result.contains("\n\n"));
         let issue_cost: f64 = connection
@@ -786,6 +1069,100 @@ mod tests {
                 .expect("history should be listed")
                 .contains("movement=issue")
         );
+    }
+
+    #[test]
+    fn imports_stock_from_csv_and_xml() {
+        let connection = connection();
+        let base =
+            std::env::temp_dir().join(format!("partnest-stock-import-{}", std::process::id()));
+        let csv_file = base.with_extension("csv");
+        let xml_file = base.with_extension("xml");
+        fs::write(
+            &csv_file,
+            "part_number,company_part_number,quantity,location,lot,unit_cost\n\
+             PART-0001,CMP-0001,2,Drawer A,LOT-CSV,0.25\n\
+             ,CMP-0001,1,Drawer C,LOT-CSV-2,0.30\n",
+        )
+        .expect("CSV should be written");
+        fs::write(
+            &xml_file,
+            r#"<stock><item manufacturer_part_number="LM7805" quantity="3" location="Drawer B" lot="LOT-XML" unit_cost="0.30" /></stock>"#,
+        )
+        .expect("XML should be written");
+
+        import_stock(
+            &connection,
+            &StockImportInput {
+                file: csv_file.clone(),
+            },
+        )
+        .expect("CSV should import");
+        import_stock(
+            &connection,
+            &StockImportInput {
+                file: xml_file.clone(),
+            },
+        )
+        .expect("XML should import");
+
+        let result = stock(&connection, Some("PART-0001")).expect("stock should be listed");
+        assert!(result.contains("Drawer A"));
+        assert!(result.contains("Drawer C"));
+        assert!(result.contains("Drawer B"));
+        fs::remove_file(csv_file).expect("CSV should be removed");
+        fs::remove_file(xml_file).expect("XML should be removed");
+    }
+
+    #[test]
+    fn trims_quotes_and_whitespace_from_stock_import_path() {
+        let connection = connection();
+        let file = std::env::temp_dir().join(format!(
+            "partnest-stock-import-quoted-{}.csv",
+            std::process::id()
+        ));
+        fs::write(
+            &file,
+            "part_number,quantity,location\nPART-0001,2,Drawer A\n",
+        )
+        .expect("CSV should be written");
+
+        let entered_path = format!(" \"{}\" ", file.display());
+        import_stock(
+            &connection,
+            &StockImportInput {
+                file: PathBuf::from(entered_path),
+            },
+        )
+        .expect("quoted CSV path should import");
+
+        assert!(
+            stock(&connection, Some("PART-0001"))
+                .expect("stock should be listed")
+                .contains("Drawer A")
+        );
+        fs::remove_file(file).expect("CSV should be removed");
+    }
+
+    #[test]
+    fn stock_import_is_atomic_when_a_row_is_invalid() {
+        let connection = connection();
+        let file = std::env::temp_dir().join(format!(
+            "partnest-stock-import-invalid-{}.csv",
+            std::process::id()
+        ));
+        fs::write(
+            &file,
+            "part_number,quantity,location\nPART-0001,2,Drawer A\nUNKNOWN,1,Drawer B\n",
+        )
+        .expect("CSV should be written");
+
+        assert!(import_stock(&connection, &StockImportInput { file: file.clone() },).is_err());
+        assert_eq!(
+            stock(&connection, Some("PART-0001")).expect("stock should be listed"),
+            "No stock found"
+        );
+        fs::remove_file(file).expect("CSV should be removed");
     }
 
     #[test]

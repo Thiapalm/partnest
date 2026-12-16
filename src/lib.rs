@@ -72,6 +72,7 @@ COMMANDS:
     parameter add/update Add or update a technical parameter
     tag add/update   Add or update a catalog tag
     stock-in         Receive stock manually or from a purchase
+    stock-import     Import stock entries from CSV or XML
     stock-out        Issue stock
     stock-move       Transfer stock between locations
     stock            Show persisted stock balances
@@ -100,7 +101,7 @@ COMMANDS:
     build consume     Consume stock for a build
     build loss        Register assembly loss
     build cancel      Cancel a build and release reservations
-    export            Export data as JSON or the component table as CSV
+    export            Export data as JSON or a component/stock table as CSV
     backup            Create a database backup
     restore           Restore a database backup
     version          Show the application version
@@ -131,6 +132,7 @@ COMANDOS:
     parameter add/update Adiciona ou atualiza um parâmetro
     tag add/update   Adiciona ou atualiza uma tag
     stock-in         Recebe estoque manualmente ou por compra
+    stock-import     Importa entradas de estoque de CSV ou XML
     stock-out        Retira estoque
     stock-move       Transfere estoque entre locais
     stock            Exibe os saldos persistidos
@@ -159,7 +161,7 @@ COMANDOS:
     build consume     Consome estoque de uma montagem
     build loss        Registra perda durante a montagem
     build cancel      Cancela montagem e libera reservas
-    export            Exporta dados em JSON ou a tabela de componentes em CSV
+    export            Exporta dados em JSON ou uma tabela de componentes/estoque em CSV
     backup            Cria um backup do banco
     restore           Restaura um backup do banco
     version          Exibe a versão da aplicação
@@ -242,6 +244,7 @@ enum Command {
         tag: String,
     },
     StockIn(inventory::StockInInput),
+    StockImport(inventory::StockImportInput),
     StockOut(inventory::StockOutInput),
     StockMove(inventory::StockMoveInput),
     Stock {
@@ -399,6 +402,8 @@ where
                 transfer::export_json(&options.data_dir, &output)
             } else if format == "csv" {
                 transfer::export_components_csv(&options.data_dir, &output)
+            } else if format == "stock-csv" {
+                transfer::export_stock_csv(&options.data_dir, &output)
             } else {
                 Err(AppError::InvalidArguments(
                     "error: supported export formats are json and csv".to_owned(),
@@ -527,6 +532,12 @@ where
             }
             "stock-in" => {
                 command = Some(Command::StockIn(parse_stock_in(&arguments[index + 1..])?));
+                break;
+            }
+            "stock-import" => {
+                command = Some(Command::StockImport(parse_stock_import(
+                    &arguments[index + 1..],
+                )?));
                 break;
             }
             "stock-out" => {
@@ -1034,6 +1045,7 @@ fn parse_stock_in(arguments: &[String]) -> Result<inventory::StockInInput> {
             part_identifier = Some(value);
             Ok(())
         }
+
         "--quantity" => {
             quantity = Some(parse_number(&value, option)?);
             Ok(())
@@ -1065,6 +1077,22 @@ fn parse_stock_in(arguments: &[String]) -> Result<inventory::StockInInput> {
         lot,
         unit_cost,
         source,
+    })
+}
+
+fn parse_stock_import(arguments: &[String]) -> Result<inventory::StockImportInput> {
+    let mut file = None;
+    parse_pairs(arguments, |option, value| match option {
+        "--file" => {
+            file = Some(value);
+            Ok(())
+        }
+        _ => Err(AppError::InvalidArguments(format!(
+            "error: unexpected stock-import option '{option}'"
+        ))),
+    })?;
+    Ok(inventory::StockImportInput {
+        file: PathBuf::from(required_value(file, "--file")?),
     })
 }
 
@@ -1741,6 +1769,7 @@ fn run_data_command(options: &Options, command: Command) -> Result<String> {
             tag,
         } => catalog::update_tag(&connection, &part_identifier, &old_tag, &tag),
         Command::StockIn(input) => inventory::stock_in(&connection, &input),
+        Command::StockImport(input) => inventory::import_stock(&connection, &input),
         Command::StockOut(input) => inventory::stock_out(&connection, &input),
         Command::StockMove(input) => inventory::stock_move(&connection, &input),
         Command::Stock { search } => inventory::stock(&connection, search.as_deref()),

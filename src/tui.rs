@@ -43,6 +43,7 @@ enum Screen {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WizardKind {
     ReceiveStock,
+    ImportStock,
     IssueStock,
     MoveStock,
     CheckBom,
@@ -71,6 +72,7 @@ enum WizardKind {
     UpdateTag,
     Export,
     ExportComponentsCsv,
+    ExportStockCsv,
     Backup,
     Restore,
     CancelBuild,
@@ -261,6 +263,13 @@ impl Wizard {
                     ["Componente", "Quantidade", "Local", "Lote (opcional)"][self.step]
                 } else {
                     ["Part", "Quantity", "Location", "Lot (optional)"][self.step]
+                }
+            }
+            Some(WizardKind::ImportStock) => {
+                if pt {
+                    ["Arquivo CSV ou XML"][self.step]
+                } else {
+                    ["CSV or XML file"][self.step]
                 }
             }
             Some(WizardKind::IssueStock) => {
@@ -548,6 +557,13 @@ impl Wizard {
                     ["Component CSV file"][self.step]
                 }
             }
+            Some(WizardKind::ExportStockCsv) => {
+                if pt {
+                    ["Arquivo CSV de estoque"][self.step]
+                } else {
+                    ["Stock CSV file"][self.step]
+                }
+            }
             Some(WizardKind::Backup) => {
                 if pt {
                     ["Arquivo de backup de saída"][self.step]
@@ -625,9 +641,11 @@ impl Wizard {
                 | WizardKind::ShowPart
                 | WizardKind::Export
                 | WizardKind::ExportComponentsCsv
+                | WizardKind::ExportStockCsv
                 | WizardKind::Backup
                 | WizardKind::Restore
-                | WizardKind::CancelBuild,
+                | WizardKind::CancelBuild
+                | WizardKind::ImportStock,
             ) => 1,
             Some(
                 WizardKind::ReconcileStock
@@ -824,9 +842,6 @@ impl App {
             }
             return false;
         }
-        if key.code == KeyCode::Char('q') {
-            return true;
-        }
         if let Some(result) = self.handle_detail_key(key) {
             return result;
         }
@@ -838,6 +853,9 @@ impl App {
         }
         if self.wizard.is_some() {
             return self.handle_wizard_key(key);
+        }
+        if key.code == KeyCode::Char('q') {
+            return true;
         }
         if self.handle_context_action_key(key) {
             return false;
@@ -932,7 +950,11 @@ impl App {
                 false
             }
             KeyCode::Char('/') => {
-                self.search_line = Some(self.filter.clone());
+                self.search_line = Some(if matches!(self.screen, Screen::Parts) {
+                    self.filter.clone()
+                } else {
+                    String::new()
+                });
                 false
             }
             KeyCode::Char('d') => {
@@ -1084,14 +1106,19 @@ impl App {
             return false;
         };
         match (self.screen, choice) {
-            (Screen::Parts, '/') => {
-                self.search_line = Some(self.filter.clone());
+            (Screen::Parts | Screen::Stock, '/') => {
+                self.search_line = Some(if matches!(self.screen, Screen::Parts) {
+                    self.filter.clone()
+                } else {
+                    String::new()
+                });
             }
             (Screen::Parts, 'A') => self.start_wizard(WizardKind::AddPart),
             (Screen::Parts, 'E') => self.edit_selected_part(),
             (Screen::Parts, 'l') => self.add_alias_to_selected_part(),
             (Screen::Parts, 'g') => self.add_tag_to_selected_part(),
             (Screen::Parts, 'x') => self.start_wizard(WizardKind::ExportComponentsCsv),
+            (Screen::Stock, 'x') => self.start_wizard(WizardKind::ExportStockCsv),
             (Screen::Parts, 'D') => {
                 self.status = if matches!(self.language, Language::PortugueseBrazil) {
                     "Exclusão de componentes ainda não implementada.".to_owned()
@@ -1101,6 +1128,7 @@ impl App {
             }
             (Screen::Parts | Screen::Boards, 'V') => self.open_selected_item(),
             (Screen::Stock, 'A') => self.receive_selected_stock(),
+            (Screen::Stock, 'X') => self.start_wizard(WizardKind::ImportStock),
             (Screen::Stock, 'E') => self.move_selected_stock(),
             (Screen::Stock, 'D') => {
                 self.status = if matches!(self.language, Language::PortugueseBrazil) {
@@ -4041,6 +4069,8 @@ fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
                         "Company part"
                     },
                     "MPN",
+                    if pt { "Valor" } else { "Value" },
+                    if pt { "Unidade" } else { "Unit" },
                 ],
                 &app.filter,
                 app.column_offset,
@@ -4748,8 +4778,12 @@ fn action_menu_text(language: Language, screen: Screen) -> String {
         (Screen::Parts, false) => {
             "/ search, a add, d details, E edit, l alias, g tag, x export CSV."
         }
-        (Screen::Stock, true) => "rEceber, reTirar, Mover, Conferir saldos, Relatório de estoque.",
-        (Screen::Stock, false) => "rEceive, isSue, Move, Check balances, Report stock.",
+        (Screen::Stock, true) => {
+            "/ buscar, rEceber, x exportar CSV, importar X, reTirar, Mover, Conferir saldos, Relatório de estoque."
+        }
+        (Screen::Stock, false) => {
+            "/ search, rEceive, x export CSV, import X, isSue, Move, Check balances, Report stock."
+        }
         (Screen::Boards, true) => {
             "Nova placa, Importar CSV, importar XML, Verificar, Relatório, Conteúdo, Lista de compras, mAnual, substituto."
         }
@@ -5011,6 +5045,24 @@ fn action_menu_lines(language: Language, screen: Screen) -> Vec<Line<'static>> {
             ("l", "Alias"),
             ("g", "Tag"),
             ("x", "Export CSV"),
+        ])],
+        (Screen::Stock, true) => vec![action_line(&[
+            ("/", "Buscar"),
+            ("A", "Adicionar"),
+            ("E", "Editar"),
+            ("D", "Deletar"),
+            ("V", "Visualizar"),
+            ("x", "Exportar CSV"),
+            ("X", "Importar CSV/XML"),
+        ])],
+        (Screen::Stock, false) => vec![action_line(&[
+            ("/", "Search"),
+            ("A", "Add"),
+            ("E", "Edit"),
+            ("D", "Delete"),
+            ("V", "View"),
+            ("x", "Export CSV"),
+            ("X", "Import CSV/XML"),
         ])],
         (_, true) => vec![action_line(&[
             ("A", "Adicionar"),
@@ -6149,6 +6201,13 @@ fn wizard_title(kind: WizardKind, language: Language) -> &'static str {
                 "Receive stock"
             }
         }
+        WizardKind::ImportStock => {
+            if pt {
+                "Importar estoque"
+            } else {
+                "Import stock"
+            }
+        }
         WizardKind::IssueStock => {
             if pt {
                 "Retirar estoque"
@@ -6380,6 +6439,13 @@ fn wizard_title(kind: WizardKind, language: Language) -> &'static str {
                 "Export components as CSV"
             }
         }
+        WizardKind::ExportStockCsv => {
+            if pt {
+                "Exportar estoque em CSV"
+            } else {
+                "Export stock as CSV"
+            }
+        }
         WizardKind::Backup => {
             if pt {
                 "Criar backup"
@@ -6443,6 +6509,11 @@ fn wizard_tokens(kind: WizardKind, values: &[String]) -> Vec<String> {
             }
             tokens
         }
+        WizardKind::ImportStock => vec![
+            "stock-import".to_owned(),
+            "--file".to_owned(),
+            values[0].clone(),
+        ],
         WizardKind::IssueStock => vec![
             "stock-out".to_owned(),
             "--part".to_owned(),
@@ -6853,6 +6924,13 @@ fn wizard_tokens(kind: WizardKind, values: &[String]) -> Vec<String> {
             "--output".to_owned(),
             values[0].clone(),
         ],
+        WizardKind::ExportStockCsv => vec![
+            "export".to_owned(),
+            "--format".to_owned(),
+            "stock-csv".to_owned(),
+            "--output".to_owned(),
+            values[0].clone(),
+        ],
         WizardKind::Backup => vec![
             "backup".to_owned(),
             "--output".to_owned(),
@@ -7077,6 +7155,54 @@ mod tests {
     }
 
     #[test]
+    fn allows_q_in_stock_import_file_path() {
+        let mut app = App::new("/tmp/partnest-test".into(), Language::English);
+        assert!(!app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE)));
+        assert!(!app.handle_key(KeyEvent::new(KeyCode::Char('X'), KeyModifiers::NONE)));
+        assert_eq!(
+            app.wizard.as_ref().and_then(|wizard| wizard.kind),
+            Some(super::WizardKind::ImportStock)
+        );
+        assert!(
+            app.wizard
+                .as_ref()
+                .is_some_and(|wizard| wizard.values.is_empty())
+        );
+
+        assert!(!app.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE)));
+        assert_eq!(
+            app.wizard.as_ref().map(|wizard| wizard.input.as_str()),
+            Some("q")
+        );
+    }
+
+    #[test]
+    fn stock_import_uses_the_entered_file_path() {
+        let data_dir =
+            std::env::temp_dir().join(format!("partnest-tui-stock-import-{}", std::process::id()));
+        let file = data_dir.join("stock.csv");
+        let _ = std::fs::remove_dir_all(&data_dir);
+        std::fs::create_dir_all(&data_dir).expect("temporary directory should be created");
+        std::fs::write(&file, "part_number,quantity,location\n").expect("CSV should be written");
+
+        let mut app = App::new(data_dir.clone(), Language::English);
+        app.execute_command("init");
+        app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('X'), KeyModifiers::NONE));
+        for character in file.to_string_lossy().chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(character), KeyModifiers::NONE));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+
+        assert!(
+            app.status.contains("stock import contains no rows"),
+            "{}",
+            app.status
+        );
+        std::fs::remove_dir_all(data_dir).expect("temporary directory should be removed");
+    }
+
+    #[test]
     fn escape_closes_detail_panel_before_quitting() {
         let mut app = App::new("/tmp/partnest-test".into(), Language::English);
         app.detail = Some("part_number=R1\nmanufacturer=Example".to_owned());
@@ -7206,6 +7332,43 @@ mod tests {
     }
 
     #[test]
+    fn shows_stock_import_action_at_the_top() {
+        let line =
+            super::action_menu_lines(super::Language::PortugueseBrazil, super::Screen::Stock)
+                .into_iter()
+                .next()
+                .expect("stock action line should exist");
+        let rendered = line
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect::<String>();
+        assert!(rendered.contains("Buscar"));
+        assert!(rendered.contains("Exportar CSV"));
+        assert!(rendered.contains("Importar CSV/XML"));
+    }
+
+    #[test]
+    fn searches_stock_from_the_current_tab() {
+        let mut app = App::new("/tmp/partnest-test".into(), Language::PortugueseBrazil);
+        app.screen = super::Screen::Stock;
+        app.stock = "Componente\tLocal\tDisponível\nR1\tGaveta A\t2\nC1\tGaveta B\t4".to_owned();
+
+        assert!(!app.handle_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE)));
+        for character in "gaveta b".chars() {
+            assert!(!app.handle_key(KeyEvent::new(KeyCode::Char(character), KeyModifiers::NONE,)));
+        }
+        assert!(!app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)));
+
+        assert_eq!(app.filter, "gaveta b");
+        assert_eq!(app.current_row_count(), 1);
+        assert_eq!(app.selected_row, 0);
+
+        assert!(!app.handle_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE)));
+        assert_eq!(app.search_line.as_deref(), Some(""));
+    }
+
+    #[test]
     #[allow(clippy::too_many_lines)]
     fn builds_tokens_for_guided_component_and_bom_actions() {
         assert_eq!(
@@ -7267,6 +7430,20 @@ mod tests {
                 &["components.csv".to_owned()]
             ),
             vec!["export", "--format", "csv", "--output", "components.csv"]
+                .into_iter()
+                .map(String::from)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            super::wizard_tokens(super::WizardKind::ExportStockCsv, &["stock.csv".to_owned()]),
+            vec!["export", "--format", "stock-csv", "--output", "stock.csv"]
+                .into_iter()
+                .map(String::from)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            super::wizard_tokens(super::WizardKind::ImportStock, &["stock.csv".to_owned()]),
+            vec!["stock-import", "--file", "stock.csv"]
                 .into_iter()
                 .map(String::from)
                 .collect::<Vec<_>>()

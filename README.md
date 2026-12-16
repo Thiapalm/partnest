@@ -54,6 +54,27 @@ cargo run -- --data-dir ./data part-show --part PART-001
 cargo run -- --data-dir ./data stock
 ```
 
+Importe entradas de estoque em lote:
+
+```bash
+cargo run -- --data-dir ./data stock-import --file ./stock.csv
+cargo run -- --data-dir ./data stock-import --file ./stock.xml
+```
+
+O CSV usa as colunas `part_number`, `quantity` e `location`; `lot`,
+`unit_cost` e `source` são opcionais. O XML usa itens com atributos
+equivalentes, por exemplo:
+
+```xml
+<stock>
+  <item part_number="PART-001" quantity="10" location="Gaveta A1"
+        lot="LOT-1" unit_cost="0.25" />
+</stock>
+```
+
+`part_number`, `company_part_number` e `manufacturer_part_number` podem ser
+usados como identificadores. Cada linha gera uma entrada de estoque separada.
+
 Exporte todos os componentes em CSV, usando as mesmas colunas da tabela
 principal da TUI:
 
@@ -71,7 +92,8 @@ cargo run -- --data-dir ./data tui
 Na aba Componentes, use `/` para pesquisar, `A` para adicionar, `E` para
 editar, `V` para visualizar, `l` para adicionar alias, `g` para adicionar tag
 e `x` para exportar a tabela em CSV. A TUI oferece fluxos guiados para
-catálogo, estoque, BOMs, compras e montagens.
+catálogo, estoque, BOMs, compras e montagens. Na aba Estoque, use `X` para
+importar um arquivo CSV ou XML.
 
 ### Web
 
