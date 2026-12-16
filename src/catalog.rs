@@ -1,5 +1,11 @@
-use std::fmt::Write as _;
+use std::{
+    collections::HashMap,
+    fmt::Write as _,
+    fs::File,
+    path::{Path, PathBuf},
+};
 
+use csv::StringRecord;
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::{AppError, Result};
@@ -25,6 +31,11 @@ pub(crate) struct PartInput {
     pub(crate) unit: Option<String>,
     pub(crate) footprint: Option<String>,
     pub(crate) symbol: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PartImportInput {
+    pub(crate) file: PathBuf,
 }
 
 pub(crate) fn update_alias(connection: &Connection, input: &AliasUpdateInput) -> Result<String> {
@@ -354,8 +365,17 @@ pub(crate) fn add_part_bundle(connection: &Connection, input: &PartBundleInput) 
     let transaction = connection
         .unchecked_transaction()
         .map_err(operation_error)?;
+    let result = add_part_bundle_transaction(&transaction, input)?;
+    transaction.commit().map_err(operation_error)?;
+    Ok(result)
+}
+
+fn add_part_bundle_transaction(
+    transaction: &rusqlite::Transaction<'_>,
+    input: &PartBundleInput,
+) -> Result<String> {
     ensure_unique_part_numbers(
-        &transaction,
+        transaction,
         &input.part.part_number,
         &input.part.company_part_number,
         None,
@@ -443,12 +463,163 @@ pub(crate) fn add_part_bundle(connection: &Connection, input: &PartBundleInput) 
             )
             .map_err(catalog_constraint_error)?;
     }
-    transaction.commit().map_err(operation_error)?;
-
     Ok(format!(
         "Created part {} ({})",
         input.part.part_number, input.part.company_part_number
     ))
+}
+
+pub(crate) fn import_parts(connection: &Connection, input: &PartImportInput) -> Result<String> {
+    let rows = parse_parts_csv(&input.file)?;
+    if rows.is_empty() {
+        return Err(AppError::Operation(
+            "component import contains no rows".to_owned(),
+        ));
+    }
+
+    let transaction = connection
+        .unchecked_transaction()
+        .map_err(operation_error)?;
+    for (line, row) in rows.iter().enumerate() {
+        add_part_bundle_transaction(&transaction, row).map_err(|error| {
+            AppError::Operation(format!("component CSV line {}: {error}", line + 2))
+        })?;
+    }
+    transaction.commit().map_err(operation_error)?;
+    Ok(format!(
+        "Imported {} component(s) from {}",
+        rows.len(),
+        input.file.display()
+    ))
+}
+
+fn parse_parts_csv(file: &Path) -> Result<Vec<PartBundleInput>> {
+    let mut reader = csv::ReaderBuilder::new()
+        .flexible(true)
+        .from_reader(File::open(file).map_err(operation_error)?);
+    let headers = reader.headers().map_err(operation_error)?.clone();
+    let header_map = PartHeaderMap::new(&headers);
+    let mut rows = Vec::new();
+    for (index, record) in reader.records().enumerate() {
+        let record = record.map_err(operation_error)?;
+        rows.push(part_bundle_from_record(&header_map, &record, index + 2)?);
+    }
+    Ok(rows)
+}
+
+struct PartHeaderMap {
+    columns: HashMap<String, usize>,
+}
+
+impl PartHeaderMap {
+    fn new(headers: &StringRecord) -> Self {
+        Self {
+            columns: headers
+                .iter()
+                .enumerate()
+                .map(|(index, value)| (normalize_import_header(value), index))
+                .collect(),
+        }
+    }
+
+    fn value<'a>(&self, record: &'a StringRecord, names: &[&str]) -> Option<&'a str> {
+        names
+            .iter()
+            .map(|name| normalize_import_header(name))
+            .find_map(|name| {
+                self.columns
+                    .get(&name)
+                    .and_then(|index| record.get(*index))
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+            })
+    }
+}
+
+fn normalize_import_header(value: &str) -> String {
+    value
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn required_import_field(
+    headers: &PartHeaderMap,
+    record: &StringRecord,
+    names: &[&str],
+    field: &str,
+    line: usize,
+) -> Result<String> {
+    headers
+        .value(record, names)
+        .map(str::to_owned)
+        .ok_or_else(|| AppError::Operation(format!("component CSV line {line} is missing {field}")))
+}
+
+fn part_bundle_from_record(
+    headers: &PartHeaderMap,
+    record: &StringRecord,
+    line: usize,
+) -> Result<PartBundleInput> {
+    let datasheet = headers.value(record, &["datasheet"]);
+    Ok(PartBundleInput {
+        part: PartInput {
+            part_number: required_import_field(
+                headers,
+                record,
+                &["part_number", "part"],
+                "part_number",
+                line,
+            )?,
+            company_part_number: required_import_field(
+                headers,
+                record,
+                &["company_part_number", "company_part"],
+                "company_part_number",
+                line,
+            )?,
+            manufacturer: required_import_field(
+                headers,
+                record,
+                &["manufacturer", "maker"],
+                "manufacturer",
+                line,
+            )?,
+            manufacturer_part_number: required_import_field(
+                headers,
+                record,
+                &["manufacturer_part_number", "mpn"],
+                "manufacturer_part_number",
+                line,
+            )?,
+            description: required_import_field(
+                headers,
+                record,
+                &["description", "desc"],
+                "description",
+                line,
+            )?,
+            category: headers.value(record, &["category"]).map(str::to_owned),
+            value: headers.value(record, &["value"]).map(str::to_owned),
+            unit: headers.value(record, &["unit"]).map(str::to_owned),
+            footprint: headers.value(record, &["footprint"]).map(str::to_owned),
+            symbol: None,
+        },
+        currency: None,
+        alias: None,
+        reference: datasheet.map(|url| {
+            (
+                "datasheet".to_owned(),
+                "Datasheet".to_owned(),
+                Some(url.to_owned()),
+                None,
+                None,
+            )
+        }),
+        parameter: None,
+        tag: None,
+    })
 }
 
 pub(crate) fn update_part(connection: &Connection, input: &PartUpdateInput) -> Result<String> {
@@ -1023,12 +1194,14 @@ fn operation_error(error: impl std::fmt::Display) -> AppError {
 
 #[cfg(test)]
 mod tests {
+    use std::{fs, path::PathBuf};
+
     use rusqlite::Connection;
 
     use super::{
-        AliasInput, ParameterInput, PartInput, ReferenceInput, SearchField, SearchQuery, add_alias,
-        add_parameter, add_part, add_reference, add_tag, apply_migration, list_parts, search_parts,
-        show_part,
+        AliasInput, ParameterInput, PartImportInput, PartInput, ReferenceInput, SearchField,
+        SearchQuery, add_alias, add_parameter, add_part, add_reference, add_tag, apply_migration,
+        import_parts, list_parts, search_parts, show_part,
     };
 
     fn connection() -> Connection {
@@ -1062,6 +1235,36 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM parts", [], |row| row.get(0))
             .expect("part count should be available");
         assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn imports_parts_from_component_csv() {
+        let connection = connection();
+        let file = std::env::temp_dir().join(format!(
+            "partnest-component-import-{}.csv",
+            std::process::id()
+        ));
+        fs::write(
+            &file,
+            "part_number,company_part_number,manufacturer,manufacturer_part_number,description,category,value,unit,footprint,datasheet\n\
+             PART-0002,CMP-0002,ACME,MPN-2,Test resistor,resistor,10,kOhm,0603,https://example.com/part-2.pdf\n",
+        )
+        .expect("CSV should be written");
+
+        import_parts(
+            &connection,
+            &PartImportInput {
+                file: PathBuf::from(&file),
+            },
+        )
+        .expect("components should be imported");
+
+        let detail = show_part(&connection, "PART-0002").expect("imported part should be found");
+        assert!(detail.contains("manufacturer=ACME"));
+        assert!(detail.contains("value=10"));
+        assert!(detail.contains("unit=kOhm"));
+        assert!(detail.contains("url=https://example.com/part-2.pdf"));
+        fs::remove_file(file).expect("CSV should be removed");
     }
 
     #[test]

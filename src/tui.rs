@@ -44,6 +44,7 @@ enum Screen {
 enum WizardKind {
     ReceiveStock,
     ImportStock,
+    ImportPartsCsv,
     IssueStock,
     MoveStock,
     CheckBom,
@@ -550,7 +551,7 @@ impl Wizard {
                     ["Output JSON file"][self.step]
                 }
             }
-            Some(WizardKind::ExportComponentsCsv) => {
+            Some(WizardKind::ExportComponentsCsv | WizardKind::ImportPartsCsv) => {
                 if pt {
                     ["Arquivo CSV de componentes"][self.step]
                 } else {
@@ -641,6 +642,7 @@ impl Wizard {
                 | WizardKind::ShowPart
                 | WizardKind::Export
                 | WizardKind::ExportComponentsCsv
+                | WizardKind::ImportPartsCsv
                 | WizardKind::ExportStockCsv
                 | WizardKind::Backup
                 | WizardKind::Restore
@@ -1118,6 +1120,7 @@ impl App {
             (Screen::Parts, 'l') => self.add_alias_to_selected_part(),
             (Screen::Parts, 'g') => self.add_tag_to_selected_part(),
             (Screen::Parts, 'x') => self.start_wizard(WizardKind::ExportComponentsCsv),
+            (Screen::Parts, 'X') => self.start_wizard(WizardKind::ImportPartsCsv),
             (Screen::Stock, 'x') => self.start_wizard(WizardKind::ExportStockCsv),
             (Screen::Parts, 'D') => {
                 self.status = if matches!(self.language, Language::PortugueseBrazil) {
@@ -4773,10 +4776,10 @@ fn action_menu_text(language: Language, screen: Screen) -> String {
     let pt = matches!(language, Language::PortugueseBrazil);
     let text = match (screen, pt) {
         (Screen::Parts, true) => {
-            "/ buscar, a adicionar, d detalhes, E editar, l alias, g tag, x exportar CSV."
+            "/ buscar, X importar CSV, a adicionar, d detalhes, E editar, l alias, g tag, x exportar CSV."
         }
         (Screen::Parts, false) => {
-            "/ search, a add, d details, E edit, l alias, g tag, x export CSV."
+            "/ search, X import CSV, a add, d details, E edit, l alias, g tag, x export CSV."
         }
         (Screen::Stock, true) => {
             "/ buscar, rEceber, x exportar CSV, importar X, reTirar, Mover, Conferir saldos, Relatório de estoque."
@@ -5032,6 +5035,7 @@ fn action_menu_lines(language: Language, screen: Screen) -> Vec<Line<'static>> {
             ("E", "Editar"),
             ("D", "Deletar"),
             ("V", "Visualizar"),
+            ("X", "Importar CSV"),
             ("l", "Alias"),
             ("g", "Tag"),
             ("x", "Exportar CSV"),
@@ -5042,6 +5046,7 @@ fn action_menu_lines(language: Language, screen: Screen) -> Vec<Line<'static>> {
             ("E", "Edit"),
             ("D", "Delete"),
             ("V", "View"),
+            ("X", "Import CSV"),
             ("l", "Alias"),
             ("g", "Tag"),
             ("x", "Export CSV"),
@@ -6439,6 +6444,13 @@ fn wizard_title(kind: WizardKind, language: Language) -> &'static str {
                 "Export components as CSV"
             }
         }
+        WizardKind::ImportPartsCsv => {
+            if pt {
+                "Importar componentes em CSV"
+            } else {
+                "Import components from CSV"
+            }
+        }
         WizardKind::ExportStockCsv => {
             if pt {
                 "Exportar estoque em CSV"
@@ -6924,6 +6936,11 @@ fn wizard_tokens(kind: WizardKind, values: &[String]) -> Vec<String> {
             "--output".to_owned(),
             values[0].clone(),
         ],
+        WizardKind::ImportPartsCsv => vec![
+            "part-import".to_owned(),
+            "--file".to_owned(),
+            values[0].clone(),
+        ],
         WizardKind::ExportStockCsv => vec![
             "export".to_owned(),
             "--format".to_owned(),
@@ -7328,6 +7345,7 @@ mod tests {
             .collect::<String>();
         assert!(rendered.contains("Alias"));
         assert!(rendered.contains("Tag"));
+        assert!(rendered.contains("Importar CSV"));
         assert!(rendered.contains("Exportar CSV"));
     }
 
@@ -7430,6 +7448,16 @@ mod tests {
                 &["components.csv".to_owned()]
             ),
             vec!["export", "--format", "csv", "--output", "components.csv"]
+                .into_iter()
+                .map(String::from)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            super::wizard_tokens(
+                super::WizardKind::ImportPartsCsv,
+                &["components.csv".to_owned()]
+            ),
+            vec!["part-import", "--file", "components.csv"]
                 .into_iter()
                 .map(String::from)
                 .collect::<Vec<_>>()

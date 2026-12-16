@@ -83,6 +83,16 @@ cargo run -- --data-dir ./data export \
   --format csv --output ./components.csv
 ```
 
+Importe componentes a partir desse CSV:
+
+```bash
+cargo run -- --data-dir ./data part-import --file ./components.csv
+```
+
+As colunas obrigatórias são `part_number`, `company_part_number`,
+`manufacturer`, `manufacturer_part_number` e `description`. `category`,
+`value`, `unit`, `footprint` e `datasheet` são opcionais.
+
 ### TUI
 
 ```bash
@@ -90,10 +100,10 @@ cargo run -- --data-dir ./data tui
 ```
 
 Na aba Componentes, use `/` para pesquisar, `A` para adicionar, `E` para
-editar, `V` para visualizar, `l` para adicionar alias, `g` para adicionar tag
-e `x` para exportar a tabela em CSV. A TUI oferece fluxos guiados para
-catálogo, estoque, BOMs, compras e montagens. Na aba Estoque, use `X` para
-importar um arquivo CSV ou XML.
+editar, `V` para visualizar, `X` para importar CSV, `l` para adicionar alias,
+`g` para adicionar tag e `x` para exportar a tabela em CSV. A TUI oferece
+fluxos guiados para catálogo, estoque, BOMs, compras e montagens. Na aba
+Estoque, use `X` para importar CSV/XML e `x` para exportar a tabela em CSV.
 
 ### Web
 

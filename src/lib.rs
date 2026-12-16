@@ -63,6 +63,7 @@ COMMANDS:
     init             Initialize the local database
     doctor           Check the local database
     add-part         Add a component to the catalog
+    part-import      Import catalog components from CSV
     list-parts       List catalog components
     search           Search catalog components
     part-show        Show component details and related records
@@ -123,6 +124,7 @@ COMANDOS:
     init             Inicializa o banco de dados local
     doctor           Verifica o banco de dados local
     add-part         Adiciona um componente ao catálogo
+    part-import      Importa componentes do catálogo a partir de CSV
     list-parts       Lista os componentes do catálogo
     search           Pesquisa componentes do catálogo
     part-show        Exibe detalhes e relacionamentos do componente
@@ -222,6 +224,7 @@ enum Command {
     Init,
     Doctor,
     AddPart(catalog::PartInput),
+    ImportParts(catalog::PartImportInput),
     ListParts,
     Search(catalog::SearchQuery),
     ShowPart {
@@ -486,6 +489,12 @@ where
             }
             "add-part" => {
                 command = Some(Command::AddPart(parse_part_input(&arguments[index + 1..])?));
+                break;
+            }
+            "part-import" => {
+                command = Some(Command::ImportParts(parse_part_import(
+                    &arguments[index + 1..],
+                )?));
                 break;
             }
             "list-parts" => {
@@ -1092,6 +1101,22 @@ fn parse_stock_import(arguments: &[String]) -> Result<inventory::StockImportInpu
         ))),
     })?;
     Ok(inventory::StockImportInput {
+        file: PathBuf::from(required_value(file, "--file")?),
+    })
+}
+
+fn parse_part_import(arguments: &[String]) -> Result<catalog::PartImportInput> {
+    let mut file = None;
+    parse_pairs(arguments, |option, value| match option {
+        "--file" => {
+            file = Some(value);
+            Ok(())
+        }
+        _ => Err(AppError::InvalidArguments(format!(
+            "error: unexpected part-import option '{option}'"
+        ))),
+    })?;
+    Ok(catalog::PartImportInput {
         file: PathBuf::from(required_value(file, "--file")?),
     })
 }
@@ -1749,6 +1774,7 @@ fn run_data_command(options: &Options, command: Command) -> Result<String> {
 
     match command {
         Command::AddPart(input) => catalog::add_part(&connection, &input),
+        Command::ImportParts(input) => catalog::import_parts(&connection, &input),
         Command::ListParts => catalog::list_parts(&connection),
         Command::Search(query) => catalog::search_parts(&connection, &query),
         Command::ShowPart { identifier } => catalog::show_part(&connection, &identifier),
