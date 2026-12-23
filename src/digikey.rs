@@ -130,7 +130,11 @@ pub(crate) fn search(keyword: &str, data_dir: &Path) -> Result<Vec<Product>> {
     let client_id = required_env("DIGIKEY_CLIENT_ID")?;
     let client_secret = required_env("DIGIKEY_CLIENT_SECRET")?;
     let api_base = api_base();
-    let http = reqwest::blocking::Client::new();
+    let http = reqwest::blocking::Client::builder()
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(10))
+        .build()
+        .map_err(network_error)?;
     let token_path = data_dir.join(token_file_name(&api_base));
     let token = load_token(&token_path)?;
     let token = match token {

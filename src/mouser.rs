@@ -1,4 +1,4 @@
-use std::env;
+use std::{env, time::Duration};
 
 use serde::{Deserialize, Serialize};
 
@@ -99,7 +99,11 @@ pub(crate) fn search(keyword: &str) -> Result<Vec<Product>> {
             part_search_options: "Exact".to_owned(),
         },
     };
-    let response = reqwest::blocking::Client::new()
+    let response = reqwest::blocking::Client::builder()
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(10))
+        .build()
+        .map_err(network_error)?
         .post(API_URL)
         .query(&[("apiKey", api_key)])
         .json(&request)

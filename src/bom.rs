@@ -273,38 +273,66 @@ fn delete_board_without_revision(
     board_id: i64,
     board: &str,
 ) -> Result<String> {
-    let transaction = connection
-        .unchecked_transaction()
+    let has_revisions: bool = connection
+        .query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM board_revisions WHERE board_id = ?1
+            )",
+            params![board_id],
+            |row| row.get(0),
+        )
         .map_err(operation_error)?;
-    transaction
+    if has_revisions {
+        return Err(AppError::Operation(format!(
+            "board {board} has revisions; specify a revision to delete"
+        )));
+    }
+    connection
         .execute("DELETE FROM boards WHERE id = ?1", params![board_id])
         .map_err(operation_error)?;
-    transaction.commit().map_err(operation_error)?;
     Ok(format!("Deleted board {board}"))
 }
 
 #[allow(clippy::too_many_lines)]
 pub(crate) fn delete_board(connection: &Connection, board: &str, revision: &str) -> Result<String> {
-    let (board_id, revision_id): (i64, Option<i64>) = connection
+    let transaction = connection
+        .unchecked_transaction()
+        .map_err(operation_error)?;
+    let result = delete_board_in_transaction(&transaction, board, revision)?;
+    transaction.commit().map_err(operation_error)?;
+    Ok(result)
+}
+
+#[allow(clippy::too_many_lines)]
+fn delete_board_in_transaction(
+    connection: &Connection,
+    board: &str,
+    revision: &str,
+) -> Result<String> {
+    let board_id: i64 = connection
         .query_row(
-            "SELECT b.id, br.id
-             FROM boards b
-             LEFT JOIN board_revisions br
-               ON br.board_id = b.id
-              AND br.name = ?2
-             WHERE b.name = ?1
-               AND (?2 NOT IN ('', '-') OR br.id IS NULL)",
-            params![board, revision],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            "SELECT id FROM boards WHERE name = ?1",
+            params![board],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(operation_error)?
+        .ok_or_else(|| AppError::Operation(format!("board not found: {board}")))?;
+    if revision.is_empty() || revision == "-" {
+        return delete_board_without_revision(connection, board_id, board);
+    }
+    let revision_id: i64 = connection
+        .query_row(
+            "SELECT id FROM board_revisions
+             WHERE board_id = ?1 AND name = ?2",
+            params![board_id, revision],
+            |row| row.get(0),
         )
         .optional()
         .map_err(operation_error)?
         .ok_or_else(|| {
             AppError::Operation(format!("board revision not found: {board} {revision}"))
         })?;
-    let Some(revision_id) = revision_id else {
-        return delete_board_without_revision(connection, board_id, board);
-    };
     let order_ids = {
         let mut statement = connection
             .prepare(
@@ -334,50 +362,60 @@ pub(crate) fn delete_board(connection: &Connection, board: &str, revision: &str)
             )));
         }
     }
-    let purchase_statuses = {
+    let purchase_lists = {
         let mut statement = connection
             .prepare(
-                "SELECT pl.id, pl.status
+                "SELECT pl.id, pl.status,
+                        EXISTS(
+                            SELECT 1 FROM purchase_receipts pr
+                            WHERE pr.purchase_list_id = pl.id
+                        )
                  FROM purchase_lists pl
-                 WHERE pl.revision_id = ?1",
+                 WHERE pl.revision_id = ?1
+                 ORDER BY pl.id",
             )
             .map_err(operation_error)?;
         statement
             .query_map(params![revision_id], |row| {
-                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, bool>(2)?,
+                ))
             })
             .map_err(operation_error)?
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(operation_error)?
     };
-    if let Some((list_id, status)) = purchase_statuses
-        .iter()
-        .find(|(_, status)| status != "waiting")
-    {
-        return Err(AppError::Operation(format!(
-            "board {board} has an executed purchase list {list_id} ({status})"
-        )));
+    for (list_id, status, has_receipts) in &purchase_lists {
+        if status != "waiting" {
+            return Err(AppError::Operation(format!(
+                "board {board} has an executed purchase list {list_id} ({status})"
+            )));
+        }
+        if *has_receipts {
+            return Err(AppError::Operation(format!(
+                "board {board} has received purchase list {list_id}"
+            )));
+        }
     }
     for order_id in order_ids {
-        build::delete(connection, order_id)?;
+        build::delete_in_transaction(connection, order_id)?;
     }
-    let transaction = connection
-        .unchecked_transaction()
-        .map_err(operation_error)?;
-    transaction
+    connection
         .execute(
             "DELETE FROM purchase_lists
              WHERE revision_id = ?1",
             params![revision_id],
         )
         .map_err(operation_error)?;
-    transaction
+    connection
         .execute(
             "DELETE FROM board_revisions WHERE id = ?1",
             params![revision_id],
         )
         .map_err(operation_error)?;
-    transaction
+    connection
         .execute(
             "DELETE FROM boards
              WHERE id = ?1
@@ -387,7 +425,6 @@ pub(crate) fn delete_board(connection: &Connection, board: &str, revision: &str)
             params![board_id],
         )
         .map_err(operation_error)?;
-    transaction.commit().map_err(operation_error)?;
     Ok(format!("Deleted board {board} revision {revision}"))
 }
 
@@ -513,9 +550,6 @@ pub(crate) fn contents_detail(
 }
 
 pub(crate) fn import_bom(connection: &Connection, input: &BomImportInput) -> Result<String> {
-    let (board_id, board_name) = ensure_import_board(connection, &input.board, &input.file)?;
-    let revision_id = ensure_revision(connection, board_id, &input.revision)?;
-    ensure_revision_editable(connection, revision_id)?;
     let file = File::open(&input.file).map_err(operation_error)?;
     let mut reader = ReaderBuilder::new().flexible(true).from_reader(file);
     let headers = reader.headers().map_err(operation_error)?.clone();
@@ -523,6 +557,9 @@ pub(crate) fn import_bom(connection: &Connection, input: &BomImportInput) -> Res
     let transaction = connection
         .unchecked_transaction()
         .map_err(operation_error)?;
+    let (board_id, board_name) = ensure_import_board(&transaction, &input.board, &input.file)?;
+    let revision_id = ensure_revision(&transaction, board_id, &input.revision)?;
+    ensure_revision_editable(&transaction, revision_id)?;
     transaction
         .execute(
             "DELETE FROM bom_lines WHERE revision_id = ?1",
@@ -603,12 +640,12 @@ pub(crate) fn import_bom(connection: &Connection, input: &BomImportInput) -> Res
 pub(crate) fn import_bom_xml(connection: &Connection, input: &BomXmlImportInput) -> Result<String> {
     let content = std::fs::read_to_string(&input.file).map_err(operation_error)?;
     let lines = parse_kicad_xml(&content)?;
-    let (board_id, board_name) = ensure_import_board(connection, &input.board, &input.file)?;
-    let revision_id = ensure_revision(connection, board_id, &input.revision)?;
-    ensure_revision_editable(connection, revision_id)?;
     let transaction = connection
         .unchecked_transaction()
         .map_err(operation_error)?;
+    let (board_id, board_name) = ensure_import_board(&transaction, &input.board, &input.file)?;
+    let revision_id = ensure_revision(&transaction, board_id, &input.revision)?;
+    ensure_revision_editable(&transaction, revision_id)?;
     transaction
         .execute(
             "DELETE FROM bom_lines WHERE revision_id = ?1",
@@ -1662,6 +1699,195 @@ mod tests {
         assert!(board.starts_with("partnest-bom-"));
         assert_eq!(revision, "A");
         fs::remove_file(path).expect("fixture should be removed");
+    }
+
+    #[test]
+    fn refuses_board_deletion_when_revision_does_not_exist() {
+        let connection = connection();
+        create_board(
+            &connection,
+            &BoardInput {
+                name: "controller".to_owned(),
+                description: None,
+            },
+        )
+        .expect("board should be created");
+        connection
+            .execute(
+                "INSERT INTO board_revisions (board_id, name)
+                 SELECT id, 'A' FROM boards WHERE name = 'controller'",
+                [],
+            )
+            .expect("revision should be created");
+
+        let error = delete_board(&connection, "controller", "B")
+            .expect_err("missing revision should not delete the board");
+        assert!(error.to_string().contains("board revision not found"));
+
+        let (boards, revisions): (i64, i64) = connection
+            .query_row(
+                "SELECT (SELECT COUNT(*) FROM boards WHERE name = 'controller'),
+                        (SELECT COUNT(*) FROM board_revisions)",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("counts should be available");
+        assert_eq!((boards, revisions), (1, 1));
+    }
+
+    #[test]
+    fn refuses_board_deletion_with_received_purchase_list_atomically() {
+        let connection = connection();
+        create_board(
+            &connection,
+            &BoardInput {
+                name: "controller".to_owned(),
+                description: None,
+            },
+        )
+        .expect("board should be created");
+        connection
+            .execute(
+                "INSERT INTO board_revisions (board_id, name)
+                 SELECT id, 'A' FROM boards WHERE name = 'controller'",
+                [],
+            )
+            .expect("revision should be created");
+        let revision_id: i64 = connection
+            .query_row(
+                "SELECT br.id FROM board_revisions br
+                 JOIN boards b ON b.id = br.board_id
+                 WHERE b.name = 'controller' AND br.name = 'A'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("revision should exist");
+        connection
+            .execute(
+                "INSERT INTO build_orders (revision_id, quantity_planned)
+                 VALUES (?1, 1)",
+                [revision_id],
+            )
+            .expect("build should exist");
+        connection
+            .execute(
+                "INSERT INTO purchase_lists (revision_id, build_order_id, status)
+                 VALUES (?1, 1, 'waiting')",
+                [revision_id],
+            )
+            .expect("purchase list should exist");
+        connection
+            .execute(
+                "INSERT INTO purchase_lines
+                    (purchase_list_id, part_id, identifier, required_quantity,
+                     available_quantity, missing_quantity)
+                 SELECT 1, id, company_part_number, 1, 0, 1 FROM parts LIMIT 1",
+                [],
+            )
+            .expect("purchase line should exist");
+        connection
+            .execute(
+                "INSERT INTO purchase_receipts
+                    (purchase_list_id, purchase_line_id, part_id, quantity, location)
+                 VALUES (1, 1, (SELECT id FROM parts LIMIT 1), 0.5, 'Shelf')",
+                [],
+            )
+            .expect("receipt should exist");
+
+        let error = delete_board(&connection, "controller", "A")
+            .expect_err("received purchase list should block deletion");
+        assert!(error.to_string().contains("received purchase list"));
+
+        let counts: (i64, i64, i64, i64, i64) = connection
+            .query_row(
+                "SELECT (SELECT COUNT(*) FROM boards),
+                        (SELECT COUNT(*) FROM board_revisions),
+                        (SELECT COUNT(*) FROM build_orders),
+                        (SELECT COUNT(*) FROM purchase_lists),
+                        (SELECT COUNT(*) FROM purchase_receipts)",
+                [],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
+            )
+            .expect("counts should be available");
+        assert_eq!(counts, (1, 1, 1, 1, 1));
+    }
+
+    #[test]
+    fn invalid_bom_import_does_not_create_board_or_revision() {
+        let connection = connection();
+        let suffix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock should work")
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("partnest-bad-bom-{suffix}.csv"));
+        fs::write(&path, "NotReference,Quantity\nU1,1\n").expect("fixture should be written");
+
+        import_bom(
+            &connection,
+            &BomImportInput {
+                board: "unsaved-board".to_owned(),
+                revision: "A".to_owned(),
+                file: path.clone(),
+            },
+        )
+        .expect_err("invalid CSV should fail");
+        fs::remove_file(path).expect("fixture should be removed");
+
+        let boards: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM boards WHERE name = 'unsaved-board'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("board count should be available");
+        let revisions: i64 = connection
+            .query_row("SELECT COUNT(*) FROM board_revisions", [], |row| row.get(0))
+            .expect("revision count should be available");
+        assert_eq!(boards, 0);
+        assert_eq!(revisions, 0);
+    }
+
+    #[test]
+    fn invalid_xml_import_does_not_create_board_or_revision() {
+        let connection = connection();
+        let suffix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock should work")
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("partnest-bad-bom-{suffix}.xml"));
+        fs::write(&path, "<not-kicad/>").expect("fixture should be written");
+
+        import_bom_xml(
+            &connection,
+            &BomXmlImportInput {
+                board: "unsaved-xml-board".to_owned(),
+                revision: "A".to_owned(),
+                file: path.clone(),
+            },
+        )
+        .expect_err("XML without components should fail");
+        fs::remove_file(path).expect("fixture should be removed");
+
+        let boards: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM boards WHERE name = 'unsaved-xml-board'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("board count should be available");
+        let revisions: i64 = connection
+            .query_row("SELECT COUNT(*) FROM board_revisions", [], |row| row.get(0))
+            .expect("revision count should be available");
+        assert_eq!(boards, 0);
+        assert_eq!(revisions, 0);
     }
 
     #[test]

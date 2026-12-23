@@ -1,4 +1,4 @@
-use std::env;
+use std::{env, time::Duration};
 
 use serde::Deserialize;
 
@@ -83,7 +83,11 @@ pub(crate) fn search(keyword: &str) -> Result<Vec<Product>> {
         AppError::Operation("Farnell is not configured: set FARNELL_API_KEY".to_owned())
     })?;
     let store_id = env::var("FARNELL_STORE_ID").unwrap_or_else(|_| "pt.farnell.com".to_owned());
-    let response = reqwest::blocking::Client::new()
+    let response = reqwest::blocking::Client::builder()
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(10))
+        .build()
+        .map_err(network_error)?
         .get(API_URL)
         .query(&[
             ("term", format!("manuPartNum:{keyword}")),

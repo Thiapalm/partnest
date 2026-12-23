@@ -688,6 +688,7 @@ struct App {
     status: String,
     command_line: Option<String>,
     wizard: Option<Wizard>,
+    distributor_lookup: bool,
 }
 
 impl App {
@@ -735,6 +736,7 @@ impl App {
             .to_owned(),
             command_line: None,
             wizard: None,
+            distributor_lookup: true,
         }
     }
 
@@ -3320,7 +3322,9 @@ impl App {
                 }
             }
         }
-        if let Some(mpn) = search_mpn {
+        if let Some(mpn) = search_mpn
+            && self.distributor_lookup
+        {
             self.fill_part_from_digikey(&mpn);
         }
         false
@@ -4016,6 +4020,7 @@ impl App {
                         self.detail_scroll = 0;
                         output.clone_into(&mut self.status);
                     }
+                    let mut restored_detail_selection = false;
                     if show_stock_history {
                         self.detail = Some(output.clone());
                     } else if is_add_substitute {
@@ -4024,6 +4029,7 @@ impl App {
                         {
                             self.show_selected_board_details(&board, &revision);
                             self.detail_selected_row = selected_row;
+                            restored_detail_selection = true;
                         } else {
                             self.detail = output.contains('\n').then_some(output.clone());
                         }
@@ -4031,7 +4037,9 @@ impl App {
                         self.detail = output.contains('\n').then_some(output.clone());
                     }
                     self.detail_scroll = 0;
-                    self.detail_selected_row = 0;
+                    if !restored_detail_selection {
+                        self.detail_selected_row = 0;
+                    }
                     self.status = output.replace('\n', " | ");
                 }
             }
@@ -7613,6 +7621,69 @@ bom_line=42\tR1\tLM7805\tCMP-0001\t-\tRegulator\t1\tfalse\t0"
     }
 
     #[test]
+    fn adding_substitute_restores_selected_bom_row() {
+        let data_dir = std::env::temp_dir().join(format!(
+            "partnest-tui-substitute-row-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&data_dir);
+        let mut app = App::new(data_dir.clone(), Language::English);
+        app.distributor_lookup = false;
+        app.execute_command("init");
+        app.execute_command(
+            "add-part --part-number PART-1 --company-part-number CMP-1 \
+             --manufacturer TI --manufacturer-part-number LM7805 --description Regulator",
+        );
+        app.execute_command(
+            "add-part --part-number PART-ALT --company-part-number CMP-ALT \
+             --manufacturer TI --manufacturer-part-number LM7805-ALT --description Alternate",
+        );
+        app.execute_command("board create --name controller");
+        let path = data_dir.join("controller.csv");
+        std::fs::write(
+            &path,
+            "Reference,Quantity,MPN,Description\nU1,1,LM7805,Regulator\nU2,1,LM7805,Regulator\n",
+        )
+        .expect("fixture should be written");
+        app.execute_command(&format!(
+            "bom import --board controller --revision A --file {}",
+            path.display()
+        ));
+        app.screen = Screen::Boards;
+        app.execute_tokens(vec![
+            "bom".to_owned(),
+            "contents".to_owned(),
+            "--board".to_owned(),
+            "controller".to_owned(),
+            "--revision".to_owned(),
+            "A".to_owned(),
+        ]);
+        app.detail_selected_row = 1;
+        app.bom_return_context = Some(("controller".to_owned(), "A".to_owned(), 1));
+
+        app.execute_tokens(vec![
+            "bom".to_owned(),
+            "substitute-add".to_owned(),
+            "--line".to_owned(),
+            "2".to_owned(),
+            "--part".to_owned(),
+            "LM7805-ALT".to_owned(),
+            "--note".to_owned(),
+            "alternate".to_owned(),
+        ]);
+
+        assert_eq!(app.detail_selected_row, 1);
+        assert!(
+            app.detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains("CMP-ALT")),
+            "{:?}",
+            app.detail
+        );
+        std::fs::remove_dir_all(data_dir).expect("temporary data should be removed");
+    }
+
+    #[test]
     fn bom_detail_rows_include_company_part_number() {
         let rows = super::bom_detail_rows(
             "board=controller\nrevision=A\n\nbom lines\n\
@@ -8380,6 +8451,7 @@ bom_line=42\tR1\tLM7805\tCMP-0001\t-\tRegulator\t1\tfalse\t0",
             std::env::temp_dir().join(format!("partnest-tui-add-part-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&data_dir);
         let mut app = App::new(data_dir.clone(), Language::PortugueseBrazil);
+        app.distributor_lookup = false;
         app.execute_command("init");
         let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
         app.handle_key(key(KeyCode::Char('A')));

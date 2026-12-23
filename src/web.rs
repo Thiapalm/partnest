@@ -920,7 +920,7 @@ fn dashboard_metrics(connection: &rusqlite::Connection) -> Result<(i64, i64, i64
         .map_err(operation_error)?;
     let purchases = connection
         .query_row(
-            "SELECT COUNT(*) FROM purchase_lists WHERE status = 'open'",
+            "SELECT COUNT(*) FROM purchase_lists WHERE status = 'waiting'",
             [],
             |row| row.get(0),
         )
@@ -2755,9 +2755,30 @@ async fn show_purchase_list(
         .map_err(operation_error)?;
     let mut statement = connection
         .prepare(
-            "SELECT id, identifier, required_quantity, available_quantity,
-                    missing_quantity, received_quantity
-             FROM purchase_lines WHERE purchase_list_id = ?1 ORDER BY id",
+            "SELECT pl.id,
+                    COALESCE(p.part_number, pl.identifier),
+                    COALESCE(p.company_part_number, '-'),
+                    COALESCE((
+                        SELECT GROUP_CONCAT(DISTINCT COALESCE(sp.company_part_number, sp.part_number))
+                        FROM bom_lines bl
+                        JOIN bom_substitutes bs ON bs.bom_line_id = bl.id
+                        JOIN parts sp ON sp.id = bs.substitute_part_id
+                        JOIN purchase_lists source_pl ON source_pl.revision_id = bl.revision_id
+                        WHERE source_pl.id = pl.purchase_list_id
+                          AND (
+                              (bl.part_id IS NOT NULL AND bl.part_id = pl.part_id)
+                              OR (
+                                  bl.identifier IS NOT NULL
+                                  AND bl.identifier = pl.identifier
+                              )
+                          )
+                    ), '-'),
+                    pl.required_quantity, pl.available_quantity,
+                    pl.missing_quantity, pl.received_quantity
+             FROM purchase_lines pl
+             LEFT JOIN parts p ON p.id = pl.part_id
+             WHERE pl.purchase_list_id = ?1
+             ORDER BY pl.id",
         )
         .map_err(operation_error)?;
     let mut rows_html = String::new();
@@ -2766,19 +2787,21 @@ async fn show_purchase_list(
             Ok((
                 row.get::<_, i64>(0)?,
                 row.get::<_, String>(1)?,
-                row.get::<_, f64>(2)?,
-                row.get::<_, f64>(3)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
                 row.get::<_, f64>(4)?,
                 row.get::<_, f64>(5)?,
+                row.get::<_, f64>(6)?,
+                row.get::<_, f64>(7)?,
             ))
         })
         .map_err(operation_error)?
     {
-        let (line_id, identifier, required, available, missing, received) =
+        let (line_id, component, company_part, substitute, required, available, missing, received) =
             row.map_err(operation_error)?;
         let _ = write!(
             rows_html,
-            "<tr><td>{}</td><td>{:.0}</td><td>{:.0}</td><td>{:.0}</td><td>{:.0}</td>
+            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{:.0}</td><td>{:.0}</td><td>{:.0}</td><td>{:.0}</td>
              <td><form class=\"inline-form\" method=\"post\" action=\"/bom/purchase-line/update\">
                <input type=\"hidden\" name=\"list_id\" value=\"{}\">
                <input type=\"hidden\" name=\"line_id\" value=\"{}\">
@@ -2794,7 +2817,9 @@ async fn show_purchase_list(
                <input name=\"unit_cost\" type=\"number\" step=\"any\" min=\"0\" placeholder=\"{}\">
                <button type=\"submit\" {}>{}</button>
              </form></td></tr>",
-            escape_html(&identifier),
+            escape_html(&component),
+            escape_html(&company_part),
+            escape_html(&substitute),
             required,
             available,
             missing,
@@ -2807,7 +2832,7 @@ async fn show_purchase_list(
             if status == "waiting" { "" } else { "disabled" },
             if pt { "Salvar" } else { "Save" },
             query.list_id,
-            escape_html(&identifier),
+            escape_html(&component),
             missing,
             missing,
             locations,
@@ -2829,9 +2854,11 @@ async fn show_purchase_list(
     } else {
         format!(
             "<div class=\"table-wrap\"><table><thead><tr>
-             <th>{}</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th>
+             <th>{}</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th>
              </tr></thead><tbody>{}</tbody></table></div>",
             if pt { "Componente" } else { "Component" },
+            if pt { "Código interno" } else { "Company part" },
+            if pt { "Substituto" } else { "Substitute" },
             if pt { "Necessário" } else { "Required" },
             if pt { "Disponível" } else { "Available" },
             if pt { "Faltante" } else { "Missing" },
@@ -3127,6 +3154,13 @@ fn bom_contents_table(
     let mut statement = connection
         .prepare(
             "SELECT bl.reference, bl.identifier, COALESCE(p.part_number, ''),
+                    COALESCE(p.company_part_number, '-'),
+                    COALESCE((
+                        SELECT GROUP_CONCAT(DISTINCT COALESCE(sp.company_part_number, sp.part_number))
+                        FROM bom_substitutes bs
+                        JOIN parts sp ON sp.id = bs.substitute_part_id
+                        WHERE bs.bom_line_id = bl.id
+                    ), '-'),
                     COALESCE(bl.description, ''), bl.quantity, bl.dnp,
                     bl.expected_loss
              FROM bom_lines bl
@@ -3145,21 +3179,34 @@ fn bom_contents_table(
                 row.get::<_, String>(1)?,
                 row.get::<_, String>(2)?,
                 row.get::<_, String>(3)?,
-                row.get::<_, f64>(4)?,
-                row.get::<_, bool>(5)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
                 row.get::<_, f64>(6)?,
+                row.get::<_, bool>(7)?,
+                row.get::<_, f64>(8)?,
             ))
         })
         .map_err(operation_error)?
     {
-        let (reference, identifier, part, description, quantity, dnp, loss) =
-            row.map_err(operation_error)?;
+        let (
+            reference,
+            identifier,
+            part,
+            company_part,
+            substitute,
+            description,
+            quantity,
+            dnp,
+            loss,
+        ) = row.map_err(operation_error)?;
         let _ = write!(
             rows_html,
-            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{:.0}</td><td>{}</td><td>{:.0}</td></tr>",
+            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{:.0}</td><td>{}</td><td>{:.0}</td></tr>",
             escape_html(&reference),
             escape_html(&identifier),
             escape_html(&part),
+            escape_html(&company_part),
+            escape_html(&substitute),
             escape_html(&description),
             quantity,
             if dnp { "DNP" } else { "—" },
@@ -3178,9 +3225,11 @@ fn bom_contents_table(
     }
     Ok(format!(
         "<div class=\"table-wrap\"><table><thead><tr>
-         <th>Ref</th><th>Identifier</th><th>{}</th><th>{}</th><th>{}</th><th>DNP</th><th>{}</th>
+         <th>Ref</th><th>Identifier</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th><th>DNP</th><th>{}</th>
          </tr></thead><tbody>{}</tbody></table></div>",
         if pt { "Componente" } else { "Component" },
+        if pt { "Código interno" } else { "Company part" },
+        if pt { "Substituto" } else { "Substitute" },
         if pt { "Descrição" } else { "Description" },
         if pt { "Quantidade" } else { "Quantity" },
         if pt {
@@ -3941,7 +3990,9 @@ fn escape_html(value: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::escape_html;
+    use rusqlite::Connection;
+
+    use super::{dashboard_metrics, escape_html};
 
     #[test]
     fn escapes_html_text() {
@@ -3949,5 +4000,39 @@ mod tests {
             escape_html("<script>alert(\"x\")</script>"),
             "&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt;"
         );
+    }
+
+    #[test]
+    fn dashboard_counts_waiting_purchase_lists() {
+        let connection = Connection::open_in_memory().expect("database should open");
+        crate::catalog::apply_migration(&connection).expect("catalog schema should exist");
+        crate::inventory::apply_migration(&connection).expect("inventory schema should exist");
+        crate::bom::apply_migration(&connection).expect("bom schema should exist");
+        crate::build::apply_migration(&connection).expect("build schema should exist");
+        connection
+            .execute("INSERT INTO boards (name) VALUES ('controller')", [])
+            .expect("board should exist");
+        connection
+            .execute(
+                "INSERT INTO board_revisions (board_id, name) VALUES (1, 'A')",
+                [],
+            )
+            .expect("revision should exist");
+        connection
+            .execute(
+                "INSERT INTO purchase_lists (revision_id, status) VALUES (1, 'waiting')",
+                [],
+            )
+            .expect("waiting list should exist");
+        connection
+            .execute(
+                "INSERT INTO purchase_lists (revision_id, status) VALUES (1, 'executed')",
+                [],
+            )
+            .expect("executed list should exist");
+
+        let (_, _, purchases, _) =
+            dashboard_metrics(&connection).expect("dashboard metrics should load");
+        assert_eq!(purchases, 1);
     }
 }
