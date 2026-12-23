@@ -1,10 +1,16 @@
-use std::{borrow::Cow, collections::HashMap, fmt::Write as _, fs::File, path::PathBuf};
+use std::{
+    borrow::Cow,
+    collections::HashMap,
+    fmt::Write as _,
+    fs::File,
+    path::{Path, PathBuf},
+};
 
 use csv::{ReaderBuilder, StringRecord};
 use quick_xml::{Reader, events::Event};
 use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::{AppError, Result, catalog, inventory};
+use crate::{AppError, Result, build, catalog, inventory};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct BoardInput {
@@ -262,6 +268,129 @@ pub(crate) fn create_board(connection: &Connection, input: &BoardInput) -> Resul
     Ok(format!("Created board {}", input.name))
 }
 
+fn delete_board_without_revision(
+    connection: &Connection,
+    board_id: i64,
+    board: &str,
+) -> Result<String> {
+    let transaction = connection
+        .unchecked_transaction()
+        .map_err(operation_error)?;
+    transaction
+        .execute("DELETE FROM boards WHERE id = ?1", params![board_id])
+        .map_err(operation_error)?;
+    transaction.commit().map_err(operation_error)?;
+    Ok(format!("Deleted board {board}"))
+}
+
+#[allow(clippy::too_many_lines)]
+pub(crate) fn delete_board(connection: &Connection, board: &str, revision: &str) -> Result<String> {
+    let (board_id, revision_id): (i64, Option<i64>) = connection
+        .query_row(
+            "SELECT b.id, br.id
+             FROM boards b
+             LEFT JOIN board_revisions br
+               ON br.board_id = b.id
+              AND br.name = ?2
+             WHERE b.name = ?1
+               AND (?2 NOT IN ('', '-') OR br.id IS NULL)",
+            params![board, revision],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(operation_error)?
+        .ok_or_else(|| {
+            AppError::Operation(format!("board revision not found: {board} {revision}"))
+        })?;
+    let Some(revision_id) = revision_id else {
+        return delete_board_without_revision(connection, board_id, board);
+    };
+    let order_ids = {
+        let mut statement = connection
+            .prepare(
+                "SELECT bo.id
+                 FROM build_orders bo
+                 WHERE bo.revision_id = ?1
+                 ORDER BY bo.id",
+            )
+            .map_err(operation_error)?;
+        statement
+            .query_map(params![revision_id], |row| row.get::<_, i64>(0))
+            .map_err(operation_error)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(operation_error)?
+    };
+    for order_id in &order_ids {
+        let (status, consumed): (String, f64) = connection
+            .query_row(
+                "SELECT status, quantity_consumed FROM build_orders WHERE id = ?1",
+                params![order_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(operation_error)?;
+        if status == "completed" || status == "in_progress" || consumed > f64::EPSILON {
+            return Err(AppError::Operation(format!(
+                "board {board} has an executed build order {order_id}"
+            )));
+        }
+    }
+    let purchase_statuses = {
+        let mut statement = connection
+            .prepare(
+                "SELECT pl.id, pl.status
+                 FROM purchase_lists pl
+                 WHERE pl.revision_id = ?1",
+            )
+            .map_err(operation_error)?;
+        statement
+            .query_map(params![revision_id], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(operation_error)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(operation_error)?
+    };
+    if let Some((list_id, status)) = purchase_statuses
+        .iter()
+        .find(|(_, status)| status != "waiting")
+    {
+        return Err(AppError::Operation(format!(
+            "board {board} has an executed purchase list {list_id} ({status})"
+        )));
+    }
+    for order_id in order_ids {
+        build::delete(connection, order_id)?;
+    }
+    let transaction = connection
+        .unchecked_transaction()
+        .map_err(operation_error)?;
+    transaction
+        .execute(
+            "DELETE FROM purchase_lists
+             WHERE revision_id = ?1",
+            params![revision_id],
+        )
+        .map_err(operation_error)?;
+    transaction
+        .execute(
+            "DELETE FROM board_revisions WHERE id = ?1",
+            params![revision_id],
+        )
+        .map_err(operation_error)?;
+    transaction
+        .execute(
+            "DELETE FROM boards
+             WHERE id = ?1
+               AND NOT EXISTS (
+                   SELECT 1 FROM board_revisions WHERE board_id = boards.id
+               )",
+            params![board_id],
+        )
+        .map_err(operation_error)?;
+    transaction.commit().map_err(operation_error)?;
+    Ok(format!("Deleted board {board} revision {revision}"))
+}
+
 pub(crate) fn list_boards(connection: &Connection) -> Result<String> {
     let mut statement = connection
         .prepare(
@@ -328,8 +457,63 @@ pub(crate) fn contents(connection: &Connection, board: &str, revision: &str) -> 
     Ok(output.trim_end().to_owned())
 }
 
+pub(crate) fn contents_detail(
+    connection: &Connection,
+    board: &str,
+    revision: &str,
+) -> Result<String> {
+    let revision_id = find_revision_id(connection, board, revision)?;
+    let mut statement = connection
+        .prepare(
+            "SELECT bl.id, bl.reference, bl.identifier,
+                    COALESCE(p.company_part_number, ''),
+                    COALESCE((
+                        SELECT GROUP_CONCAT(COALESCE(sp.company_part_number, sp.part_number), ', ')
+                        FROM bom_substitutes bs
+                        JOIN parts sp ON sp.id = bs.substitute_part_id
+                        WHERE bs.bom_line_id = bl.id
+                    ), ''),
+                    COALESCE(bl.description, ''),
+                    bl.quantity, bl.dnp, bl.expected_loss
+             FROM bom_lines bl
+             LEFT JOIN parts p ON p.id = bl.part_id
+             WHERE bl.revision_id = ?1
+             ORDER BY bl.reference",
+        )
+        .map_err(operation_error)?;
+    let rows = statement
+        .query_map(params![revision_id], |row| {
+            Ok(format!(
+                "bom_line={}\t{}\t{}\t{}\t{}\t{}\t{:.0}\t{}\t{:.0}",
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, f64>(6)?,
+                row.get::<_, bool>(7)?,
+                row.get::<_, f64>(8)?
+            ))
+        })
+        .map_err(operation_error)?;
+    let mut output = format!("board={board}\nrevision={revision}\n\nbom lines\n");
+    let mut count = 0;
+    for row in rows {
+        output.push_str(&row.map_err(operation_error)?);
+        output.push('\n');
+        count += 1;
+    }
+    if count == 0 {
+        return Err(AppError::Operation(format!(
+            "BOM has no lines: {board} {revision}"
+        )));
+    }
+    Ok(output.trim_end().to_owned())
+}
+
 pub(crate) fn import_bom(connection: &Connection, input: &BomImportInput) -> Result<String> {
-    let board_id = find_board_id(connection, &input.board)?;
+    let (board_id, board_name) = ensure_import_board(connection, &input.board, &input.file)?;
     let revision_id = ensure_revision(connection, board_id, &input.revision)?;
     ensure_revision_editable(connection, revision_id)?;
     let file = File::open(&input.file).map_err(operation_error)?;
@@ -412,14 +596,14 @@ pub(crate) fn import_bom(connection: &Connection, input: &BomImportInput) -> Res
 
     Ok(format!(
         "Imported {imported} BOM line(s) into {} revision {}",
-        input.board, input.revision
+        board_name, input.revision
     ))
 }
 
 pub(crate) fn import_bom_xml(connection: &Connection, input: &BomXmlImportInput) -> Result<String> {
     let content = std::fs::read_to_string(&input.file).map_err(operation_error)?;
     let lines = parse_kicad_xml(&content)?;
-    let board_id = find_board_id(connection, &input.board)?;
+    let (board_id, board_name) = ensure_import_board(connection, &input.board, &input.file)?;
     let revision_id = ensure_revision(connection, board_id, &input.revision)?;
     ensure_revision_editable(connection, revision_id)?;
     let transaction = connection
@@ -459,7 +643,7 @@ pub(crate) fn import_bom_xml(connection: &Connection, input: &BomXmlImportInput)
     Ok(format!(
         "Imported {} BOM line(s) from XML into {} revision {}",
         lines.len(),
-        input.board,
+        board_name,
         input.revision
     ))
 }
@@ -667,6 +851,11 @@ pub(crate) fn create_purchase_list_for_order(
 
         let required = (requirement.quantity + requirement.expected_loss) * quantity;
         let missing = (required - requirement.available).max(0.0);
+        let identifier = match requirement.part_id {
+            Some(part_id) => catalog::company_part_number(&transaction, part_id)?
+                .unwrap_or_else(|| requirement.identifier.clone()),
+            None => requirement.identifier.clone(),
+        };
         transaction
             .execute(
                 "INSERT INTO purchase_lines
@@ -676,7 +865,7 @@ pub(crate) fn create_purchase_list_for_order(
                 params![
                     list_id,
                     requirement.part_id,
-                    requirement.identifier,
+                    identifier,
                     required,
                     requirement.available,
                     missing,
@@ -751,7 +940,7 @@ pub(crate) fn create_manual_purchase_list(
             "INSERT INTO purchase_lines
                 (purchase_list_id, part_id, identifier, required_quantity,
                  available_quantity, missing_quantity, reason)
-             SELECT ?1, id, part_number, ?2, 0, ?2, ?3
+             SELECT ?1, id, company_part_number, ?2, 0, ?2, ?3
              FROM parts WHERE id = ?4",
             params![list_id, quantity, reason.unwrap_or("manual"), part_id],
         )
@@ -763,25 +952,46 @@ pub(crate) fn create_manual_purchase_list(
 pub(crate) fn show_purchase_list(connection: &Connection, list_id: i64) -> Result<String> {
     let mut statement = connection
         .prepare(
-            "SELECT pl.id, pl.identifier, pl.required_quantity, pl.available_quantity,
+            "SELECT pl.id, COALESCE(p.part_number, pl.identifier),
+                    pl.required_quantity, pl.available_quantity,
+                    COALESCE(p.company_part_number, '-'),
                     pl.missing_quantity, pl.received_quantity,
-                    COALESCE(pl.reason, '')
+                    COALESCE(pl.reason, ''),
+                    COALESCE((
+                        SELECT GROUP_CONCAT(DISTINCT COALESCE(sp.company_part_number, sp.part_number))
+                        FROM bom_lines bl
+                        JOIN bom_substitutes bs ON bs.bom_line_id = bl.id
+                        JOIN parts sp ON sp.id = bs.substitute_part_id
+                        JOIN purchase_lists source_pl ON source_pl.revision_id = bl.revision_id
+                        WHERE source_pl.id = pl.purchase_list_id
+                          AND (
+                              (bl.part_id IS NOT NULL AND bl.part_id = pl.part_id)
+                              OR (
+                                  bl.identifier IS NOT NULL
+                                  AND bl.identifier = pl.identifier
+                              )
+                          )
+                    ), '-')
              FROM purchase_lines pl
+             LEFT JOIN parts p ON p.id = pl.part_id
              WHERE pl.purchase_list_id = ?1
+               AND pl.received_quantity < pl.missing_quantity
              ORDER BY pl.id",
         )
         .map_err(operation_error)?;
     let rows = statement
         .query_map(params![list_id], |row| {
             Ok(format!(
-                "line={}\t{}\trequired={:.0}\tavailable={:.0}\tmissing={:.0}\treceived={:.0}\t{}",
+                "{}\t{}\t{}\t{}\trequired={:.0}\tavailable={:.0}\tmissing={:.0}\treceived={:.0}\t{}",
                 row.get::<_, i64>(0)?,
                 row.get::<_, String>(1)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(8)?,
                 row.get::<_, f64>(2)?,
                 row.get::<_, f64>(3)?,
-                row.get::<_, f64>(4)?,
-                row.get::<_, f64>(5)?,
-                row.get::<_, String>(6)?
+                row.get::<_, f64>(5)? - row.get::<_, f64>(6)?,
+                row.get::<_, f64>(6)?,
+                row.get::<_, String>(7)?
             ))
         })
         .map_err(operation_error)?;
@@ -791,6 +1001,8 @@ pub(crate) fn show_purchase_list(connection: &Connection, list_id: i64) -> Resul
         let mut columns = row.split('\t');
         let line_id = columns.next().unwrap_or("-");
         let identifier = columns.next().unwrap_or("-");
+        let company_part = columns.next().unwrap_or("-");
+        let substitute = columns.next().unwrap_or("-");
         let required = columns.next().unwrap_or("-");
         let available = columns.next().unwrap_or("-");
         let missing = columns.next().unwrap_or("-");
@@ -801,13 +1013,8 @@ pub(crate) fn show_purchase_list(connection: &Connection, list_id: i64) -> Resul
         }
         let _ = write!(
             output,
-            "line={line_id}\ncomponent={identifier}\n{required}\n{available}\n{missing}\n{received}\nreason={reason}",
+            "line={line_id}\ncomponent={identifier}\ncompany_part={company_part}\nsubstitute={substitute}\n{required}\n{available}\n{missing}\n{received}\nreason={reason}",
         );
-    }
-    if output.is_empty() {
-        return Err(AppError::Operation(format!(
-            "purchase list not found or has no lines: {list_id}"
-        )));
     }
     let status: String = connection
         .query_row(
@@ -818,6 +1025,15 @@ pub(crate) fn show_purchase_list(connection: &Connection, list_id: i64) -> Resul
         .optional()
         .map_err(operation_error)?
         .ok_or_else(|| AppError::Operation(format!("purchase list not found: {list_id}")))?;
+    if output.is_empty() {
+        return Ok(format!(
+            "list={list_id}\nstate={}\nno_missing=No missing components",
+            match status.as_str() {
+                "executed" | "received" => "executed",
+                _ => "waiting",
+            }
+        ));
+    }
     Ok(format!(
         "list={list_id}\nstate={}\n\n{}",
         match status.as_str() {
@@ -973,7 +1189,10 @@ pub(crate) fn receive_purchase(
              FROM purchase_lines pl
              LEFT JOIN parts p ON p.id = pl.part_id
              WHERE pl.purchase_list_id = ?1
-               AND (pl.identifier = ?2 OR p.part_number = ?2)
+               AND (p.company_part_number = ?2
+                    OR pl.identifier = ?2
+                    OR p.part_number = ?2
+                    OR p.manufacturer_part_number = ?2)
              LIMIT 1",
             params![input.purchase_list_id, input.part_identifier],
             |row| {
@@ -1134,6 +1353,50 @@ fn find_board_id(connection: &Connection, name: &str) -> Result<i64> {
         .ok_or_else(|| AppError::Operation(format!("board not found: {name}")))
 }
 
+fn ensure_import_board(
+    connection: &Connection,
+    requested: &str,
+    file: &Path,
+) -> Result<(i64, String)> {
+    let name = if requested.trim().is_empty() {
+        let stem = file
+            .file_stem()
+            .and_then(|value| value.to_str())
+            .filter(|value| !value.trim().is_empty())
+            .ok_or_else(|| {
+                AppError::Operation("BOM file name cannot identify the board".to_owned())
+            })?;
+        stem.strip_suffix("-bom")
+            .or_else(|| stem.strip_suffix("_bom"))
+            .unwrap_or(stem)
+            .to_owned()
+    } else {
+        requested.trim().to_owned()
+    };
+    if let Some((id, canonical_name)) = connection
+        .query_row(
+            "SELECT id, name FROM boards WHERE lower(name) = lower(?1)",
+            params![name],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(operation_error)?
+    {
+        return Ok((id, canonical_name));
+    }
+    connection
+        .execute("INSERT INTO boards (name) VALUES (?1)", params![name])
+        .map_err(operation_error)?;
+    let id = connection
+        .query_row(
+            "SELECT id FROM boards WHERE name = ?1",
+            params![name],
+            |row| row.get(0),
+        )
+        .map_err(operation_error)?;
+    Ok((id, name))
+}
+
 fn find_revision_id(connection: &Connection, board: &str, revision: &str) -> Result<i64> {
     let board_id = find_board_id(connection, board)?;
     connection
@@ -1272,15 +1535,16 @@ mod tests {
         time::{SystemTime, UNIX_EPOCH},
     };
 
-    use rusqlite::Connection;
+    use rusqlite::{Connection, params};
 
     use super::{
         BoardInput, BomImportInput, BomXmlImportInput, PurchaseReceiptInput, SubstituteInput,
         add_substitute, apply_migration, apply_purchase_receiving_migration, check_bom,
-        create_board, create_purchase_list, import_bom, import_bom_xml, receive_purchase, report,
-        show_purchase_list, update_purchase_line,
+        create_board, create_purchase_list, delete_board, import_bom, import_bom_xml,
+        receive_purchase, report, show_purchase_list, update_purchase_line,
     };
     use crate::{
+        build::apply_migration as apply_build_migration,
         catalog::{PartInput, add_part, apply_migration as apply_catalog_migration},
         inventory::{StockInInput, apply_migration as apply_inventory_migration, stock_in},
     };
@@ -1292,6 +1556,7 @@ mod tests {
         apply_migration(&connection).expect("BOM schema should exist");
         apply_purchase_receiving_migration(&connection)
             .expect("purchase receiving schema should exist");
+        apply_build_migration(&connection).expect("build schema should exist");
         add_part(
             &connection,
             &PartInput {
@@ -1351,6 +1616,13 @@ mod tests {
         let list = create_purchase_list(&connection, "controller", "A")
             .expect("purchase list should be created");
         assert!(list.contains("1 line"));
+        assert_eq!(
+            connection
+                .query_row("SELECT identifier FROM purchase_lines", [], |row| row
+                    .get::<_, String>(0))
+                .expect("purchase line identifier should exist"),
+            "CMP-0001"
+        );
         let error = import_bom(
             &connection,
             &BomImportInput {
@@ -1362,6 +1634,224 @@ mod tests {
         .expect_err("used revision should be immutable");
         assert!(error.to_string().contains("immutable after use"));
         fs::remove_file(path).expect("fixture should be removed");
+    }
+
+    #[test]
+    fn imports_bom_without_board_by_inferring_filename() {
+        let connection = connection();
+        let path = fixture();
+        import_bom(
+            &connection,
+            &BomImportInput {
+                board: String::new(),
+                revision: "A".to_owned(),
+                file: path.clone(),
+            },
+        )
+        .expect("BOM should import with an inferred board");
+        let (board, revision): (String, String) = connection
+            .query_row(
+                "SELECT b.name, br.name
+                 FROM board_revisions br
+                 JOIN boards b ON b.id = br.board_id
+                 WHERE b.name LIKE 'partnest-bom-%'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("inferred board revision should exist");
+        assert!(board.starts_with("partnest-bom-"));
+        assert_eq!(revision, "A");
+        fs::remove_file(path).expect("fixture should be removed");
+    }
+
+    #[test]
+    fn deletes_board_without_executed_related_work() {
+        let connection = connection();
+        create_board(
+            &connection,
+            &BoardInput {
+                name: "temporary".to_owned(),
+                description: None,
+            },
+        )
+        .expect("board should be created");
+        connection
+            .execute(
+                "INSERT INTO board_revisions (board_id, name)
+                 SELECT id, 'A' FROM boards WHERE name = 'temporary'",
+                [],
+            )
+            .expect("revision should be created");
+
+        delete_board(&connection, "temporary", "A").expect("board should be deleted");
+
+        let count: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM boards WHERE name = 'temporary'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("board count should be available");
+        assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn deletes_board_without_revision() {
+        let connection = connection();
+        create_board(
+            &connection,
+            &BoardInput {
+                name: "orphan".to_owned(),
+                description: None,
+            },
+        )
+        .expect("board should be created");
+
+        delete_board(&connection, "orphan", "-").expect("board without revision should delete");
+
+        let remaining: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM boards WHERE name = 'orphan'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("board count should be queryable");
+        assert_eq!(remaining, 0);
+    }
+
+    #[test]
+    fn deletes_only_selected_board_revision() {
+        let connection = connection();
+        create_board(
+            &connection,
+            &BoardInput {
+                name: "temporary".to_owned(),
+                description: None,
+            },
+        )
+        .expect("board should be created");
+        connection
+            .execute_batch(
+                "INSERT INTO board_revisions (board_id, name)
+                 SELECT id, 'A' FROM boards WHERE name = 'temporary';
+                 INSERT INTO board_revisions (board_id, name)
+                 SELECT id, 'B' FROM boards WHERE name = 'temporary'",
+            )
+            .expect("revisions should be created");
+
+        delete_board(&connection, "temporary", "A").expect("selected revision should be deleted");
+
+        let revisions = connection
+            .prepare(
+                "SELECT br.name
+                 FROM board_revisions br
+                 JOIN boards b ON b.id = br.board_id
+                 WHERE b.name = 'temporary'
+                 ORDER BY br.name",
+            )
+            .expect("revision query should prepare")
+            .query_map([], |row| row.get::<_, String>(0))
+            .expect("revision query should run")
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .expect("revisions should be readable");
+        assert_eq!(revisions, vec!["B"]);
+    }
+
+    #[test]
+    fn deletes_open_build_and_its_waiting_purchase_with_board() {
+        let connection = connection();
+        create_board(
+            &connection,
+            &BoardInput {
+                name: "temporary".to_owned(),
+                description: None,
+            },
+        )
+        .expect("board should be created");
+        connection
+            .execute(
+                "INSERT INTO board_revisions (board_id, name)
+                 SELECT id, 'A' FROM boards WHERE name = 'temporary'",
+                [],
+            )
+            .expect("revision should be created");
+        let revision_id: i64 = connection
+            .query_row(
+                "SELECT br.id FROM board_revisions br
+                 JOIN boards b ON b.id = br.board_id
+                 WHERE b.name = 'temporary' AND br.name = 'A'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("revision should exist");
+        connection
+            .execute(
+                "INSERT INTO build_orders (revision_id, quantity_planned)
+                 VALUES (?1, 1)",
+                [revision_id],
+            )
+            .expect("build should exist");
+        connection
+            .execute(
+                "INSERT INTO purchase_lists (revision_id, build_order_id, status)
+                 VALUES (?1, 1, 'waiting')",
+                [revision_id],
+            )
+            .expect("purchase list should exist");
+
+        delete_board(&connection, "temporary", "A").expect("board should be deleted");
+
+        let remaining: (i64, i64, i64) = connection
+            .query_row(
+                "SELECT
+                    (SELECT COUNT(*) FROM boards WHERE name = 'temporary'),
+                    (SELECT COUNT(*) FROM build_orders),
+                    (SELECT COUNT(*) FROM purchase_lists)",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .expect("remaining rows should be available");
+        assert_eq!(remaining, (0, 0, 0));
+    }
+
+    #[test]
+    fn refuses_board_with_executed_build() {
+        let connection = connection();
+        create_board(
+            &connection,
+            &BoardInput {
+                name: "temporary".to_owned(),
+                description: None,
+            },
+        )
+        .expect("board should be created");
+        connection
+            .execute(
+                "INSERT INTO board_revisions (board_id, name)
+                 SELECT id, 'A' FROM boards WHERE name = 'temporary'",
+                [],
+            )
+            .expect("revision should be created");
+        let revision_id: i64 = connection
+            .query_row(
+                "SELECT br.id FROM board_revisions br
+                 JOIN boards b ON b.id = br.board_id
+                 WHERE b.name = 'temporary' AND br.name = 'A'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("revision should exist");
+        connection
+            .execute(
+                "INSERT INTO build_orders (revision_id, quantity_planned, status, quantity_consumed)
+                 VALUES (?1, 1, 'completed', 1)",
+                [revision_id],
+            )
+            .expect("build should exist");
+
+        let error = delete_board(&connection, "temporary", "A")
+            .expect_err("executed build should block board deletion");
+        assert!(error.to_string().contains("executed build order"));
     }
 
     #[test]
@@ -1472,7 +1962,7 @@ mod tests {
             &connection,
             &PurchaseReceiptInput {
                 purchase_list_id: list_id,
-                part_identifier: "LM7805".to_owned(),
+                part_identifier: "CMP-0001".to_owned(),
                 quantity: 1.0,
                 location: "Drawer A1".to_owned(),
                 lot: Some("LOT-1".to_owned()),
@@ -1492,6 +1982,9 @@ mod tests {
         assert!(stock.contains("\t1\t0\t1\t"));
         let details = show_purchase_list(&connection, list_id).expect("list should be shown");
         assert!(details.contains("received=1"));
+        assert!(details.contains("component=PART-0001"));
+        assert!(details.contains("company_part=CMP-0001"));
+        assert!(!details.contains("component=CMP-0001"));
         let line_id: i64 = connection
             .query_row(
                 "SELECT id FROM purchase_lines WHERE purchase_list_id = ?1",
@@ -1510,6 +2003,90 @@ mod tests {
             .expect("updated quantity should exist");
         assert!((required - 4.0).abs() < f64::EPSILON);
         fs::remove_file(path).expect("fixture should be removed");
+    }
+
+    #[test]
+    fn purchase_list_shows_substitute_when_identifiers_are_unresolved() {
+        let connection = connection();
+        add_part(
+            &connection,
+            &PartInput {
+                part_number: "PART-ALT".to_owned(),
+                company_part_number: "CMP-ALT".to_owned(),
+                manufacturer: "Texas Instruments".to_owned(),
+                manufacturer_part_number: "LM7805-ALT".to_owned(),
+                description: "Alternate regulator".to_owned(),
+                category: None,
+                value: None,
+                unit: None,
+                footprint: None,
+                symbol: None,
+            },
+        )
+        .expect("substitute part should exist");
+        create_board(
+            &connection,
+            &BoardInput {
+                name: "unresolved-board".to_owned(),
+                description: None,
+            },
+        )
+        .expect("board should exist");
+        let revision_id: i64 = connection
+            .query_row(
+                "INSERT INTO board_revisions (board_id, name)
+                 SELECT id, 'A' FROM boards WHERE name = 'unresolved-board'
+                 RETURNING id",
+                [],
+                |row| row.get(0),
+            )
+            .expect("revision should exist");
+        let bom_line_id: i64 = connection
+            .query_row(
+                "INSERT INTO bom_lines
+                    (revision_id, reference, part_id, identifier, description,
+                     quantity, dnp, expected_loss)
+                 VALUES (?1, 'U1', NULL, 'PART-0001', 'Regulator', 1, 0, 0)
+                 RETURNING id",
+                [revision_id],
+                |row| row.get(0),
+            )
+            .expect("BOM line should exist");
+        let substitute_id: i64 = connection
+            .query_row(
+                "SELECT id FROM parts WHERE part_number = 'PART-ALT'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("substitute id should exist");
+        connection
+            .execute(
+                "INSERT INTO bom_substitutes (bom_line_id, substitute_part_id)
+                 VALUES (?1, ?2)",
+                params![bom_line_id, substitute_id],
+            )
+            .expect("substitute should exist");
+        let list_id: i64 = connection
+            .query_row(
+                "INSERT INTO purchase_lists (revision_id, status)
+                 VALUES (?1, 'waiting')
+                 RETURNING id",
+                [revision_id],
+                |row| row.get(0),
+            )
+            .expect("purchase list should exist");
+        connection
+            .execute(
+                "INSERT INTO purchase_lines
+                    (purchase_list_id, part_id, identifier, required_quantity,
+                     available_quantity, missing_quantity, received_quantity, reason)
+                 VALUES (?1, NULL, 'PART-0001', 2, 0, 2, 0, 'shortage')",
+                [list_id],
+            )
+            .expect("purchase line should exist");
+
+        let details = show_purchase_list(&connection, list_id).expect("list should be shown");
+        assert!(details.contains("substitute=CMP-ALT"));
     }
 
     #[test]

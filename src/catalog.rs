@@ -1085,18 +1085,42 @@ pub(crate) fn find_part_id(connection: &Connection, identifier: &str) -> Result<
         .ok_or_else(|| AppError::Operation(format!("part not found: {identifier}")))
 }
 
+pub(crate) fn company_part_number(connection: &Connection, part_id: i64) -> Result<Option<String>> {
+    connection
+        .query_row(
+            "SELECT company_part_number FROM parts WHERE id = ?1",
+            params![part_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(operation_error)
+}
+
 pub(crate) fn find_part_id_optional(
     connection: &Connection,
     identifier: &str,
 ) -> Result<Option<i64>> {
     connection
         .query_row(
-            "SELECT id FROM parts
-             WHERE part_number = ?1
-                OR company_part_number = ?1
-                OR manufacturer_part_number = ?1
-             UNION
-             SELECT part_id FROM part_aliases WHERE value = ?1
+            "SELECT id
+             FROM (
+                 SELECT id, 0 AS priority
+                 FROM parts
+                 WHERE company_part_number = ?1
+                 UNION ALL
+                 SELECT id, 1
+                 FROM parts
+                 WHERE part_number = ?1
+                 UNION ALL
+                 SELECT id, 2
+                 FROM parts
+                 WHERE manufacturer_part_number = ?1
+                 UNION ALL
+                 SELECT part_id, 3
+                 FROM part_aliases
+                 WHERE value = ?1
+             )
+             ORDER BY priority
              LIMIT 1",
             params![identifier],
             |row| row.get(0),

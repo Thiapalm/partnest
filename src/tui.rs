@@ -87,6 +87,7 @@ enum WizardKind {
     EditBoard,
     BoardAddMenu,
     UpdateBuildStatus,
+    DeleteBoard,
 }
 
 #[derive(Debug, Clone)]
@@ -304,7 +305,7 @@ impl Wizard {
             Some(WizardKind::PurchaseReceive) => {
                 if pt {
                     [
-                        "ID da lista",
+                        "ID da lista (opcional)",
                         "Componente",
                         "Quantidade",
                         "Local",
@@ -313,7 +314,7 @@ impl Wizard {
                     ][self.step]
                 } else {
                     [
-                        "List ID",
+                        "List ID (optional)",
                         "Part",
                         "Quantity",
                         "Location",
@@ -446,16 +447,16 @@ impl Wizard {
             }
             Some(WizardKind::ImportBom) => {
                 if pt {
-                    ["Placa", "Revisão", "Arquivo CSV"][self.step]
+                    ["Revisão", "Arquivo CSV"][self.step]
                 } else {
-                    ["Board", "Revision", "CSV file"][self.step]
+                    ["Revision", "CSV file"][self.step]
                 }
             }
             Some(WizardKind::ImportBomXml) => {
                 if pt {
-                    ["Placa", "Revisão", "Arquivo XML"][self.step]
+                    ["Revisão", "Arquivo XML"][self.step]
                 } else {
-                    ["Board", "Revision", "XML file"][self.step]
+                    ["Revision", "XML file"][self.step]
                 }
             }
             Some(WizardKind::AddReference) => [
@@ -591,6 +592,7 @@ impl Wizard {
                 | WizardKind::StockReport
                 | WizardKind::BuildReport
                 | WizardKind::BoardAddMenu
+                | WizardKind::DeleteBoard
                 | WizardKind::UpdateBuildStatus,
             )
             | None => "",
@@ -615,6 +617,8 @@ impl Wizard {
                 | WizardKind::PurchaseList
                 | WizardKind::BomContents
                 | WizardKind::CreateBoard
+                | WizardKind::ImportBom
+                | WizardKind::ImportBomXml
                 | WizardKind::AddTag,
             ) => 2,
             Some(
@@ -629,8 +633,6 @@ impl Wizard {
                 WizardKind::AddSubstitute
                 | WizardKind::ReserveBuild
                 | WizardKind::PrepareBuild
-                | WizardKind::ImportBom
-                | WizardKind::ImportBomXml
                 | WizardKind::AddAlias
                 | WizardKind::ManualPurchase
                 | WizardKind::UpdateTag
@@ -654,6 +656,7 @@ impl Wizard {
                 | WizardKind::StockReport
                 | WizardKind::BuildReport
                 | WizardKind::BoardAddMenu
+                | WizardKind::DeleteBoard
                 | WizardKind::UpdateBuildStatus,
             )
             | None => 0,
@@ -680,6 +683,8 @@ struct App {
     detail: Option<String>,
     detail_scroll: u16,
     detail_selected_row: usize,
+    bom_return_context: Option<(String, String, usize)>,
+    purchase_return_context: Option<(String, usize)>,
     status: String,
     command_line: Option<String>,
     wizard: Option<Wizard>,
@@ -720,6 +725,8 @@ impl App {
             detail: None,
             detail_scroll: 0,
             detail_selected_row: 0,
+            bom_return_context: None,
+            purchase_return_context: None,
             status: if matches!(language, Language::PortugueseBrazil) {
                 "Pressione p para componentes, s para estoque, b para placas, r para atualizar, q para sair."
             } else {
@@ -795,12 +802,11 @@ impl App {
                     self.wizard = None;
                     let mut wizard = Wizard::menu();
                     wizard.start(kind);
-                    if matches!(kind, WizardKind::CreateBoard) {
+                    if matches!(
+                        kind,
+                        WizardKind::CreateBoard | WizardKind::ImportBom | WizardKind::ImportBomXml
+                    ) {
                         wizard.values = vec![String::new(); 2];
-                    } else if let Some((board, revision)) =
-                        selected_board(&self.boards, self.selected_row, &self.filter)
-                    {
-                        wizard.values = vec![board, revision, String::new()];
                     } else {
                         wizard.values = vec![String::new(); 3];
                     }
@@ -1017,9 +1023,9 @@ impl App {
                 self.filter.clear();
                 self.detail = None;
                 if matches!(self.language, Language::PortugueseBrazil) {
-                    "Placas selecionadas.".clone_into(&mut self.status);
+                    "BOMs selecionadas.".clone_into(&mut self.status);
                 } else {
-                    "Boards selected.".clone_into(&mut self.status);
+                    "BOMs selected.".clone_into(&mut self.status);
                 }
                 false
             }
@@ -1056,15 +1062,16 @@ impl App {
         self.detail = None;
         self.detail_scroll = 0;
         self.detail_selected_row = 0;
+        self.bom_return_context = None;
         match (self.language, screen) {
             (Language::PortugueseBrazil, Screen::Parts) => "Componentes selecionados.",
             (Language::PortugueseBrazil, Screen::Stock) => "Estoque selecionado.",
-            (Language::PortugueseBrazil, Screen::Boards) => "Placas selecionadas.",
+            (Language::PortugueseBrazil, Screen::Boards) => "BOMs selecionadas.",
             (Language::PortugueseBrazil, Screen::Builds) => "Montagens selecionadas.",
             (Language::PortugueseBrazil, Screen::Movement) => "Movimentação selecionada.",
             (Language::English, Screen::Parts) => "Parts selected.",
             (Language::English, Screen::Stock) => "Stock selected.",
-            (Language::English, Screen::Boards) => "Boards selected.",
+            (Language::English, Screen::Boards) => "BOMs selected.",
             (Language::English, Screen::Builds) => "Builds selected.",
             (Language::English, Screen::Movement) => "Movements selected.",
         }
@@ -1074,33 +1081,82 @@ impl App {
     fn handle_detail_key(&mut self, key: KeyEvent) -> Option<bool> {
         let detail = self.detail.as_ref()?;
         let purchase_list_detail = is_purchase_list_detail(detail);
+        let bom_detail = is_bom_detail(detail);
         match key.code {
             KeyCode::Esc => {
+                if !purchase_list_detail && !bom_detail && self.purchase_return_context.is_some() {
+                    self.return_to_purchase_list();
+                    return Some(false);
+                }
                 self.detail = None;
                 self.detail_scroll = 0;
                 self.detail_selected_row = 0;
             }
             KeyCode::Up => {
-                if purchase_list_detail {
+                if purchase_list_detail || bom_detail {
                     self.detail_selected_row = self.detail_selected_row.saturating_sub(1);
                 } else {
                     self.detail_scroll = self.detail_scroll.saturating_sub(1);
                 }
             }
             KeyCode::Down => {
-                if purchase_list_detail {
-                    self.detail_selected_row = (self.detail_selected_row + 1)
-                        .min(purchase_list_detail_rows(detail).len().saturating_sub(1));
+                if purchase_list_detail || bom_detail {
+                    self.detail_selected_row = (self.detail_selected_row + 1).min(
+                        if purchase_list_detail {
+                            purchase_list_detail_rows(detail).len()
+                        } else {
+                            bom_detail_rows(detail).len()
+                        }
+                        .saturating_sub(1),
+                    );
                 } else {
                     self.detail_scroll = self.detail_scroll.saturating_add(1);
                 }
             }
+            KeyCode::Char('V' | 'v') if purchase_list_detail => {
+                self.view_selected_purchase_component();
+            }
             KeyCode::Enter | KeyCode::Char('E' | 'e') if purchase_list_detail => {
                 self.edit_selected_purchase_detail_line();
+            }
+            KeyCode::Enter | KeyCode::Char('S' | 's') if bom_detail => {
+                self.add_substitute_selected_bom_line();
             }
             _ => {}
         }
         Some(false)
+    }
+
+    fn view_selected_purchase_component(&mut self) {
+        let Some(detail) = self.detail.as_deref() else {
+            return;
+        };
+        let rows = purchase_list_detail_rows(detail);
+        let Some(row) = rows.get(self.detail_selected_row) else {
+            return;
+        };
+        let Some(list_id) = detail.lines().find_map(|line| line.strip_prefix("list=")) else {
+            return;
+        };
+        self.purchase_return_context = Some((list_id.to_owned(), self.detail_selected_row));
+        self.execute_tokens(vec![
+            "part-show".to_owned(),
+            "--part".to_owned(),
+            row.component.clone(),
+        ]);
+    }
+
+    fn return_to_purchase_list(&mut self) {
+        let Some((list_id, selected_row)) = self.purchase_return_context.take() else {
+            return;
+        };
+        self.execute_tokens(vec![
+            "bom".to_owned(),
+            "purchase-show".to_owned(),
+            "--list".to_owned(),
+            list_id,
+        ]);
+        self.detail_selected_row = selected_row;
     }
 
     fn handle_context_action_key(&mut self, key: KeyEvent) -> bool {
@@ -1129,7 +1185,7 @@ impl App {
                     "Part deletion is not implemented yet.".to_owned()
                 };
             }
-            (Screen::Parts | Screen::Boards, 'V') => self.open_selected_item(),
+            (Screen::Parts | Screen::Boards, 'V' | 'v') => self.open_selected_item(),
             (Screen::Stock, 'A') => self.receive_selected_stock(),
             (Screen::Stock, 'X') => self.start_wizard(WizardKind::ImportStock),
             (Screen::Stock, 'E') => self.move_selected_stock(),
@@ -1140,21 +1196,15 @@ impl App {
                     "Stock deletion is not implemented yet.".to_owned()
                 };
             }
-            (Screen::Stock, 'V') => self.show_selected_stock_history(),
+            (Screen::Stock, 'V' | 'v') => self.show_selected_stock_history(),
             (Screen::Boards, 'A') => self.start_board_add_menu(),
             (Screen::Boards, 'E') => self.edit_selected_board(),
-            (Screen::Boards, 'D') => {
-                self.status = if matches!(self.language, Language::PortugueseBrazil) {
-                    "Exclusão de placas ainda não implementada.".to_owned()
-                } else {
-                    "Board deletion is not implemented yet.".to_owned()
-                };
-            }
+            (Screen::Boards, 'D') => self.delete_selected_board(),
             (Screen::Builds, 'A') => self.start_new_build(),
             (Screen::Builds, 'E') => {
                 self.edit_selected_build_status();
             }
-            (Screen::Builds, 'D') => self.cancel_selected_build(),
+            (Screen::Builds, 'D') => self.delete_selected_build(),
             (Screen::Builds, 'V') => {
                 self.open_selected_build_bom();
             }
@@ -1197,6 +1247,9 @@ impl App {
             wizard.values = vec![String::new(); 2];
         }
         if matches!(kind, WizardKind::ManualPurchase) {
+            wizard.values = vec![String::new(); 3];
+        }
+        if matches!(kind, WizardKind::AddSubstitute) {
             wizard.values = vec![String::new(); 3];
         }
         if matches!(
@@ -1344,12 +1397,12 @@ impl App {
                 [
                     "1 Componentes",
                     "2 Estoque",
-                    "3 Placas",
+                    "3 BOM",
                     "4 Montagens",
                     "5 Movimentação",
                 ]
             } else {
-                ["1 Parts", "2 Stock", "3 Boards", "4 Builds", "5 Movements"]
+                ["1 Parts", "2 Stock", "3 BOM", "4 Builds", "5 Movements"]
             };
             let inner_x = tabs_area.x + 1;
             let mut cursor = inner_x;
@@ -1617,11 +1670,16 @@ impl App {
         );
         match result {
             Ok(mut detail) => {
-                if revision != "-"
-                    && let Ok(contents) = bom::contents(&connection, board, revision)
-                {
-                    detail.push_str("\n\nbom_lines\n");
-                    detail.push_str(&contents);
+                if revision != "-" {
+                    match bom::contents_detail(&connection, board, revision) {
+                        Ok(contents) => {
+                            detail.push_str("\n\nbom_lines\n");
+                            detail.push_str(&contents);
+                        }
+                        Err(error) => {
+                            self.status = error.to_string();
+                        }
+                    }
                 }
                 self.detail = Some(detail);
                 self.detail_scroll = 0;
@@ -1670,6 +1728,24 @@ impl App {
                 Err(error) => self.status = error.to_string(),
             }
         }
+    }
+
+    fn delete_selected_board(&mut self) {
+        let Some((board, revision)) = selected_board(&self.boards, self.selected_row, &self.filter)
+        else {
+            return;
+        };
+        let mut wizard = Wizard::menu();
+        wizard.start(WizardKind::DeleteBoard);
+        wizard.values = vec![board, revision];
+        wizard.options = if matches!(self.language, Language::PortugueseBrazil) {
+            vec!["Não".to_owned(), "Sim".to_owned()]
+        } else {
+            vec!["No".to_owned(), "Yes".to_owned()]
+        };
+        wizard.option_values = vec!["no".to_owned(), "yes".to_owned()];
+        wizard.selected_option = 0;
+        self.wizard = Some(wizard);
     }
 
     fn edit_selected_part(&mut self) {
@@ -2057,6 +2133,10 @@ impl App {
         if let Some((board, revision)) =
             selected_board(&self.boards, self.selected_row, &self.filter)
         {
+            if action == "contents" {
+                self.show_selected_board_details(&board, &revision);
+                return;
+            }
             self.execute_tokens(vec![
                 "bom".to_owned(),
                 action.to_owned(),
@@ -2072,14 +2152,7 @@ impl App {
         if let Some((board, revision)) =
             selected_build_board_revision(&self.build_orders, self.selected_row, &self.filter)
         {
-            self.execute_tokens(vec![
-                "bom".to_owned(),
-                "contents".to_owned(),
-                "--board".to_owned(),
-                board,
-                "--revision".to_owned(),
-                revision,
-            ]);
+            self.show_selected_board_details(&board, &revision);
         }
     }
 
@@ -2087,6 +2160,7 @@ impl App {
         if let Some(list_id) =
             selected_purchase_list_id(&self.purchase_lists, self.selected_row, &self.filter)
         {
+            self.purchase_return_context = None;
             if list_id.trim().is_empty() {
                 self.status = if matches!(self.language, Language::PortugueseBrazil) {
                     "Selecione uma lista de compras.".to_owned()
@@ -2132,6 +2206,39 @@ impl App {
             row.component.clone(),
             row.required.clone(),
         ];
+        self.detail = None;
+        self.detail_scroll = 0;
+        self.detail_selected_row = 0;
+        self.wizard = Some(wizard);
+    }
+
+    fn add_substitute_selected_bom_line(&mut self) {
+        let Some(detail) = self.detail.as_deref() else {
+            return;
+        };
+        let rows = bom_detail_rows(detail);
+        let Some(row) = rows.get(self.detail_selected_row) else {
+            return;
+        };
+        let Some(board) = detail
+            .lines()
+            .find_map(|line| line.strip_prefix("board="))
+            .map(str::to_owned)
+        else {
+            return;
+        };
+        let Some(revision) = detail
+            .lines()
+            .find_map(|line| line.strip_prefix("revision="))
+            .map(str::to_owned)
+        else {
+            return;
+        };
+        self.bom_return_context = Some((board, revision, self.detail_selected_row));
+        let mut wizard = Wizard::menu();
+        wizard.start(WizardKind::AddSubstitute);
+        wizard.values = vec![row.line_id.clone(), String::new(), String::new()];
+        wizard.step = 1;
         self.detail = None;
         self.detail_scroll = 0;
         self.detail_selected_row = 0;
@@ -2325,6 +2432,19 @@ impl App {
         }
     }
 
+    fn delete_selected_build(&mut self) {
+        if let Some(order_id) =
+            selected_build_order_id(&self.build_orders, self.selected_row, &self.filter)
+        {
+            self.execute_tokens(vec![
+                "build".to_owned(),
+                "delete".to_owned(),
+                "--order".to_owned(),
+                order_id,
+            ]);
+        }
+    }
+
     fn prepare_selected_build(&mut self) {
         if let Some((board, revision)) =
             selected_build_board_revision(&self.build_orders, self.selected_row, &self.filter)
@@ -2434,10 +2554,58 @@ impl App {
         }) {
             return self.handle_build_form_key(key);
         }
+        if self
+            .wizard
+            .as_ref()
+            .is_some_and(|wizard| matches!(wizard.kind, Some(WizardKind::AddSubstitute)))
+        {
+            return self.handle_add_substitute_key(key);
+        }
         if self.wizard.as_ref().is_some_and(|wizard| {
             matches!(wizard.kind, Some(WizardKind::UpdateTag)) && wizard.step == 0
         }) {
             return self.handle_update_tag_selection(key);
+        }
+        if self
+            .wizard
+            .as_ref()
+            .is_some_and(|wizard| matches!(wizard.kind, Some(WizardKind::DeleteBoard)))
+        {
+            if let Some(wizard) = &mut self.wizard {
+                match key.code {
+                    KeyCode::Up => {
+                        wizard.selected_option = wizard.selected_option.saturating_sub(1);
+                    }
+                    KeyCode::Down => {
+                        wizard.selected_option = (wizard.selected_option + 1)
+                            .min(wizard.options.len().saturating_sub(1));
+                    }
+                    KeyCode::Enter => {
+                        let execute = wizard.selected_option == 1;
+                        let board = wizard.values.first().cloned().unwrap_or_default();
+                        let revision = wizard.values.get(1).cloned().unwrap_or_default();
+                        self.wizard = None;
+                        if execute {
+                            self.execute_tokens(vec![
+                                "board".to_owned(),
+                                "delete".to_owned(),
+                                "--name".to_owned(),
+                                board,
+                                "--revision".to_owned(),
+                                revision,
+                            ]);
+                        } else {
+                            self.status = if matches!(self.language, Language::PortugueseBrazil) {
+                                "Exclusão cancelada.".to_owned()
+                            } else {
+                                "Deletion cancelled.".to_owned()
+                            };
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            return false;
         }
         let Some(wizard) = &mut self.wizard else {
             return false;
@@ -2463,6 +2631,29 @@ impl App {
         false
     }
 
+    fn handle_add_substitute_key(&mut self, key: KeyEvent) -> bool {
+        let Some(wizard) = &mut self.wizard else {
+            return false;
+        };
+        match key.code {
+            KeyCode::Char(character) => wizard.input.push(character),
+            KeyCode::Backspace => {
+                wizard.input.pop();
+            }
+            KeyCode::Enter => {
+                wizard.values[wizard.step] = std::mem::take(&mut wizard.input);
+                wizard.step += 1;
+                if wizard.step == wizard.prompts() {
+                    let values = std::mem::take(&mut wizard.values);
+                    self.wizard = None;
+                    self.execute_tokens(wizard_tokens(WizardKind::AddSubstitute, &values));
+                }
+            }
+            _ => {}
+        }
+        false
+    }
+
     fn handle_import_bom_key(&mut self, key: KeyEvent) -> bool {
         let mut execute = None;
         if let Some(wizard) = &mut self.wizard {
@@ -2472,10 +2663,10 @@ impl App {
                         wizard.edit_field = wizard.edit_field.saturating_sub(1);
                     }
                     KeyCode::Down => {
-                        wizard.edit_field = (wizard.edit_field + 1).min(3);
+                        wizard.edit_field = (wizard.edit_field + 1).min(2);
                     }
                     KeyCode::Enter => {
-                        if wizard.edit_field == 3 {
+                        if wizard.edit_field == 2 {
                             let values = std::mem::take(&mut wizard.values);
                             let kind = wizard.kind.expect("BOM import kind");
                             execute = Some(wizard_tokens(kind, &values));
@@ -2902,6 +3093,14 @@ impl App {
                         } else if kind == WizardKind::PurchaseReceive && wizard.edit_field == 0 {
                             wizard.options.clear();
                             wizard.option_values.clear();
+                            wizard.options.push(
+                                if matches!(self.language, Language::PortugueseBrazil) {
+                                    "Sem ordem de compra".to_owned()
+                                } else {
+                                    "Without purchase order".to_owned()
+                                },
+                            );
+                            wizard.option_values.push(String::new());
                             for line in self
                                 .purchase_lists
                                 .lines()
@@ -3762,6 +3961,10 @@ impl App {
             .is_some_and(|command| command == "stock-history");
         let is_prepare_build = tokens.first().is_some_and(|command| command == "build")
             && tokens.get(1).is_some_and(|command| command == "prepare");
+        let is_add_substitute = tokens.first().is_some_and(|command| command == "bom")
+            && tokens
+                .get(1)
+                .is_some_and(|command| command == "substitute-add");
         if is_prepare_build {
             let board = token_option(&tokens, "--board");
             let revision = token_option(&tokens, "--revision");
@@ -3815,6 +4018,15 @@ impl App {
                     }
                     if show_stock_history {
                         self.detail = Some(output.clone());
+                    } else if is_add_substitute {
+                        if let Some((board, revision, selected_row)) =
+                            self.bom_return_context.take()
+                        {
+                            self.show_selected_board_details(&board, &revision);
+                            self.detail_selected_row = selected_row;
+                        } else {
+                            self.detail = output.contains('\n').then_some(output.clone());
+                        }
                     } else {
                         self.detail = output.contains('\n').then_some(output.clone());
                     }
@@ -3939,12 +4151,12 @@ fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
         [
             "1 Componentes",
             "2 Estoque",
-            "3 Placas",
+            "3 BOM",
             "4 Montagens",
             "5 Movimentação",
         ]
     } else {
-        ["1 Parts", "2 Stock", "3 Boards", "4 Builds", "5 Movements"]
+        ["1 Parts", "2 Stock", "3 BOM", "4 Builds", "5 Movements"]
     })
     .select(selected)
     .highlight_style(
@@ -3956,11 +4168,15 @@ fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
     frame.render_widget(tabs, layout[0]);
 
     let mut action_lines = action_menu_lines(app.language, app.screen);
-    if app.detail.as_deref().is_some_and(is_purchase_list_detail) {
+    if app
+        .detail
+        .as_deref()
+        .is_some_and(|detail| is_purchase_list_detail(detail) || is_bom_detail(detail))
+    {
         action_lines.push(Line::from(if pt {
-            "↑↓ selecionar linha  Enter/E editar  Esc voltar"
+            "↑↓ selecionar linha  Enter/S adicionar substituto  Esc voltar"
         } else {
-            "↑↓ select row  Enter/E edit  Esc back"
+            "↑↓ select row  Enter/S add substitute  Esc back"
         }));
     }
     if let Some(search) = &app.search_line {
@@ -4003,6 +4219,8 @@ fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
                 app.detail_selected_row,
                 pt,
             );
+        } else if is_bom_detail(detail) {
+            render_bom_detail_table(frame, layout[2], detail, app.detail_selected_row, pt);
         } else {
             let body = Paragraph::new(detail_text(detail))
                 .block(Block::default().borders(Borders::ALL).title(if pt {
@@ -4084,9 +4302,9 @@ fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
                 frame,
                 layout[2],
                 if pt {
-                    "Placas e revisões de BOM"
+                    "BOMs e revisões"
                 } else {
-                    "Boards and BOM revisions"
+                    "BOMs and revisions"
                 },
                 &app.boards,
                 &[
@@ -4313,6 +4531,8 @@ fn detail_text(detail: &str) -> Text<'static> {
 struct PurchaseDetailRow {
     line_id: String,
     component: String,
+    company_part: String,
+    substitute: String,
     required: String,
     available: String,
     missing: String,
@@ -4325,6 +4545,54 @@ fn is_purchase_list_detail(detail: &str) -> bool {
         && detail.lines().any(|line| line.starts_with("component="))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BomDetailRow {
+    line_id: String,
+    reference: String,
+    component: String,
+    company_part: String,
+    substitute: String,
+    description: String,
+    quantity: String,
+    dnp: String,
+    loss: String,
+}
+
+fn is_bom_detail(detail: &str) -> bool {
+    detail.lines().any(|line| line.starts_with("bom_line="))
+}
+
+fn bom_detail_rows(detail: &str) -> Vec<BomDetailRow> {
+    detail
+        .lines()
+        .filter_map(|line| {
+            let cells = line.split('\t').collect::<Vec<_>>();
+            if cells.len() < 9 || !cells.first()?.starts_with("bom_line=") {
+                return None;
+            }
+            Some(BomDetailRow {
+                line_id: cells[0].strip_prefix("bom_line=")?.to_owned(),
+                reference: cells[1].to_owned(),
+                component: cells[2].to_owned(),
+                company_part: if cells[3].is_empty() {
+                    "-".to_owned()
+                } else {
+                    cells[3].to_owned()
+                },
+                substitute: if cells[4].is_empty() {
+                    "-".to_owned()
+                } else {
+                    cells[4].to_owned()
+                },
+                description: cells[5].to_owned(),
+                quantity: cells[6].to_owned(),
+                dnp: cells[7].to_owned(),
+                loss: cells[8].to_owned(),
+            })
+        })
+        .collect()
+}
+
 fn purchase_list_detail_rows(detail: &str) -> Vec<PurchaseDetailRow> {
     let mut blocks = Vec::<Vec<&str>>::new();
     let mut current = Vec::new();
@@ -4334,6 +4602,8 @@ fn purchase_list_detail_rows(detail: &str) -> Vec<PurchaseDetailRow> {
         }
         if line.starts_with("line=")
             || line.starts_with("component=")
+            || line.starts_with("company_part=")
+            || line.starts_with("substitute=")
             || line.starts_with("required=")
             || line.starts_with("available=")
             || line.starts_with("missing=")
@@ -4352,6 +4622,8 @@ fn purchase_list_detail_rows(detail: &str) -> Vec<PurchaseDetailRow> {
         .map(|block| PurchaseDetailRow {
             line_id: purchase_detail_value(&block, "line="),
             component: purchase_detail_value(&block, "component="),
+            company_part: purchase_detail_value(&block, "company_part="),
+            substitute: purchase_detail_value(&block, "substitute="),
             required: purchase_detail_value(&block, "required="),
             available: purchase_detail_value(&block, "available="),
             missing: purchase_detail_value(&block, "missing="),
@@ -4388,6 +4660,12 @@ fn purchase_list_detail_text(detail: &str) -> Text<'static> {
         lines.push(Line::from(vec![
             Span::styled(
                 format!("{:<18}", "Component"),
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!(" | {:<18}", "Company part"),
                 Style::default()
                     .fg(Color::Cyan)
                     .add_modifier(Modifier::BOLD),
@@ -4433,6 +4711,8 @@ fn purchase_list_detail_text(detail: &str) -> Text<'static> {
                     .fg(Color::Yellow)
                     .add_modifier(Modifier::BOLD),
             ),
+            Span::raw(format!(" | {:<18}", fixed_bom_text(&row.company_part, 18))),
+            Span::raw(format!(" | {:<18}", fixed_bom_text(&row.substitute, 18))),
             Span::raw(format!(" | {:>8}", row.required)),
             Span::raw(format!(" | {:>9}", row.available)),
             Span::raw(format!(" | {:>7}", row.missing)),
@@ -4463,6 +4743,8 @@ fn render_purchase_list_detail_table(
     let table_rows = rows.iter().map(|row| {
         Row::new([
             Cell::from(fixed_bom_text(&row.component, 24)),
+            Cell::from(fixed_bom_text(&row.company_part, 18)),
+            Cell::from(fixed_bom_text(&row.substitute, 18)),
             Cell::from(row.required.clone()),
             Cell::from(row.available.clone()),
             Cell::from(row.missing.clone()),
@@ -4473,6 +4755,8 @@ fn render_purchase_list_detail_table(
     let headers = if pt {
         [
             "Componente",
+            "Company Part Number",
+            "Substituto",
             "Necessário",
             "Disponível",
             "Faltante",
@@ -4482,6 +4766,8 @@ fn render_purchase_list_detail_table(
     } else {
         [
             "Component",
+            "Company Part Number",
+            "Substitute",
             "Required",
             "Available",
             "Missing",
@@ -4490,12 +4776,14 @@ fn render_purchase_list_detail_table(
         ]
     };
     let widths = [
-        Constraint::Percentage(27),
-        Constraint::Percentage(13),
-        Constraint::Percentage(13),
-        Constraint::Percentage(13),
-        Constraint::Percentage(13),
-        Constraint::Percentage(21),
+        Constraint::Percentage(18),
+        Constraint::Percentage(15),
+        Constraint::Percentage(15),
+        Constraint::Percentage(10),
+        Constraint::Percentage(10),
+        Constraint::Percentage(10),
+        Constraint::Percentage(10),
+        Constraint::Percentage(12),
     ];
     let table = Table::new(table_rows, widths)
         .header(Row::new(headers).style(Style::default().add_modifier(Modifier::BOLD)))
@@ -4515,6 +4803,97 @@ fn render_purchase_list_detail_table(
             },
             list_id,
             state
+        )));
+    let mut table_state = TableState::default();
+    if !rows.is_empty() {
+        table_state.select(Some(selected_row.min(rows.len() - 1)));
+    }
+    frame.render_stateful_widget(table, area, &mut table_state);
+}
+
+fn render_bom_detail_table(
+    frame: &mut ratatui::Frame<'_>,
+    area: ratatui::layout::Rect,
+    detail: &str,
+    selected_row: usize,
+    pt: bool,
+) {
+    let rows = bom_detail_rows(detail);
+    let board = detail
+        .lines()
+        .find_map(|line| line.strip_prefix("board="))
+        .unwrap_or("-");
+    let revision = detail
+        .lines()
+        .find_map(|line| line.strip_prefix("revision="))
+        .unwrap_or("-");
+    let table_rows = rows.iter().map(|row| {
+        Row::new([
+            Cell::from(row.line_id.clone()),
+            Cell::from(fixed_bom_text(&row.reference, 12)),
+            Cell::from(fixed_bom_text(&row.component, 22)),
+            Cell::from(fixed_bom_text(&row.company_part, 18)),
+            Cell::from(fixed_bom_text(&row.substitute, 22)),
+            Cell::from(fixed_bom_text(&row.description, 24)),
+            Cell::from(row.quantity.clone()),
+            Cell::from(row.dnp.clone()),
+            Cell::from(row.loss.clone()),
+        ])
+    });
+    let headers = if pt {
+        [
+            "Linha",
+            "Referência",
+            "Componente",
+            "Código interno",
+            "Substituto",
+            "Descrição",
+            "Qtd.",
+            "DNP",
+            "Perda",
+        ]
+    } else {
+        [
+            "Line",
+            "Reference",
+            "Component",
+            "Company part",
+            "Substitute",
+            "Description",
+            "Qty.",
+            "DNP",
+            "Loss",
+        ]
+    };
+    let widths = [
+        Constraint::Percentage(7),
+        Constraint::Percentage(11),
+        Constraint::Percentage(17),
+        Constraint::Percentage(15),
+        Constraint::Percentage(18),
+        Constraint::Percentage(20),
+        Constraint::Percentage(8),
+        Constraint::Percentage(7),
+        Constraint::Percentage(10),
+    ];
+    let table = Table::new(table_rows, widths)
+        .header(Row::new(headers).style(Style::default().add_modifier(Modifier::BOLD)))
+        .column_spacing(1)
+        .row_highlight_style(
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        )
+        .block(Block::default().borders(Borders::ALL).title(format!(
+            "{} {}/{}",
+            if pt {
+                "Conteúdo da BOM"
+            } else {
+                "BOM contents"
+            },
+            board,
+            revision
         )));
     let mut table_state = TableState::default();
     if !rows.is_empty() {
@@ -4788,10 +5167,10 @@ fn action_menu_text(language: Language, screen: Screen) -> String {
             "/ search, rEceive, x export CSV, import X, isSue, Move, Check balances, Report stock."
         }
         (Screen::Boards, true) => {
-            "Nova placa, Importar CSV, importar XML, Verificar, Relatório, Conteúdo, Lista de compras, mAnual, substituto."
+            "Novo cadastro, Importar BOM CSV, importar BOM XML, Verificar, Relatório, Conteúdo, Lista de compras, mAnual, substituto."
         }
         (Screen::Boards, false) => {
-            "New board, Import CSV, import XML, Verify, Report, Contents, List purchases, mAnual, substitute."
+            "New entry, Import BOM CSV, import BOM XML, Verify, Report, Contents, List purchases, mAnual, substitute."
         }
         (Screen::Builds, true) => {
             "pLanejar, pReparar, reserVar, consumir, Dano/perda, cAncelar, relaTório. Tab alterna compras; rEceber, moStrar e atUalizar compras."
@@ -4911,9 +5290,9 @@ fn legacy_action_menu_lines(language: Language, screen: Screen) -> Vec<Line<'sta
                 shortcut("0"),
                 Span::raw(" criar placa, "),
                 shortcut("i"),
-                Span::raw(" importar CSV, "),
+                Span::raw(" importar BOM CSV, "),
                 shortcut("x"),
-                Span::raw(" importar XML, "),
+                Span::raw(" importar BOM XML, "),
                 shortcut("4"),
                 Span::raw(" verificar, "),
                 shortcut("o"),
@@ -4937,9 +5316,9 @@ fn legacy_action_menu_lines(language: Language, screen: Screen) -> Vec<Line<'sta
                 shortcut("0"),
                 Span::raw(" create board, "),
                 shortcut("i"),
-                Span::raw(" import CSV, "),
+                Span::raw(" import BOM CSV, "),
                 shortcut("x"),
-                Span::raw(" import XML, "),
+                Span::raw(" import BOM XML, "),
                 shortcut("4"),
                 Span::raw(" check, "),
                 shortcut("o"),
@@ -4970,7 +5349,9 @@ fn legacy_action_menu_lines(language: Language, screen: Screen) -> Vec<Line<'sta
                 Span::raw(" consumir, "),
                 shortcut("8"),
                 Span::raw(" perda, "),
-                shortcut("c"),
+                shortcut("D"),
+                Span::raw(" deletar, "),
+                shortcut("X"),
                 Span::raw(" cancelar, "),
                 shortcut("m"),
                 Span::raw(" relatório"),
@@ -4994,7 +5375,9 @@ fn legacy_action_menu_lines(language: Language, screen: Screen) -> Vec<Line<'sta
                 Span::raw(" consume, "),
                 shortcut("8"),
                 Span::raw(" loss, "),
-                shortcut("c"),
+                shortcut("D"),
+                Span::raw(" delete, "),
+                shortcut("X"),
                 Span::raw(" cancel, "),
                 shortcut("m"),
                 Span::raw(" report"),
@@ -5173,6 +5556,34 @@ fn wizard_display(wizard: &Wizard, language: Language, screen: Screen) -> String
             "Add board\n\nC Create board\nI Include CSV BOM\nX Include XML BOM\n\nC/I/X select  Esc cancel".to_owned()
         };
     }
+    if matches!(wizard.kind, Some(WizardKind::DeleteBoard)) {
+        let rows = wizard
+            .options
+            .iter()
+            .enumerate()
+            .map(|(index, option)| {
+                let marker = if index == wizard.selected_option {
+                    ">"
+                } else {
+                    " "
+                };
+                format!("{marker} {option}")
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        return format!(
+            "{}\n\n{}: {}\n\n{}\n\n{}",
+            if pt { "Excluir placa" } else { "Delete board" },
+            if pt { "Placa" } else { "Board" },
+            wizard.values.first().map_or("-", String::as_str),
+            rows,
+            if pt {
+                "↑↓ selecionar  Enter confirmar  Esc cancelar"
+            } else {
+                "↑↓ select  Enter confirm  Esc cancel"
+            }
+        );
+    }
     if matches!(wizard.kind, Some(WizardKind::UpdateBuildStatus)) {
         let current = wizard.values.get(1).map_or("-", String::as_str);
         let rows = wizard
@@ -5281,14 +5692,14 @@ fn wizard_display(wizard: &Wizard, language: Language, screen: Screen) -> String
         let kind = wizard.kind.expect("BOM import kind");
         let fields: Vec<&str> = if matches!(kind, WizardKind::ImportBom) {
             if pt {
-                vec!["Placa", "Revisão", "Arquivo CSV", "Confirmar"]
+                vec!["Revisão", "Arquivo CSV", "Confirmar"]
             } else {
-                vec!["Board", "Revision", "CSV file", "Confirm"]
+                vec!["Revision", "CSV file", "Confirm"]
             }
         } else if pt {
-            vec!["Placa", "Revisão", "Arquivo XML", "Confirmar"]
+            vec!["Revisão", "Arquivo XML", "Confirmar"]
         } else {
-            vec!["Board", "Revision", "XML file", "Confirm"]
+            vec!["Revision", "XML file", "Confirm"]
         };
         if wizard.step == 0 {
             let rows = fields
@@ -5296,7 +5707,7 @@ fn wizard_display(wizard: &Wizard, language: Language, screen: Screen) -> String
                 .enumerate()
                 .map(|(index, field)| {
                     let marker = if index == wizard.edit_field { ">" } else { " " };
-                    if index == 3 {
+                    if index == 2 {
                         format!("{marker} {field}")
                     } else {
                         format!(
@@ -5757,6 +6168,42 @@ fn wizard_display(wizard: &Wizard, language: Language, screen: Screen) -> String
             }
         );
     }
+    if matches!(wizard.kind, Some(WizardKind::AddSubstitute)) {
+        let contextual = wizard.values.first().is_some_and(|value| !value.is_empty());
+        let (field, progress) = if contextual {
+            (
+                if wizard.step == 1 {
+                    if pt {
+                        "Componente substituto"
+                    } else {
+                        "Substitute part"
+                    }
+                } else if pt {
+                    "Observação (opcional)"
+                } else {
+                    "Note (optional)"
+                },
+                format!("{}/2", wizard.step),
+            )
+        } else {
+            (
+                wizard.prompt(language),
+                format!("{}/{}", wizard.step + 1, wizard.prompts()),
+            )
+        };
+        return format!(
+            "{}\n\n{} {progress}: {}\n{}: {}",
+            if pt {
+                "Adicionar substituto aprovado"
+            } else {
+                "Add approved substitute"
+            },
+            if pt { "Campo" } else { "Field" },
+            field,
+            if pt { "Valor" } else { "Value" },
+            wizard.input
+        );
+    }
     format!(
         "{}: {}\n\n{} {}/{}\n{}: {}",
         if pt { "Ação" } else { "Action" },
@@ -6197,6 +6644,13 @@ fn wizard_title(kind: WizardKind, language: Language) -> &'static str {
                 "Adicionar placa"
             } else {
                 "Add board"
+            }
+        }
+        WizardKind::DeleteBoard => {
+            if pt {
+                "Excluir placa"
+            } else {
+                "Delete board"
             }
         }
         WizardKind::ReceiveStock => {
@@ -6660,22 +7114,18 @@ fn wizard_tokens(kind: WizardKind, values: &[String]) -> Vec<String> {
         WizardKind::ImportBom => vec![
             "bom".to_owned(),
             "import".to_owned(),
-            "--board".to_owned(),
-            values[0].clone(),
             "--revision".to_owned(),
-            values[1].clone(),
+            values[0].clone(),
             "--file".to_owned(),
-            values[2].clone(),
+            values[1].clone(),
         ],
         WizardKind::ImportBomXml => vec![
             "bom".to_owned(),
             "import-xml".to_owned(),
-            "--board".to_owned(),
-            values[0].clone(),
             "--revision".to_owned(),
-            values[1].clone(),
+            values[0].clone(),
             "--file".to_owned(),
-            values[2].clone(),
+            values[1].clone(),
         ],
         WizardKind::PurchaseList => vec![
             "bom".to_owned(),
@@ -6686,6 +7136,24 @@ fn wizard_tokens(kind: WizardKind, values: &[String]) -> Vec<String> {
             values[1].clone(),
         ],
         WizardKind::PurchaseReceive => {
+            if values[0].trim().is_empty() {
+                let mut tokens = vec![
+                    "stock-in".to_owned(),
+                    "--part".to_owned(),
+                    values[1].clone(),
+                    "--quantity".to_owned(),
+                    values[2].clone(),
+                    "--location".to_owned(),
+                    values[3].clone(),
+                ];
+                if !values[4].is_empty() {
+                    tokens.extend(["--lot".to_owned(), values[4].clone()]);
+                }
+                if !values[5].is_empty() {
+                    tokens.extend(["--unit-cost".to_owned(), values[5].clone()]);
+                }
+                return tokens;
+            }
             let mut tokens = vec![
                 "bom".to_owned(),
                 "receive".to_owned(),
@@ -6967,6 +7435,7 @@ fn wizard_tokens(kind: WizardKind, values: &[String]) -> Vec<String> {
         WizardKind::ReconcileStock => vec!["stock-reconcile".to_owned()],
         WizardKind::StockReport => vec!["stock-report".to_owned()],
         WizardKind::BuildReport => vec!["build".to_owned(), "report".to_owned()],
+        WizardKind::DeleteBoard => Vec::new(),
     }
 }
 
@@ -7014,7 +7483,7 @@ mod tests {
     use crossterm::event::{
         KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
     };
-    use ratatui::{layout::Rect, style::Modifier};
+    use ratatui::{Terminal, backend::TestBackend, layout::Rect, style::Modifier};
 
     use super::{App, Language, Screen, WizardKind};
 
@@ -7052,7 +7521,7 @@ mod tests {
     #[test]
     fn purchase_list_details_render_as_component_rows() {
         let text = super::detail_text(
-            "list=7\nstate=waiting\n\ncomponent=LM7805\nrequired=2\navailable=0\nmissing=2\nreceived=0\nreason=build",
+            "list=7\nstate=waiting\n\ncomponent=LM7805\ncompany_part=CMP-7805\nsubstitute=CMP-7805-ALT\nrequired=2\navailable=0\nmissing=2\nreceived=0\nreason=build",
         );
         assert!(
             text.lines
@@ -7066,6 +7535,36 @@ mod tests {
                 .flat_map(|line| line.spans.iter())
                 .any(|span| span.content.contains("LM7805"))
         );
+        assert!(
+            text.lines
+                .iter()
+                .flat_map(|line| line.spans.iter())
+                .any(|span| span.content.contains("CMP-7805-ALT"))
+        );
+    }
+
+    #[test]
+    fn purchase_list_table_renders_substitute_column() {
+        let mut app = App::new(PathBuf::from("."), Language::PortugueseBrazil);
+        app.screen = Screen::Movement;
+        app.detail = Some(
+            "list=1\nstate=waiting\n\nline=10\ncomponent=LTST-C191KSKT\ncompany_part=-\nsubstitute=T-LED-006\nrequired=4\navailable=0\nmissing=4\nreceived=0\nreason=shortage"
+                .to_owned(),
+        );
+        let backend = TestBackend::new(120, 30);
+        let mut terminal = Terminal::new(backend).expect("test terminal should initialize");
+        terminal
+            .draw(|frame| super::draw(frame, &app))
+            .expect("purchase table should render");
+        let rendered = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(ratatui::buffer::Cell::symbol)
+            .collect::<String>();
+        assert!(rendered.contains("Substituto"), "{rendered}");
+        assert!(rendered.contains("T-LED-006"), "{rendered}");
     }
 
     #[test]
@@ -7084,6 +7583,45 @@ mod tests {
             app.wizard.as_ref().and_then(|wizard| wizard.kind),
             Some(WizardKind::UpdatePurchaseLine)
         );
+    }
+
+    #[test]
+    fn bom_detail_selects_line_for_substitute_wizard() {
+        let mut app = App::new(PathBuf::from("."), Language::English);
+        app.screen = Screen::Boards;
+        app.detail = Some(
+            "board=controller\nrevision=A\n\nbom lines\n\
+bom_line=42\tR1\tLM7805\tCMP-0001\t-\tRegulator\t1\tfalse\t0"
+                .to_owned(),
+        );
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE));
+
+        assert!(app.detail.is_none());
+        let wizard = app.wizard.as_ref().expect("substitute wizard should open");
+        assert_eq!(wizard.kind, Some(WizardKind::AddSubstitute));
+        assert_eq!(wizard.values.first(), Some(&"42".to_owned()));
+        assert_eq!(wizard.step, 1);
+        assert!(
+            super::wizard_display(wizard, Language::English, Screen::Boards)
+                .contains("Substitute part")
+        );
+        assert!(
+            !super::wizard_display(wizard, Language::English, Screen::Boards)
+                .contains("BOM line ID")
+        );
+    }
+
+    #[test]
+    fn bom_detail_rows_include_company_part_number() {
+        let rows = super::bom_detail_rows(
+            "board=controller\nrevision=A\n\nbom lines\n\
+bom_line=42\tR1\tLM7805\tCMP-0001\t-\tRegulator\t1\tfalse\t0",
+        );
+
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].line_id, "42");
+        assert_eq!(rows[0].company_part, "CMP-0001");
     }
 
     #[test]
@@ -7436,6 +7974,35 @@ mod tests {
             .collect::<Vec<_>>()
         );
         assert_eq!(
+            super::wizard_tokens(
+                super::WizardKind::PurchaseReceive,
+                &[
+                    String::new(),
+                    "PART-1".to_owned(),
+                    "2".to_owned(),
+                    "Drawer".to_owned(),
+                    "LOT-1".to_owned(),
+                    "0.25".to_owned(),
+                ],
+            ),
+            vec![
+                "stock-in",
+                "--part",
+                "PART-1",
+                "--quantity",
+                "2",
+                "--location",
+                "Drawer",
+                "--lot",
+                "LOT-1",
+                "--unit-cost",
+                "0.25",
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect::<Vec<_>>()
+        );
+        assert_eq!(
             super::wizard_tokens(super::WizardKind::Export, &["data.json".to_owned()]),
             vec!["export", "--format", "json", "--output", "data.json"]
                 .into_iter()
@@ -7717,13 +8284,32 @@ mod tests {
         app.handle_key(KeyEvent::new(KeyCode::Char('I'), KeyModifiers::NONE));
         let wizard = app.wizard.as_ref().expect("CSV BOM form should open");
         assert_eq!(wizard.kind, Some(super::WizardKind::ImportBom));
-        assert_eq!(wizard.values[0], "controller");
+        assert_eq!(wizard.values.len(), 2);
+        assert_eq!(wizard.values[0], "");
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         app.handle_key(KeyEvent::new(KeyCode::Char('V'), KeyModifiers::NONE));
         assert!(
             app.detail
                 .as_deref()
                 .is_some_and(|detail| detail.contains("board=controller"))
+        );
+        std::fs::remove_dir_all(data_dir).expect("temporary data should be removed");
+    }
+
+    #[test]
+    fn view_opens_board_without_revision() {
+        let data_dir =
+            std::env::temp_dir().join(format!("partnest-tui-board-view-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data_dir);
+        let mut app = App::new(data_dir.clone(), Language::English);
+        app.execute_command("init");
+        app.execute_command("board create --name orphan --description Main");
+        app.handle_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE));
+        assert!(
+            app.detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains("board=orphan"))
         );
         std::fs::remove_dir_all(data_dir).expect("temporary data should be removed");
     }
@@ -7748,6 +8334,42 @@ mod tests {
             app.detail
                 .as_deref()
                 .is_some_and(|detail| detail.contains("receipt") || detail.contains("issue"))
+        );
+        std::fs::remove_dir_all(data_dir).expect("temporary data should be removed");
+    }
+
+    #[test]
+    fn viewing_purchase_detail_component_opens_component_details() {
+        let data_dir = std::env::temp_dir().join(format!(
+            "partnest-tui-purchase-component-view-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&data_dir);
+        let mut app = App::new(data_dir.clone(), Language::English);
+        app.execute_command("init");
+        app.execute_command(
+            "add-part --part-number PART-1 --company-part-number CMP-1 \
+             --manufacturer TI --manufacturer-part-number LM7805 --description Regulator",
+        );
+        app.execute_command("bom purchase-manual --part PART-1 --quantity 2");
+        app.screen = Screen::Movement;
+        app.detail = Some(
+            "list=1\nstate=waiting\n\nline=1\ncomponent=PART-1\ncompany_part=CMP-1\nsubstitute=-\nrequired=2\navailable=0\nmissing=2\nreceived=0\nreason=manual"
+                .to_owned(),
+        );
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('V'), KeyModifiers::NONE));
+
+        assert!(
+            app.detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains("part_number=PART-1"))
+        );
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(
+            app.detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains("list=1"))
         );
         std::fs::remove_dir_all(data_dir).expect("temporary data should be removed");
     }

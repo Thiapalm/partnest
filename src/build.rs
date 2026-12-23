@@ -221,6 +221,103 @@ pub(crate) fn cancel(connection: &Connection, order_id: i64) -> Result<String> {
     Ok(format!("Cancelled build order {order_id}"))
 }
 
+pub(crate) fn delete(connection: &Connection, order_id: i64) -> Result<String> {
+    let transaction = connection
+        .unchecked_transaction()
+        .map_err(operation_error)?;
+    let (status, consumed): (String, f64) = transaction
+        .query_row(
+            "SELECT status, quantity_consumed
+             FROM build_orders
+             WHERE id = ?1",
+            params![order_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(operation_error)?
+        .ok_or_else(|| AppError::Operation(format!("build order {order_id} not found")))?;
+    if status == "completed" || status == "in_progress" || consumed > f64::EPSILON {
+        return Err(AppError::Operation(
+            "executed build orders cannot be deleted".to_owned(),
+        ));
+    }
+
+    let purchase_list: Option<(i64, String)> = transaction
+        .query_row(
+            "SELECT id, status
+             FROM purchase_lists
+             WHERE build_order_id = ?1
+             LIMIT 1",
+            params![order_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(operation_error)?;
+    if let Some((list_id, list_status)) = purchase_list {
+        if list_status != "waiting" {
+            return Err(AppError::Operation(
+                "a build with an executed purchase order cannot be deleted".to_owned(),
+            ));
+        }
+        transaction
+            .execute("DELETE FROM purchase_lists WHERE id = ?1", params![list_id])
+            .map_err(operation_error)?;
+    }
+
+    let mut statement = transaction
+        .prepare(
+            "SELECT id, part_id, location_id, quantity_reserved,
+                    quantity_consumed, quantity_released
+             FROM build_reservations
+             WHERE build_order_id = ?1",
+        )
+        .map_err(operation_error)?;
+    let reservations = statement
+        .query_map(params![order_id], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, f64>(3)?,
+                row.get::<_, f64>(4)?,
+                row.get::<_, f64>(5)?,
+            ))
+        })
+        .map_err(operation_error)?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(operation_error)?;
+    drop(statement);
+    for (reservation_id, part_id, location_id, reserved, consumed, released) in reservations {
+        let remaining = reserved - consumed - released;
+        if remaining <= f64::EPSILON {
+            continue;
+        }
+        transaction
+            .execute(
+                "UPDATE stock_balances
+                 SET quantity_reserved = quantity_reserved - ?1,
+                     quantity_available = quantity_available + ?1,
+                     updated_at = CURRENT_TIMESTAMP
+                 WHERE part_id = ?2 AND location_id = ?3",
+                params![remaining, part_id, location_id],
+            )
+            .map_err(operation_error)?;
+        transaction
+            .execute(
+                "UPDATE build_reservations
+                 SET quantity_released = quantity_released + ?1
+                 WHERE id = ?2",
+                params![remaining, reservation_id],
+            )
+            .map_err(operation_error)?;
+    }
+    transaction
+        .execute("DELETE FROM build_orders WHERE id = ?1", params![order_id])
+        .map_err(operation_error)?;
+    transaction.commit().map_err(operation_error)?;
+    Ok(format!("Deleted build order {order_id}"))
+}
+
 pub(crate) fn apply_migration(connection: &Connection) -> Result<()> {
     connection
         .execute_batch(
@@ -744,7 +841,7 @@ mod tests {
 
     use super::{
         BuildConsumeInput, BuildLossInput, BuildReserveInput, apply_migration, cancel, consume,
-        create_planned_order_id, loss, plan, prepare, report, reserve, update_status,
+        create_planned_order_id, delete, loss, plan, prepare, report, reserve, update_status,
     };
     use crate::{
         bom::{
@@ -891,6 +988,76 @@ mod tests {
             .expect("planned order and purchase list should be linked");
         assert_eq!(status, "planned");
         assert_eq!(build_order_id, Some(1));
+    }
+
+    #[test]
+    fn deletes_unexecuted_build_and_waiting_purchase_list() {
+        let connection = connection();
+        prepare(&connection, "controller", "A", 10.0).expect("planned order should be created");
+
+        delete(&connection, 1).expect("unexecuted order should be deleted");
+
+        let build_count: i64 = connection
+            .query_row("SELECT COUNT(*) FROM build_orders", [], |row| row.get(0))
+            .expect("build count should be available");
+        let purchase_count: i64 = connection
+            .query_row("SELECT COUNT(*) FROM purchase_lists", [], |row| row.get(0))
+            .expect("purchase count should be available");
+        assert_eq!(build_count, 0);
+        assert_eq!(purchase_count, 0);
+    }
+
+    #[test]
+    fn deletes_reserved_build_and_releases_stock() {
+        let connection = connection();
+        reserve(
+            &connection,
+            &BuildReserveInput {
+                board: "controller".to_owned(),
+                revision: "A".to_owned(),
+                quantity: 2.0,
+            },
+        )
+        .expect("build should be reserved");
+
+        delete(&connection, 1).expect("reserved order should be deleted");
+
+        let (available, reserved): (f64, f64) = connection
+            .query_row(
+                "SELECT quantity_available, quantity_reserved FROM stock_balances",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("stock balance should be available");
+        assert_eq!(available, 3.0);
+        assert_eq!(reserved, 0.0);
+    }
+
+    #[test]
+    fn rejects_deleting_executed_build() {
+        let connection = connection();
+        reserve(
+            &connection,
+            &BuildReserveInput {
+                board: "controller".to_owned(),
+                revision: "A".to_owned(),
+                quantity: 1.0,
+            },
+        )
+        .expect("build should be reserved");
+        consume(
+            &connection,
+            &BuildConsumeInput {
+                order_id: 1,
+                quantity: 1.0,
+                output_part: None,
+                output_location: None,
+            },
+        )
+        .expect("build should be consumed");
+
+        let error = delete(&connection, 1).expect_err("executed order must be retained");
+        assert!(error.to_string().contains("executed"));
     }
 
     #[test]

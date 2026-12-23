@@ -122,11 +122,16 @@ Importe BOMs do KiCad e consulte disponibilidade:
 
 ```bash
 cargo run -- --data-dir ./data bom import \
-  --board nanolink --revision A --file ./nanolink.csv
+  --revision A --file ./nanolink-bom.csv
 
 cargo run -- --data-dir ./data bom check \
   --board nanolink --revision A
 ```
+
+A importação é direta: a revisão é informada pelo usuário e o nome da placa
+é inferido do nome do arquivo (`nanolink-bom.csv` gera `nanolink`). Se a placa
+ainda não existir, ela é criada automaticamente. Uma nova revisão mantém as
+revisões anteriores; uma revisão já usada não pode ser alterada.
 
 O fluxo de montagens permite planejar, reservar, consumir estoque, registrar
 perdas e cancelar ordens. Quando houver falta de componentes, o PartNest pode

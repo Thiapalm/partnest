@@ -84,6 +84,7 @@ COMMANDS:
     serve            Start the local web interface
     tui              Start the terminal interface
     board create      Create a board
+    board delete      Delete a board and eligible related builds
     bom import        Import a KiCad BOM
     bom import-xml    Import a KiCad XML BOM
     bom check         Check BOM availability
@@ -102,6 +103,7 @@ COMMANDS:
     build consume     Consume stock for a build
     build loss        Register assembly loss
     build cancel      Cancel a build and release reservations
+    build delete      Delete an unexecuted build
     export            Export data as JSON or a component/stock table as CSV
     backup            Create a database backup
     restore           Restore a database backup
@@ -145,6 +147,7 @@ COMANDOS:
     serve            Inicia a interface web local
     tui              Inicia a interface de terminal
     board create      Cria uma placa
+    board delete      Apaga uma placa e montagens relacionadas elegíveis
     bom import        Importa uma BOM do KiCad
     bom import-xml    Importa uma BOM XML do KiCad
     bom check         Verifica a disponibilidade da BOM
@@ -163,6 +166,7 @@ COMANDOS:
     build consume     Consome estoque de uma montagem
     build loss        Registra perda durante a montagem
     build cancel      Cancela montagem e libera reservas
+    build delete      Apaga uma montagem não executada
     export            Exporta dados em JSON ou uma tabela de componentes/estoque em CSV
     backup            Cria um backup do banco
     restore           Restaura um backup do banco
@@ -268,6 +272,10 @@ enum Command {
     },
     Tui,
     CreateBoard(bom::BoardInput),
+    DeleteBoard {
+        name: String,
+        revision: String,
+    },
     ImportBom(bom::BomImportInput),
     ImportBomXml(bom::BomXmlImportInput),
     CheckBom {
@@ -315,6 +323,9 @@ enum Command {
     BuildConsume(build::BuildConsumeInput),
     BuildLoss(build::BuildLossInput),
     BuildCancel {
+        order_id: i64,
+    },
+    BuildDelete {
         order_id: i64,
     },
     Export {
@@ -1223,9 +1234,36 @@ fn parse_serve_options(arguments: &[String]) -> Result<(String, u16)> {
 }
 
 fn parse_board_command(arguments: &[String]) -> Result<(Command, usize)> {
-    if arguments.first().map(String::as_str) != Some("create") {
+    let subcommand = arguments.first().map(String::as_str).ok_or_else(|| {
+        AppError::InvalidArguments("error: board requires a subcommand".to_owned())
+    })?;
+    if !matches!(subcommand, "create" | "delete") {
         return Err(AppError::InvalidArguments(
-            "error: board supports only 'create'".to_owned(),
+            "error: board supports only 'create' and 'delete'".to_owned(),
+        ));
+    }
+    if subcommand == "delete" {
+        let mut name = None;
+        let mut revision = None;
+        parse_pairs(&arguments[1..], |option, value| match option {
+            "--name" | "--board" => {
+                name = Some(value);
+                Ok(())
+            }
+            "--revision" => {
+                revision = Some(value);
+                Ok(())
+            }
+            _ => Err(AppError::InvalidArguments(format!(
+                "error: unexpected board delete option '{option}'"
+            ))),
+        })?;
+        return Ok((
+            Command::DeleteBoard {
+                name: required_value(name, "--name")?,
+                revision: required_value(revision, "--revision")?,
+            },
+            arguments.len(),
         ));
     }
     let mut name = None;
@@ -1282,7 +1320,7 @@ fn parse_bom_command(arguments: &[String]) -> Result<(Command, usize)> {
             })?;
             Ok((
                 Command::ImportBom(bom::BomImportInput {
-                    board: required_value(board, "--board")?,
+                    board: board.unwrap_or_default(),
                     revision: required_value(revision, "--revision")?,
                     file: required_value(file, "--file")?,
                 }),
@@ -1312,7 +1350,7 @@ fn parse_bom_command(arguments: &[String]) -> Result<(Command, usize)> {
             })?;
             Ok((
                 Command::ImportBomXml(bom::BomXmlImportInput {
-                    board: required_value(board, "--board")?,
+                    board: board.unwrap_or_default(),
                     revision: required_value(revision, "--revision")?,
                     file: required_value(file, "--file")?,
                 }),
@@ -1594,6 +1632,9 @@ fn parse_build_command(arguments: &[String]) -> Result<(Command, usize)> {
         "cancel" => Command::BuildCancel {
             order_id: required_value(order_id, "--order")?,
         },
+        "delete" => Command::BuildDelete {
+            order_id: required_value(order_id, "--order")?,
+        },
         _ => {
             return Err(AppError::InvalidArguments(format!(
                 "error: unsupported build subcommand '{subcommand}'"
@@ -1805,6 +1846,7 @@ fn run_data_command(options: &Options, command: Command) -> Result<String> {
         }
         Command::StockReconcile => inventory::reconcile(&connection),
         Command::CreateBoard(input) => bom::create_board(&connection, &input),
+        Command::DeleteBoard { name, revision } => bom::delete_board(&connection, &name, &revision),
         Command::ImportBom(input) => bom::import_bom(&connection, &input),
         Command::ImportBomXml(input) => bom::import_bom_xml(&connection, &input),
         Command::CheckBom { board, revision } => bom::check_bom(&connection, &board, &revision),
@@ -1837,6 +1879,7 @@ fn run_data_command(options: &Options, command: Command) -> Result<String> {
         Command::BuildConsume(input) => build::consume(&connection, &input),
         Command::BuildLoss(input) => build::loss(&connection, &input),
         Command::BuildCancel { order_id } => build::cancel(&connection, order_id),
+        Command::BuildDelete { order_id } => build::delete(&connection, order_id),
         _ => Err(AppError::InvalidArguments(
             "unsupported catalog command".to_owned(),
         )),
