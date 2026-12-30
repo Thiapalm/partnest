@@ -1162,6 +1162,7 @@ impl App {
             )));
         }
         let connection = open_database(&path)?;
+        crate::apply_migrations(&connection)?;
         crate::transfer::ensure_daily_backup(&self.data_dir)?;
         self.parts = catalog::list_parts(&connection)?;
         self.stock = inventory::stock(&connection, None)?;
@@ -11075,6 +11076,66 @@ bom_line=42\tR1\tLM7805\tCMP-0001\t-\tRegulator\t1\tfalse\t0",
         let rows = super::bom_detail_rows(app.detail.as_deref().expect("BOM detail"));
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].reference, "R1");
+        std::fs::remove_dir_all(data_dir).expect("temporary data should be removed");
+    }
+
+    #[test]
+    fn refresh_applies_pending_migrations_before_loading_movements() {
+        let data_dir =
+            std::env::temp_dir().join(format!("partnest-tui-migration-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data_dir);
+        let mut app = App::new(data_dir.clone(), Language::English);
+        app.execute_command("init");
+        {
+            let connection = crate::open_database(&crate::database_path(&data_dir))
+                .expect("database should open");
+            connection
+                .execute_batch(
+                    "DROP INDEX idx_stock_movements_reversal_of;
+                     ALTER TABLE stock_movements RENAME TO stock_movements_current;
+                     CREATE TABLE stock_movements (
+                         id INTEGER PRIMARY KEY,
+                         part_id INTEGER NOT NULL REFERENCES parts(id),
+                         source_location_id INTEGER REFERENCES locations(id),
+                         destination_location_id INTEGER REFERENCES locations(id),
+                         quantity REAL NOT NULL CHECK (quantity > 0),
+                         movement_type TEXT NOT NULL,
+                         reason TEXT,
+                         source TEXT,
+                         unit_cost REAL CHECK (unit_cost IS NULL OR unit_cost >= 0),
+                         created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                     );
+                     DROP TABLE stock_movements_current;
+                     DELETE FROM _partnest_migrations WHERE version = 13;",
+                )
+                .expect("older schema fixture should be created");
+        }
+        app.refresh()
+            .expect("TUI refresh should migrate before loading movements");
+        assert_eq!(app.purchase_lists, "No movements found");
+        let connection =
+            crate::open_database(&crate::database_path(&data_dir)).expect("database should open");
+        let has_reversal_of: bool = connection
+            .query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM pragma_table_info('stock_movements')
+                    WHERE name = 'reversal_of'
+                )",
+                [],
+                |row| row.get(0),
+            )
+            .expect("column should be checked");
+        assert!(has_reversal_of);
+        let applied: bool = connection
+            .query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM _partnest_migrations WHERE version = 13
+                )",
+                [],
+                |row| row.get(0),
+            )
+            .expect("migration should be checked");
+        assert!(applied);
         std::fs::remove_dir_all(data_dir).expect("temporary data should be removed");
     }
 }

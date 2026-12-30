@@ -91,7 +91,8 @@ lista de pontos de atenção e lacunas observados.
     `LANG`.
   - `daemon` e `serve` inicializam o banco, se necessário, antes de subir o
     servidor.
-  - A TUI executa comandos da paleta `:` com o mesmo banco e idioma.
+  - A TUI executa comandos da paleta `:` com o mesmo banco e idioma e aplica
+    migrações pendentes ao carregar/atualizar os dados.
 - **Resultado esperado:** TUI ou Web disponível no idioma escolhido, usando o
   diretório de dados selecionado; `/health` responde `ok`.
 - **Interfaces:** CLI (`tui`, `daemon`, `serve`), TUI, Web, API (`/health`).
@@ -1517,7 +1518,7 @@ importação/exportação CSV e JSON, busca, listagens e detalhes.
 
 ### 9.4 Cobertura de testes existente
 
-A suíte atual possui 169 testes automatizados cobrindo regras de catálogo,
+A suíte atual possui 170 testes automatizados cobrindo regras de catálogo,
 estoque, BOM, compras, montagens, exportação/backup/restauração, TUI e rotas
 Web/API. Entre eles estão testes do registro de ações/atalhos da TUI, menu `a`
 e ajuda, lista vinculada em Montagens, confirmação de exclusão, metadados de
@@ -1529,7 +1530,8 @@ conclusão parcial/manual e rejeição de reservas ausentes ou saldo insuficient
 status manual de compras independente de recebimentos/edições, estorno de
 movimentações com lançamento compensatório preservando o original (incluindo
 transferências, bloqueio de estorno duplicado/compensação, migração de esquema
-e par exibido em TUI/Web/API), backup diário único por dia e listagem/seleção
+(inclusive aplicada automaticamente ao atualizar a TUI) e par exibido em
+TUI/Web/API), backup diário único por dia e listagem/seleção
 de backups na TUI, backup automático do `restore`, saída de placa montada via
 `build consume` na
 CLI, fluxos TUI de manutenção e testes de integração Web/API que sobem o

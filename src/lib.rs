@@ -2507,7 +2507,7 @@ fn open_database(path: &Path) -> Result<Connection> {
 }
 
 #[allow(clippy::too_many_lines)]
-fn apply_migrations(connection: &Connection) -> Result<()> {
+pub(crate) fn apply_migrations(connection: &Connection) -> Result<()> {
     connection
         .execute_batch(
             "
