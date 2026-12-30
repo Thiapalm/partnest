@@ -19,6 +19,16 @@ pub(crate) struct BoardInput {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BoardUpdateInput {
+    pub(crate) board: String,
+    pub(crate) revision: Option<String>,
+    pub(crate) name: String,
+    pub(crate) description: Option<String>,
+    pub(crate) revision_name: Option<String>,
+    pub(crate) source_file: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SubstituteInput {
     pub(crate) bom_line_id: i64,
     pub(crate) substitute_identifier: String,
@@ -37,6 +47,16 @@ pub(crate) struct BomXmlImportInput {
     pub(crate) board: String,
     pub(crate) revision: String,
     pub(crate) file: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct BomLineUpdateInput {
+    pub(crate) line_id: i64,
+    pub(crate) identifier: Option<String>,
+    pub(crate) description: Option<String>,
+    pub(crate) quantity: Option<f64>,
+    pub(crate) dnp: Option<bool>,
+    pub(crate) expected_loss: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,6 +97,239 @@ pub(crate) fn add_substitute(connection: &Connection, input: &SubstituteInput) -
     Ok(format!(
         "Added substitute {} to BOM line {}",
         input.substitute_identifier, input.bom_line_id
+    ))
+}
+
+pub(crate) fn update_bom_line(
+    connection: &Connection,
+    input: &BomLineUpdateInput,
+) -> Result<String> {
+    if input.identifier.is_none()
+        && input.description.is_none()
+        && input.quantity.is_none()
+        && input.dnp.is_none()
+        && input.expected_loss.is_none()
+    {
+        return Err(AppError::InvalidArguments(
+            "bom line-update requires at least one field to change".to_owned(),
+        ));
+    }
+    if let Some(quantity) = input.quantity {
+        inventory::validate_quantity(quantity)?;
+    }
+    if let Some(expected_loss) = input.expected_loss
+        && (!expected_loss.is_finite() || expected_loss < 0.0)
+    {
+        return Err(AppError::Operation(
+            "expected loss must be a finite number greater than or equal to zero".to_owned(),
+        ));
+    }
+    let transaction = connection
+        .unchecked_transaction()
+        .map_err(operation_error)?;
+    let current = transaction
+        .query_row(
+            "SELECT revision_id, identifier, description, part_id, quantity,
+                    dnp, expected_loss
+             FROM bom_lines
+             WHERE id = ?1",
+            params![input.line_id],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, Option<i64>>(3)?,
+                    row.get::<_, f64>(4)?,
+                    row.get::<_, bool>(5)?,
+                    row.get::<_, f64>(6)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(operation_error)?
+        .ok_or_else(|| AppError::Operation(format!("BOM line not found: {}", input.line_id)))?;
+    let (
+        revision_id,
+        current_identifier,
+        current_description,
+        current_part_id,
+        current_quantity,
+        current_dnp,
+        current_expected_loss,
+    ) = current;
+    ensure_revision_editable(&transaction, revision_id)?;
+    let identifier = match &input.identifier {
+        Some(identifier) => {
+            let identifier = identifier.trim().to_owned();
+            if identifier.is_empty() {
+                return Err(AppError::InvalidArguments(
+                    "bom line identifier cannot be empty".to_owned(),
+                ));
+            }
+            identifier
+        }
+        None => current_identifier,
+    };
+    let part_id = if input.identifier.is_some() {
+        catalog::find_part_id_optional(&transaction, &identifier)?
+    } else {
+        current_part_id
+    };
+    let description = input
+        .description
+        .as_ref()
+        .map(|description| description.trim().to_owned())
+        .or(current_description);
+    let quantity = input.quantity.unwrap_or(current_quantity);
+    let dnp = input.dnp.unwrap_or(current_dnp);
+    let expected_loss = input.expected_loss.unwrap_or(current_expected_loss);
+    transaction
+        .execute(
+            "UPDATE bom_lines
+             SET identifier = ?1, description = ?2, part_id = ?3, quantity = ?4,
+                 dnp = ?5, expected_loss = ?6
+             WHERE id = ?7",
+            params![
+                identifier,
+                description,
+                part_id,
+                quantity,
+                dnp,
+                expected_loss,
+                input.line_id
+            ],
+        )
+        .map_err(operation_error)?;
+    transaction.commit().map_err(operation_error)?;
+    Ok(format!("Updated BOM line {}", input.line_id))
+}
+
+pub(crate) fn delete_bom_line(connection: &Connection, line_id: i64) -> Result<String> {
+    let transaction = connection
+        .unchecked_transaction()
+        .map_err(operation_error)?;
+    let revision_id: i64 = transaction
+        .query_row(
+            "SELECT revision_id FROM bom_lines WHERE id = ?1",
+            params![line_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(operation_error)?
+        .ok_or_else(|| AppError::Operation(format!("BOM line not found: {line_id}")))?;
+    ensure_revision_editable(&transaction, revision_id)?;
+    transaction
+        .execute(
+            "DELETE FROM bom_substitutes WHERE bom_line_id = ?1",
+            params![line_id],
+        )
+        .map_err(operation_error)?;
+    transaction
+        .execute("DELETE FROM bom_lines WHERE id = ?1", params![line_id])
+        .map_err(operation_error)?;
+    transaction.commit().map_err(operation_error)?;
+    Ok(format!("Deleted BOM line {line_id}"))
+}
+
+pub(crate) fn link_bom_line_part(
+    connection: &Connection,
+    line_id: i64,
+    part_identifier: &str,
+) -> Result<String> {
+    let transaction = connection
+        .unchecked_transaction()
+        .map_err(operation_error)?;
+    let (revision_id, identifier): (i64, String) = transaction
+        .query_row(
+            "SELECT revision_id, identifier FROM bom_lines WHERE id = ?1",
+            params![line_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(operation_error)?
+        .ok_or_else(|| AppError::Operation(format!("BOM line not found: {line_id}")))?;
+    let part_id = catalog::find_part_id(&transaction, part_identifier)?;
+    transaction
+        .execute(
+            "UPDATE bom_lines SET part_id = ?1 WHERE id = ?2",
+            params![part_id, line_id],
+        )
+        .map_err(operation_error)?;
+    transaction
+        .execute(
+            "UPDATE purchase_lines
+             SET part_id = ?1
+             WHERE part_id IS NULL
+               AND identifier = ?2
+               AND purchase_list_id IN (
+                   SELECT id FROM purchase_lists WHERE revision_id = ?3
+               )",
+            params![part_id, identifier, revision_id],
+        )
+        .map_err(operation_error)?;
+    transaction.commit().map_err(operation_error)?;
+    Ok(format!(
+        "Linked BOM line {line_id} to part {part_identifier}"
+    ))
+}
+
+pub(crate) fn link_purchase_line_part(
+    connection: &Connection,
+    list_id: i64,
+    line_id: i64,
+    part_identifier: &str,
+) -> Result<String> {
+    let transaction = connection
+        .unchecked_transaction()
+        .map_err(operation_error)?;
+    let (identifier, revision_id, linked): (String, i64, bool) = transaction
+        .query_row(
+            "SELECT pl.identifier, purse.revision_id, pl.part_id IS NOT NULL
+             FROM purchase_lines pl
+             JOIN purchase_lists purse ON purse.id = pl.purchase_list_id
+             WHERE pl.id = ?1 AND pl.purchase_list_id = ?2",
+            params![line_id, list_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+        .map_err(operation_error)?
+        .ok_or_else(|| {
+            AppError::Operation(format!(
+                "purchase line {line_id} not found in purchase list {list_id}"
+            ))
+        })?;
+    if linked {
+        return Err(AppError::Operation(format!(
+            "purchase line {line_id} is already linked to a catalog component"
+        )));
+    }
+    let part_id = catalog::find_part_id(&transaction, part_identifier)?;
+    transaction
+        .execute(
+            "UPDATE purchase_lines
+             SET part_id = ?1
+             WHERE part_id IS NULL
+               AND identifier = ?2
+               AND purchase_list_id IN (
+                   SELECT id FROM purchase_lists WHERE revision_id = ?3
+               )",
+            params![part_id, identifier, revision_id],
+        )
+        .map_err(operation_error)?;
+    transaction
+        .execute(
+            "UPDATE bom_lines
+             SET part_id = ?1
+             WHERE part_id IS NULL
+               AND identifier = ?2
+               AND revision_id = ?3",
+            params![part_id, identifier, revision_id],
+        )
+        .map_err(operation_error)?;
+    transaction.commit().map_err(operation_error)?;
+    Ok(format!(
+        "Linked purchase line {line_id} to part {part_identifier}"
     ))
 }
 
@@ -266,6 +519,140 @@ pub(crate) fn create_board(connection: &Connection, input: &BoardInput) -> Resul
         )
         .map_err(operation_error)?;
     Ok(format!("Created board {}", input.name))
+}
+
+#[allow(clippy::too_many_lines)]
+pub(crate) fn update_board(connection: &Connection, input: &BoardUpdateInput) -> Result<String> {
+    let old_board = input.board.trim();
+    let new_board = input.name.trim();
+    if new_board.is_empty() {
+        return Err(AppError::InvalidArguments(
+            "board name cannot be empty".to_owned(),
+        ));
+    }
+    if old_board == "__manual_purchasing__" {
+        return Err(AppError::Operation(
+            "the internal manual purchasing board cannot be edited".to_owned(),
+        ));
+    }
+    let transaction = connection
+        .unchecked_transaction()
+        .map_err(operation_error)?;
+    let board_id: i64 = transaction
+        .query_row(
+            "SELECT id FROM boards WHERE name = ?1",
+            params![old_board],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(operation_error)?
+        .ok_or_else(|| AppError::Operation(format!("board not found: {old_board}")))?;
+    if old_board != new_board {
+        let duplicate: bool = transaction
+            .query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM boards WHERE name = ?1 AND id <> ?2
+                 )",
+                params![new_board, board_id],
+                |row| row.get(0),
+            )
+            .map_err(operation_error)?;
+        if duplicate {
+            return Err(AppError::Operation(format!(
+                "board already exists: {new_board}"
+            )));
+        }
+        transaction
+            .execute(
+                "UPDATE boards SET name = ?1 WHERE id = ?2",
+                params![new_board, board_id],
+            )
+            .map_err(operation_error)?;
+    }
+    if let Some(description) = &input.description {
+        let description = description.trim();
+        let description = if description.is_empty() {
+            None
+        } else {
+            Some(description)
+        };
+        transaction
+            .execute(
+                "UPDATE boards SET description = ?1 WHERE id = ?2",
+                params![description, board_id],
+            )
+            .map_err(operation_error)?;
+    }
+    let old_revision = input.revision.as_deref().map_or("", str::trim);
+    let mut updated_revision = None;
+    if !old_revision.is_empty() && old_revision != "-" {
+        let revision_id: i64 = transaction
+            .query_row(
+                "SELECT id FROM board_revisions
+                 WHERE board_id = ?1 AND name = ?2",
+                params![board_id, old_revision],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(operation_error)?
+            .ok_or_else(|| {
+                AppError::Operation(format!(
+                    "board revision not found: {old_board} {old_revision}"
+                ))
+            })?;
+        let new_revision = input
+            .revision_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .unwrap_or(old_revision);
+        if new_revision != old_revision || input.source_file.is_some() {
+            ensure_revision_editable(&transaction, revision_id)?;
+        }
+        if new_revision != old_revision {
+            let duplicate: bool = transaction
+                .query_row(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM board_revisions
+                        WHERE board_id = ?1 AND name = ?2 AND id <> ?3
+                     )",
+                    params![board_id, new_revision, revision_id],
+                    |row| row.get(0),
+                )
+                .map_err(operation_error)?;
+            if duplicate {
+                return Err(AppError::Operation(format!(
+                    "board already has revision {new_revision}"
+                )));
+            }
+            transaction
+                .execute(
+                    "UPDATE board_revisions SET name = ?1 WHERE id = ?2",
+                    params![new_revision, revision_id],
+                )
+                .map_err(operation_error)?;
+        }
+        if let Some(source_file) = &input.source_file {
+            let source_file = source_file.trim();
+            let source_file = if source_file.is_empty() {
+                None
+            } else {
+                Some(source_file)
+            };
+            transaction
+                .execute(
+                    "UPDATE board_revisions SET source_file = ?1 WHERE id = ?2",
+                    params![source_file, revision_id],
+                )
+                .map_err(operation_error)?;
+        }
+        updated_revision = Some(new_revision.to_owned());
+    }
+    transaction.commit().map_err(operation_error)?;
+    Ok(updated_revision.map_or_else(
+        || format!("Updated board {new_board}"),
+        |revision| format!("Updated board {new_board} revision {revision}"),
+    ))
 }
 
 fn delete_board_without_revision(
@@ -1575,10 +1962,12 @@ mod tests {
     use rusqlite::{Connection, params};
 
     use super::{
-        BoardInput, BomImportInput, BomXmlImportInput, PurchaseReceiptInput, SubstituteInput,
-        add_substitute, apply_migration, apply_purchase_receiving_migration, check_bom,
-        create_board, create_purchase_list, delete_board, import_bom, import_bom_xml,
-        receive_purchase, report, show_purchase_list, update_purchase_line,
+        BoardInput, BoardUpdateInput, BomImportInput, BomLineUpdateInput, BomXmlImportInput,
+        PurchaseReceiptInput, SubstituteInput, add_substitute, apply_migration,
+        apply_purchase_receiving_migration, check_bom, create_board, create_purchase_list,
+        delete_board, delete_bom_line, import_bom, import_bom_xml, link_bom_line_part,
+        link_purchase_line_part, receive_purchase, report, show_purchase_list, update_board,
+        update_bom_line, update_purchase_line,
     };
     use crate::{
         build::apply_migration as apply_build_migration,
@@ -2442,5 +2831,350 @@ mod tests {
         assert!(rows[1].1.is_some());
         assert_eq!(rows[1].2, 0);
         fs::remove_file(path).expect("XML fixture should be removed");
+    }
+
+    #[test]
+    fn updates_and_deletes_editable_bom_lines() {
+        let connection = connection();
+        create_board(
+            &connection,
+            &BoardInput {
+                name: "editable".to_owned(),
+                description: None,
+            },
+        )
+        .expect("board should be created");
+        let path = fixture();
+        import_bom(
+            &connection,
+            &BomImportInput {
+                board: "editable".to_owned(),
+                revision: "A".to_owned(),
+                file: path.clone(),
+            },
+        )
+        .expect("BOM should import");
+        let line_id: i64 = connection
+            .query_row(
+                "SELECT id FROM bom_lines WHERE reference = 'U1'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("line id should exist");
+        update_bom_line(
+            &connection,
+            &BomLineUpdateInput {
+                line_id,
+                identifier: Some("LM7805".to_owned()),
+                description: Some("Updated regulator".to_owned()),
+                quantity: Some(3.0),
+                dnp: Some(true),
+                expected_loss: Some(1.0),
+            },
+        )
+        .expect("line should update");
+        let detail =
+            super::contents_detail(&connection, "editable", "A").expect("BOM contents should load");
+        assert!(detail.contains("Updated regulator"), "{detail}");
+        assert!(detail.contains("\t3\ttrue\t1"), "{detail}");
+
+        add_substitute(
+            &connection,
+            &SubstituteInput {
+                bom_line_id: line_id,
+                substitute_identifier: "LM7805".to_owned(),
+                note: None,
+            },
+        )
+        .expect("substitute should be added");
+        delete_bom_line(&connection, line_id).expect("line should delete");
+        let lines: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM bom_lines WHERE id = ?1",
+                [line_id],
+                |row| row.get(0),
+            )
+            .expect("line count should exist");
+        let substitutes: i64 = connection
+            .query_row("SELECT COUNT(*) FROM bom_substitutes", [], |row| row.get(0))
+            .expect("substitute count should exist");
+        assert_eq!((lines, substitutes), (0, 0));
+        fs::remove_file(path).expect("fixture should be removed");
+    }
+
+    #[test]
+    fn links_orphan_bom_line_and_unblocks_purchase_receiving() {
+        let connection = connection();
+        create_board(
+            &connection,
+            &BoardInput {
+                name: "orphan".to_owned(),
+                description: None,
+            },
+        )
+        .expect("board should be created");
+        let path =
+            std::env::temp_dir().join(format!("partnest-orphan-bom-{}.csv", std::process::id()));
+        fs::write(&path, "Reference,Quantity,MPN\nU1,1,UNKNOWN-IC\n")
+            .expect("fixture should be written");
+        import_bom(
+            &connection,
+            &BomImportInput {
+                board: "orphan".to_owned(),
+                revision: "A".to_owned(),
+                file: path.clone(),
+            },
+        )
+        .expect("BOM should import");
+        create_purchase_list(&connection, "orphan", "A").expect("purchase list should be created");
+        let line_id: i64 = connection
+            .query_row("SELECT id FROM bom_lines", [], |row| row.get(0))
+            .expect("BOM line should exist");
+        let error = receive_purchase(
+            &connection,
+            &PurchaseReceiptInput {
+                purchase_list_id: 1,
+                part_identifier: "UNKNOWN-IC".to_owned(),
+                quantity: 1.0,
+                location: "Drawer".to_owned(),
+                lot: None,
+                unit_cost: None,
+            },
+        )
+        .expect_err("orphan line should not receive");
+        assert!(error.to_string().contains("not linked"));
+
+        link_bom_line_part(&connection, line_id, "LM7805").expect("line should link");
+        let line_part: Option<i64> = connection
+            .query_row(
+                "SELECT part_id FROM bom_lines WHERE id = ?1",
+                [line_id],
+                |row| row.get(0),
+            )
+            .expect("BOM line part should load");
+        let purchase_part: Option<i64> = connection
+            .query_row("SELECT part_id FROM purchase_lines", [], |row| row.get(0))
+            .expect("purchase line part should load");
+        assert!(line_part.is_some());
+        assert_eq!(line_part, purchase_part);
+
+        receive_purchase(
+            &connection,
+            &PurchaseReceiptInput {
+                purchase_list_id: 1,
+                part_identifier: "UNKNOWN-IC".to_owned(),
+                quantity: 1.0,
+                location: "Drawer".to_owned(),
+                lot: None,
+                unit_cost: None,
+            },
+        )
+        .expect("linked line should receive stock");
+        let error = update_bom_line(
+            &connection,
+            &BomLineUpdateInput {
+                line_id,
+                identifier: None,
+                description: None,
+                quantity: Some(2.0),
+                dnp: None,
+                expected_loss: None,
+            },
+        )
+        .expect_err("used revision should remain immutable for edits");
+        assert!(error.to_string().contains("immutable after use"));
+        let error = delete_bom_line(&connection, line_id)
+            .expect_err("used revision should remain immutable for deletion");
+        assert!(error.to_string().contains("immutable after use"));
+        fs::remove_file(path).expect("fixture should be removed");
+    }
+
+    #[test]
+    fn links_orphan_purchase_line_and_propagates_to_bom_and_sibling_lists() {
+        let connection = connection();
+        create_board(
+            &connection,
+            &BoardInput {
+                name: "purchase-link".to_owned(),
+                description: None,
+            },
+        )
+        .expect("board should be created");
+        let path = std::env::temp_dir().join(format!(
+            "partnest-purchase-link-bom-{}.csv",
+            std::process::id()
+        ));
+        fs::write(&path, "Reference,Quantity,MPN\nU1,1,UNKNOWN-PURCHASE\n")
+            .expect("fixture should be written");
+        import_bom(
+            &connection,
+            &BomImportInput {
+                board: "purchase-link".to_owned(),
+                revision: "A".to_owned(),
+                file: path.clone(),
+            },
+        )
+        .expect("BOM should import");
+        create_purchase_list(&connection, "purchase-link", "A")
+            .expect("first purchase list should be created");
+        create_purchase_list(&connection, "purchase-link", "A")
+            .expect("second purchase list should be created");
+        let line_id: i64 = connection
+            .query_row(
+                "SELECT id FROM purchase_lines WHERE purchase_list_id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .expect("purchase line should exist");
+
+        let error = link_purchase_line_part(&connection, 999, line_id, "PART-0001")
+            .expect_err("unknown list should fail");
+        assert!(error.to_string().contains("not found in purchase list"));
+
+        link_purchase_line_part(&connection, 1, line_id, "PART-0001")
+            .expect("purchase line should link");
+        let bom_part: Option<i64> = connection
+            .query_row("SELECT part_id FROM bom_lines", [], |row| row.get(0))
+            .expect("BOM line part should load");
+        let orphan_purchase_lines: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM purchase_lines WHERE part_id IS NULL",
+                [],
+                |row| row.get(0),
+            )
+            .expect("orphan purchase line count should load");
+        assert!(bom_part.is_some());
+        assert_eq!(orphan_purchase_lines, 0);
+
+        let error = link_purchase_line_part(&connection, 1, line_id, "PART-0001")
+            .expect_err("linked line should not be linked again");
+        assert!(error.to_string().contains("already linked"));
+
+        receive_purchase(
+            &connection,
+            &PurchaseReceiptInput {
+                purchase_list_id: 1,
+                part_identifier: "UNKNOWN-PURCHASE".to_owned(),
+                quantity: 1.0,
+                location: "Drawer".to_owned(),
+                lot: None,
+                unit_cost: None,
+            },
+        )
+        .expect("linked purchase line should receive stock");
+        fs::remove_file(path).expect("fixture should be removed");
+    }
+
+    #[allow(clippy::too_many_lines)]
+    #[test]
+    fn updates_board_and_revision_metadata_with_safety_checks() {
+        let connection = connection();
+        create_board(
+            &connection,
+            &BoardInput {
+                name: "controller".to_owned(),
+                description: Some("Old description".to_owned()),
+            },
+        )
+        .expect("board should be created");
+        create_board(
+            &connection,
+            &BoardInput {
+                name: "other".to_owned(),
+                description: None,
+            },
+        )
+        .expect("second board should be created");
+        let message = update_board(
+            &connection,
+            &BoardUpdateInput {
+                board: "controller".to_owned(),
+                revision: None,
+                name: "main".to_owned(),
+                description: Some("Updated description".to_owned()),
+                revision_name: None,
+                source_file: None,
+            },
+        )
+        .expect("board should update");
+        assert_eq!(message, "Updated board main");
+        let (description,): (Option<String>,) = connection
+            .query_row(
+                "SELECT description FROM boards WHERE name = 'main'",
+                [],
+                |row| Ok((row.get(0)?,)),
+            )
+            .expect("updated board should exist");
+        assert_eq!(description.as_deref(), Some("Updated description"));
+
+        let duplicate = update_board(
+            &connection,
+            &BoardUpdateInput {
+                board: "main".to_owned(),
+                revision: None,
+                name: "other".to_owned(),
+                description: None,
+                revision_name: None,
+                source_file: None,
+            },
+        )
+        .expect_err("duplicate board name should be rejected");
+        assert!(
+            duplicate
+                .to_string()
+                .contains("board already exists: other")
+        );
+
+        let path = fixture();
+        import_bom(
+            &connection,
+            &BomImportInput {
+                board: "main".to_owned(),
+                revision: "A".to_owned(),
+                file: path.clone(),
+            },
+        )
+        .expect("BOM should import");
+        let message = update_board(
+            &connection,
+            &BoardUpdateInput {
+                board: "main".to_owned(),
+                revision: Some("A".to_owned()),
+                name: "main".to_owned(),
+                description: None,
+                revision_name: Some("B".to_owned()),
+                source_file: Some("/tmp/main.kicad_sch".to_owned()),
+            },
+        )
+        .expect("revision should update");
+        assert_eq!(message, "Updated board main revision B");
+        let (revision, source_file): (String, Option<String>) = connection
+            .query_row(
+                "SELECT br.name, br.source_file
+                 FROM board_revisions br
+                 JOIN boards b ON b.id = br.board_id
+                 WHERE b.name = 'main'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("updated revision should exist");
+        assert_eq!(revision, "B");
+        assert_eq!(source_file.as_deref(), Some("/tmp/main.kicad_sch"));
+
+        create_purchase_list(&connection, "main", "B").expect("purchase list should be created");
+        let immutable = update_board(
+            &connection,
+            &BoardUpdateInput {
+                board: "main".to_owned(),
+                revision: Some("B".to_owned()),
+                name: "main".to_owned(),
+                description: None,
+                revision_name: None,
+                source_file: Some("/tmp/other.kicad_sch".to_owned()),
+            },
+        )
+        .expect_err("used revision metadata should be immutable");
+        assert!(immutable.to_string().contains("immutable after use"));
+        fs::remove_file(path).expect("fixture should be removed");
     }
 }

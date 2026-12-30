@@ -35,6 +35,8 @@ struct Requirement {
     expected_loss: f64,
 }
 
+const RESERVATION_TOLERANCE: f64 = 1e-9;
+
 #[allow(clippy::too_many_lines)]
 pub(crate) fn update_status(
     connection: &Connection,
@@ -82,59 +84,40 @@ pub(crate) fn update_status(
     let transaction = connection
         .unchecked_transaction()
         .map_err(operation_error)?;
-    let current_status: String = transaction
+    let (current_status, revision_id, planned, consumed): (String, i64, f64, f64) = transaction
         .query_row(
-            "SELECT status FROM build_orders WHERE id = ?1",
+            "SELECT status, revision_id, quantity_planned, quantity_consumed
+             FROM build_orders WHERE id = ?1",
             params![order_id],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .optional()
         .map_err(operation_error)?
         .ok_or_else(|| AppError::Operation(format!("build order {order_id} not found")))?;
-    let planned: f64 = transaction
-        .query_row(
-            "SELECT quantity_planned FROM build_orders WHERE id = ?1",
-            params![order_id],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(operation_error)?
-        .ok_or_else(|| AppError::Operation(format!("build order {order_id} not found")))?;
+    if current_status == status {
+        return Ok(format!("Updated build order {order_id} status to {status}"));
+    }
+    let allowed = matches!(
+        (current_status.as_str(), status),
+        ("planned", "reserved")
+            | ("reserved", "in_progress" | "completed")
+            | ("in_progress", "completed")
+    );
+    if !allowed {
+        return Err(AppError::Operation(format!(
+            "build order {order_id} cannot change status from {current_status} to {status}"
+        )));
+    }
+    if status == "reserved" {
+        reserve_requirements(&transaction, order_id, revision_id, planned)?;
+    } else if status == "completed" {
+        complete_order(&transaction, order_id, revision_id, planned, consumed)?;
+    }
     let consumed = if status == "completed" {
         planned
     } else {
-        let current: f64 = transaction
-            .query_row(
-                "SELECT quantity_consumed FROM build_orders WHERE id = ?1",
-                params![order_id],
-                |row| row.get(0),
-            )
-            .map_err(operation_error)?;
-        current
+        consumed
     };
-    if status == "completed" && current_status != "completed" {
-        let mut statement = transaction
-            .prepare(
-                "SELECT part_id, SUM(quantity_reserved - quantity_consumed - quantity_released)
-                 FROM build_reservations
-                 WHERE build_order_id = ?1
-                 GROUP BY part_id",
-            )
-            .map_err(operation_error)?;
-        let pending = statement
-            .query_map(params![order_id], |row| {
-                Ok((row.get::<_, i64>(0)?, row.get::<_, f64>(1)?))
-            })
-            .map_err(operation_error)?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(operation_error)?;
-        drop(statement);
-        for (part_id, quantity) in pending {
-            if quantity > f64::EPSILON {
-                consume_reserved(&transaction, order_id, part_id, quantity)?;
-            }
-        }
-    }
     transaction
         .execute(
             "UPDATE build_orders SET status = ?1, quantity_consumed = ?2 WHERE id = ?3",
@@ -145,24 +128,88 @@ pub(crate) fn update_status(
     Ok(format!("Updated build order {order_id} status to {status}"))
 }
 
+fn complete_order(
+    connection: &Connection,
+    order_id: i64,
+    revision_id: i64,
+    planned: f64,
+    consumed: f64,
+) -> Result<()> {
+    let remaining_units = (planned - consumed).max(0.0);
+    let expected = requirements(connection, revision_id)?
+        .into_iter()
+        .filter_map(|requirement| {
+            let needed = (requirement.installed + requirement.expected_loss) * remaining_units;
+            (needed > f64::EPSILON).then_some((requirement.part_id, needed))
+        })
+        .collect::<Vec<_>>();
+    let mut statement = connection
+        .prepare(
+            "SELECT part_id, SUM(quantity_reserved - quantity_consumed - quantity_released)
+             FROM build_reservations
+             WHERE build_order_id = ?1
+             GROUP BY part_id
+             HAVING SUM(quantity_reserved - quantity_consumed - quantity_released) > ?2",
+        )
+        .map_err(operation_error)?;
+    let pending = statement
+        .query_map(params![order_id, f64::EPSILON], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, f64>(1)?))
+        })
+        .map_err(operation_error)?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(operation_error)?;
+    drop(statement);
+    let reservations_match = pending.len() == expected.len()
+        && expected.iter().all(|(part_id, needed)| {
+            pending.iter().any(|(pending_part, pending_quantity)| {
+                pending_part == part_id
+                    && (pending_quantity - needed).abs() <= RESERVATION_TOLERANCE
+            })
+        });
+    if !reservations_match {
+        return Err(AppError::Operation(format!(
+            "build order {order_id} reservations do not cover the remaining planned quantity"
+        )));
+    }
+    for (part_id, quantity) in expected {
+        consume_reserved(connection, order_id, part_id, quantity)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn cancel(connection: &Connection, order_id: i64) -> Result<String> {
     let transaction = connection
         .unchecked_transaction()
         .map_err(operation_error)?;
     let status: String = transaction
         .query_row(
-            "SELECT status FROM build_orders
-             WHERE id = ?1 AND status IN ('reserved', 'in_progress')",
+            "SELECT status FROM build_orders WHERE id = ?1",
             params![order_id],
             |row| row.get(0),
         )
         .optional()
         .map_err(operation_error)?
-        .ok_or_else(|| AppError::Operation("build order cannot be cancelled".to_owned()))?;
+        .ok_or_else(|| AppError::Operation(format!("build order {order_id} not found")))?;
     if status == "completed" {
         return Err(AppError::Operation(
             "completed build orders cannot be cancelled".to_owned(),
         ));
+    }
+    if status == "cancelled" {
+        return Err(AppError::Operation(
+            "build order cannot be cancelled".to_owned(),
+        ));
+    }
+    if status == "planned" {
+        transaction
+            .execute(
+                "UPDATE build_orders SET status = 'cancelled' WHERE id = ?1",
+                params![order_id],
+            )
+            .map_err(operation_error)?;
+        transaction.commit().map_err(operation_error)?;
+        return Ok(format!("Cancelled build order {order_id}"));
     }
 
     let mut statement = transaction
@@ -547,10 +594,29 @@ fn reserve_with_id(connection: &Connection, input: &BuildReserveInput) -> Result
         .unchecked_transaction()
         .map_err(operation_error)?;
     let revision_id = find_revision_id(&transaction, &input.board, &input.revision)?;
-    let requirements = requirements(&transaction, revision_id)?;
+    let order_id = transaction
+        .query_row(
+            "INSERT INTO build_orders (revision_id, quantity_planned, status)
+             VALUES (?1, ?2, 'reserved') RETURNING id",
+            params![revision_id, input.quantity],
+            |row| row.get::<_, i64>(0),
+        )
+        .map_err(operation_error)?;
+    reserve_requirements(&transaction, order_id, revision_id, input.quantity)?;
+    transaction.commit().map_err(operation_error)?;
+    Ok(order_id)
+}
+
+fn reserve_requirements(
+    connection: &Connection,
+    order_id: i64,
+    revision_id: i64,
+    quantity: f64,
+) -> Result<()> {
+    let requirements = requirements(connection, revision_id)?;
     for requirement in &requirements {
-        let needed = (requirement.installed + requirement.expected_loss) * input.quantity;
-        let available: f64 = transaction
+        let needed = (requirement.installed + requirement.expected_loss) * quantity;
+        let available: f64 = connection
             .query_row(
                 "SELECT COALESCE(SUM(quantity_available), 0)
                  FROM stock_balances WHERE part_id = ?1",
@@ -565,17 +631,9 @@ fn reserve_with_id(connection: &Connection, input: &BuildReserveInput) -> Result
             )));
         }
     }
-    let order_id = transaction
-        .query_row(
-            "INSERT INTO build_orders (revision_id, quantity_planned, status)
-             VALUES (?1, ?2, 'reserved') RETURNING id",
-            params![revision_id, input.quantity],
-            |row| row.get::<_, i64>(0),
-        )
-        .map_err(operation_error)?;
     for requirement in requirements {
-        let mut remaining = (requirement.installed + requirement.expected_loss) * input.quantity;
-        let mut statement = transaction
+        let mut remaining = (requirement.installed + requirement.expected_loss) * quantity;
+        let mut statement = connection
             .prepare(
                 "SELECT part_id, location_id, quantity_available
                  FROM stock_balances
@@ -599,7 +657,7 @@ fn reserve_with_id(connection: &Connection, input: &BuildReserveInput) -> Result
                 break;
             }
             let reserved = remaining.min(available);
-            transaction
+            connection
                 .execute(
                     "UPDATE stock_balances
                      SET quantity_reserved = quantity_reserved + ?1,
@@ -609,7 +667,7 @@ fn reserve_with_id(connection: &Connection, input: &BuildReserveInput) -> Result
                     params![reserved, part_id, location_id],
                 )
                 .map_err(operation_error)?;
-            transaction
+            connection
                 .execute(
                     "INSERT INTO build_reservations
                         (build_order_id, part_id, location_id, quantity_reserved)
@@ -620,8 +678,7 @@ fn reserve_with_id(connection: &Connection, input: &BuildReserveInput) -> Result
             remaining -= reserved;
         }
     }
-    transaction.commit().map_err(operation_error)?;
-    Ok(order_id)
+    Ok(())
 }
 
 pub(crate) fn consume(connection: &Connection, input: &BuildConsumeInput) -> Result<String> {
@@ -777,6 +834,22 @@ fn consume_reserved(
         let used = quantity.min(remaining);
         if used <= f64::EPSILON {
             continue;
+        }
+        let (on_hand, balance_reserved): (f64, f64) = connection
+            .query_row(
+                "SELECT quantity_on_hand, quantity_reserved
+                 FROM stock_balances
+                 WHERE part_id = ?1 AND location_id = ?2",
+                params![part_id, location_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(operation_error)?
+            .ok_or_else(|| AppError::Operation("reserved stock balance not found".to_owned()))?;
+        if on_hand + f64::EPSILON < used || balance_reserved + f64::EPSILON < used {
+            return Err(AppError::Operation(
+                "insufficient reserved stock to consume".to_owned(),
+            ));
         }
         let unit_cost = inventory::consume_lots(connection, part_id, location_id, used)?;
         connection
@@ -1224,6 +1297,67 @@ mod tests {
     }
 
     #[test]
+    fn completes_partially_consumed_order_via_status() {
+        let connection = connection();
+        reserve(
+            &connection,
+            &BuildReserveInput {
+                board: "controller".to_owned(),
+                revision: "A".to_owned(),
+                quantity: 2.0,
+            },
+        )
+        .expect("build should be reserved");
+        consume(
+            &connection,
+            &BuildConsumeInput {
+                order_id: 1,
+                quantity: 1.0,
+                output_part: None,
+                output_location: None,
+            },
+        )
+        .expect("partial consumption should work");
+        update_status(&connection, 1, "completed")
+            .expect("remaining reservations should complete the order");
+        let (status, consumed): (String, f64) = connection
+            .query_row(
+                "SELECT status, quantity_consumed FROM build_orders WHERE id = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("order should exist");
+        assert_eq!(status, "completed");
+        assert_eq!(consumed, 2.0);
+        let (on_hand, reserved): (f64, f64) = connection
+            .query_row(
+                "SELECT quantity_on_hand, quantity_reserved FROM stock_balances",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("stock balance should exist");
+        assert_eq!(on_hand, 1.0);
+        assert_eq!(reserved, 0.0);
+    }
+
+    #[test]
+    fn cancels_planned_order() {
+        let connection = connection();
+        let order_id = create_planned_order_id(&connection, "controller", "A", 1.0)
+            .expect("planned order should be created");
+        let message = cancel(&connection, order_id).expect("planned order should cancel");
+        assert!(message.contains("Cancelled build order"), "{message}");
+        let status: String = connection
+            .query_row(
+                "SELECT status FROM build_orders WHERE id = ?1",
+                [order_id],
+                |row| row.get(0),
+            )
+            .expect("status should exist");
+        assert_eq!(status, "cancelled");
+    }
+
+    #[test]
     fn creates_planned_order_directly() {
         let connection = connection();
         let order_id = create_planned_order_id(&connection, "controller", "A", 10.0)
@@ -1238,5 +1372,196 @@ mod tests {
             .expect("planned order should be persisted");
         assert_eq!(row.0, "planned");
         assert_eq!(row.1, 10.0);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn validates_build_status_transitions_and_stock() {
+        let connection = connection();
+        prepare(&connection, "controller", "A", 10.0).expect("planned order should be created");
+        for status in ["in_progress", "completed"] {
+            let error = update_status(&connection, 1, status)
+                .expect_err("planned order must reserve stock before execution");
+            assert!(
+                error
+                    .to_string()
+                    .contains("cannot change status from planned to"),
+                "{error}"
+            );
+        }
+        let error = update_status(&connection, 1, "reserved")
+            .expect_err("planned order cannot reserve without enough stock");
+        assert!(error.to_string().contains("insufficient stock"), "{error}");
+        let status: String = connection
+            .query_row("SELECT status FROM build_orders WHERE id = 1", [], |row| {
+                row.get(0)
+            })
+            .expect("status should exist");
+        assert_eq!(status, "planned");
+        let reserved: f64 = connection
+            .query_row(
+                "SELECT COALESCE(SUM(quantity_reserved), 0) FROM stock_balances",
+                [],
+                |row| row.get(0),
+            )
+            .expect("reserved total should be available");
+        assert_eq!(reserved, 0.0);
+
+        stock_in(
+            &connection,
+            &StockInInput {
+                part_identifier: "LM7805".to_owned(),
+                quantity: 7.0,
+                location: "Drawer".to_owned(),
+                lot: None,
+                unit_cost: Some(0.50),
+                source: "test".to_owned(),
+            },
+        )
+        .expect("stock should be added");
+        let message =
+            update_status(&connection, 1, "reserved").expect("planned order should reserve");
+        assert!(message.contains("status to reserved"), "{message}");
+        let (status, reserved): (String, f64) = connection
+            .query_row(
+                "SELECT bo.status,
+                        (SELECT SUM(quantity_reserved) FROM build_reservations br
+                         WHERE br.build_order_id = bo.id)
+                 FROM build_orders bo WHERE bo.id = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("reserved order should exist");
+        assert_eq!(status, "reserved");
+        assert_eq!(reserved, 10.0);
+
+        let error =
+            update_status(&connection, 1, "planned").expect_err("reserved order cannot reopen");
+        assert!(
+            error
+                .to_string()
+                .contains("cannot change status from reserved to planned"),
+            "{error}"
+        );
+        update_status(&connection, 1, "completed").expect("reserved order should complete");
+        let (status, consumed): (String, f64) = connection
+            .query_row(
+                "SELECT status, quantity_consumed FROM build_orders WHERE id = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("completed order should exist");
+        assert_eq!(status, "completed");
+        assert_eq!(consumed, 10.0);
+        let (on_hand, reserved): (f64, f64) = connection
+            .query_row(
+                "SELECT COALESCE(SUM(quantity_on_hand), 0),
+                        COALESCE(SUM(quantity_reserved), 0)
+                 FROM stock_balances",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("stock totals should be available");
+        assert_eq!(on_hand, 0.0);
+        assert_eq!(reserved, 0.0);
+
+        let error = update_status(&connection, 1, "in_progress")
+            .expect_err("completed orders must stay terminal");
+        assert!(
+            error
+                .to_string()
+                .contains("cannot change status from completed to in_progress"),
+            "{error}"
+        );
+        let error =
+            update_status(&connection, 1, "cancelled").expect_err("completed order cannot cancel");
+        assert!(
+            error
+                .to_string()
+                .contains("cannot be cancelled from status completed"),
+            "{error}"
+        );
+        let second = create_planned_order_id(&connection, "controller", "A", 1.0)
+            .expect("second planned order should be created");
+        update_status(&connection, second, "cancelled").expect("planned order should cancel");
+        let error = update_status(&connection, second, "completed")
+            .expect_err("cancelled orders must stay terminal");
+        assert!(
+            error
+                .to_string()
+                .contains("cannot change status from cancelled to completed"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn rejects_completion_without_matching_reservations() {
+        let connection = connection();
+        reserve(
+            &connection,
+            &BuildReserveInput {
+                board: "controller".to_owned(),
+                revision: "A".to_owned(),
+                quantity: 2.0,
+            },
+        )
+        .expect("build should be reserved");
+        connection
+            .execute(
+                "DELETE FROM build_reservations WHERE build_order_id = 1",
+                [],
+            )
+            .expect("reservations should be removed");
+        connection
+            .execute(
+                "UPDATE stock_balances
+                 SET quantity_reserved = 0, quantity_available = quantity_on_hand",
+                [],
+            )
+            .expect("reserved balance should be cleared");
+        let error = update_status(&connection, 1, "completed")
+            .expect_err("order without reservations cannot complete");
+        assert!(
+            error.to_string().contains("reservations do not cover"),
+            "{error}"
+        );
+        let (status, consumed): (String, f64) = connection
+            .query_row(
+                "SELECT status, quantity_consumed FROM build_orders WHERE id = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("order should still exist");
+        assert_eq!(status, "reserved");
+        assert_eq!(consumed, 0.0);
+
+        reserve(
+            &connection,
+            &BuildReserveInput {
+                board: "controller".to_owned(),
+                revision: "A".to_owned(),
+                quantity: 1.0,
+            },
+        )
+        .expect("second build should be reserved");
+        connection
+            .execute(
+                "UPDATE stock_balances
+                 SET quantity_reserved = 0, quantity_available = quantity_on_hand",
+                [],
+            )
+            .expect("reserved balance should be corrupted");
+        let error = update_status(&connection, 2, "completed")
+            .expect_err("missing reserved balance should block completion");
+        assert!(
+            error.to_string().contains("insufficient reserved stock"),
+            "{error}"
+        );
+        let status: String = connection
+            .query_row("SELECT status FROM build_orders WHERE id = 2", [], |row| {
+                row.get(0)
+            })
+            .expect("second order should still exist");
+        assert_eq!(status, "reserved");
     }
 }

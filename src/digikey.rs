@@ -28,6 +28,27 @@ const PRODUCTION_API: &str = "https://api.digikey.com";
 const REDIRECT_URI: &str = "https://localhost:8443/callback";
 const CALLBACK_PATH: &str = "/callback";
 
+#[derive(Debug, Clone)]
+pub(crate) struct Config {
+    pub(crate) client_id: String,
+    pub(crate) client_secret: String,
+    pub(crate) api_base: String,
+}
+
+impl Config {
+    pub(crate) fn from_environment() -> Option<Self> {
+        let client_id = non_empty_env("DIGIKEY_CLIENT_ID")?;
+        let client_secret = non_empty_env("DIGIKEY_CLIENT_SECRET")?;
+        let api_base =
+            non_empty_env("DIGIKEY_API_BASE_URL").unwrap_or_else(|| PRODUCTION_API.to_owned());
+        Some(Self {
+            client_id,
+            client_secret,
+            api_base,
+        })
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub(crate) struct Product {
@@ -125,27 +146,29 @@ struct CallbackState {
     sender: Mutex<Option<oneshot::Sender<Result<String>>>>,
 }
 
-pub(crate) fn search(keyword: &str, data_dir: &Path) -> Result<Vec<Product>> {
+pub(crate) fn search(keyword: &str, data_dir: &Path, config: &Config) -> Result<Vec<Product>> {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    let client_id = required_env("DIGIKEY_CLIENT_ID")?;
-    let client_secret = required_env("DIGIKEY_CLIENT_SECRET")?;
-    let api_base = api_base();
+    let Config {
+        client_id,
+        client_secret,
+        api_base,
+    } = config;
     let http = reqwest::blocking::Client::builder()
         .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(10))
         .build()
         .map_err(network_error)?;
-    let token_path = data_dir.join(token_file_name(&api_base));
+    let token_path = data_dir.join(token_file_name(api_base));
     let token = load_token(&token_path)?;
     let token = match token {
         Some(token) if token.expires_at > unix_now().saturating_add(60) => token,
         Some(token) if token.refresh_token.is_some() => {
-            let refreshed = refresh_token(&http, &api_base, &client_id, &client_secret, &token)?;
+            let refreshed = refresh_token(&http, api_base, client_id, client_secret, &token)?;
             save_token(&token_path, &refreshed)?;
             refreshed
         }
         _ => {
-            let authenticated = authorize(&http, &api_base, &client_id, &client_secret)?;
+            let authenticated = authorize(&http, api_base, client_id, client_secret)?;
             save_token(&token_path, &authenticated)?;
             authenticated
         }
@@ -409,17 +432,11 @@ fn restrict_permissions(_path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn required_env(name: &str) -> Result<String> {
-    env::var(name).map_err(|_| {
-        AppError::Operation(
-            "Digi-Key is not configured: set DIGIKEY_CLIENT_ID and DIGIKEY_CLIENT_SECRET"
-                .to_owned(),
-        )
-    })
-}
-
-fn api_base() -> String {
-    env::var("DIGIKEY_API_BASE_URL").unwrap_or_else(|_| PRODUCTION_API.to_owned())
+fn non_empty_env(name: &str) -> Option<String> {
+    env::var(name)
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
 }
 
 fn token_file_name(api_base: &str) -> &'static str {

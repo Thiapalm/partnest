@@ -1,10 +1,29 @@
-use std::{env, time::Duration};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
 use crate::{AppError, Result};
 
 const API_URL: &str = "https://api.mouser.com/api/v1/search/partnumber";
+
+#[derive(Debug, Clone)]
+pub(crate) struct Config {
+    pub(crate) api_key: String,
+    pub(crate) api_url: String,
+}
+
+impl Config {
+    pub(crate) fn from_environment() -> Option<Self> {
+        let api_key = std::env::var("MOUSER_API_KEY")
+            .ok()
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())?;
+        Some(Self {
+            api_key,
+            api_url: API_URL.to_owned(),
+        })
+    }
+}
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "PascalCase")]
@@ -90,9 +109,7 @@ impl Product {
     }
 }
 
-pub(crate) fn search(keyword: &str) -> Result<Vec<Product>> {
-    let api_key = env::var("MOUSER_API_KEY")
-        .map_err(|_| AppError::Operation("Mouser is not configured: set MOUSER_API_KEY".into()))?;
+pub(crate) fn search(keyword: &str, config: &Config) -> Result<Vec<Product>> {
     let request = SearchRequest {
         search_by_part_request: SearchByPartRequest {
             mouser_part_number: keyword.to_owned(),
@@ -104,8 +121,8 @@ pub(crate) fn search(keyword: &str) -> Result<Vec<Product>> {
         .timeout(Duration::from_secs(10))
         .build()
         .map_err(network_error)?
-        .post(API_URL)
-        .query(&[("apiKey", api_key)])
+        .post(&config.api_url)
+        .query(&[("apiKey", config.api_key.clone())])
         .json(&request)
         .send()
         .map_err(network_error)?;

@@ -97,18 +97,25 @@ pub(crate) fn update_parameter(
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PartLookupTarget {
+    pub(crate) part_number: String,
+    pub(crate) manufacturer_part_number: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PartUpdateInput {
     pub(crate) identifier: String,
-    pub(crate) part_number: String,
-    pub(crate) company_part_number: String,
-    pub(crate) manufacturer: String,
-    pub(crate) manufacturer_part_number: String,
-    pub(crate) description: String,
+    pub(crate) part_number: Option<String>,
+    pub(crate) company_part_number: Option<String>,
+    pub(crate) manufacturer: Option<String>,
+    pub(crate) manufacturer_part_number: Option<String>,
+    pub(crate) description: Option<String>,
     pub(crate) category: Option<String>,
     pub(crate) value: Option<String>,
     pub(crate) unit: Option<String>,
     pub(crate) footprint: Option<String>,
-    pub(crate) currency: String,
+    pub(crate) symbol: Option<String>,
+    pub(crate) currency: Option<String>,
 }
 
 pub(crate) fn update_tag(
@@ -604,7 +611,7 @@ fn part_bundle_from_record(
             value: headers.value(record, &["value"]).map(str::to_owned),
             unit: headers.value(record, &["unit"]).map(str::to_owned),
             footprint: headers.value(record, &["footprint"]).map(str::to_owned),
-            symbol: None,
+            symbol: headers.value(record, &["symbol"]).map(str::to_owned),
         },
         currency: None,
         alias: None,
@@ -622,59 +629,157 @@ fn part_bundle_from_record(
     })
 }
 
+#[allow(clippy::too_many_lines)]
 pub(crate) fn update_part(connection: &Connection, input: &PartUpdateInput) -> Result<String> {
+    if input.part_number.is_none()
+        && input.company_part_number.is_none()
+        && input.manufacturer.is_none()
+        && input.manufacturer_part_number.is_none()
+        && input.description.is_none()
+        && input.category.is_none()
+        && input.value.is_none()
+        && input.unit.is_none()
+        && input.footprint.is_none()
+        && input.symbol.is_none()
+        && input.currency.is_none()
+    {
+        return Err(AppError::InvalidArguments(
+            "part-update requires at least one field to change".to_owned(),
+        ));
+    }
     let transaction = connection
         .unchecked_transaction()
         .map_err(operation_error)?;
+    let current = transaction
+        .query_row(
+            "SELECT id, part_number, company_part_number, manufacturer_id,
+                    manufacturer_part_number, description, category, value,
+                    unit, footprint, symbol, currency
+             FROM parts
+             WHERE part_number = ?1
+                OR company_part_number = ?1
+                OR manufacturer_part_number = ?1
+             LIMIT 1",
+            params![input.identifier],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, Option<String>>(6)?,
+                    row.get::<_, Option<String>>(7)?,
+                    row.get::<_, Option<String>>(8)?,
+                    row.get::<_, Option<String>>(9)?,
+                    row.get::<_, Option<String>>(10)?,
+                    row.get::<_, String>(11)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(operation_error)?
+        .ok_or_else(|| AppError::Operation(format!("part not found: {}", input.identifier)))?;
+    let (
+        part_id,
+        current_part_number,
+        current_company_part_number,
+        current_manufacturer_id,
+        current_manufacturer_part_number,
+        current_description,
+        current_category,
+        current_value,
+        current_unit,
+        current_footprint,
+        current_symbol,
+        current_currency,
+    ) = current;
+    let part_number = input
+        .part_number
+        .as_deref()
+        .map(str::trim)
+        .map_or(current_part_number, str::to_owned);
+    let company_part_number = input
+        .company_part_number
+        .as_deref()
+        .map(str::trim)
+        .map_or(current_company_part_number, str::to_owned);
+    let manufacturer_part_number = input
+        .manufacturer_part_number
+        .as_deref()
+        .map(str::trim)
+        .map_or(current_manufacturer_part_number, str::to_owned);
+    let description = input
+        .description
+        .as_deref()
+        .map(str::trim)
+        .map_or(current_description, str::to_owned);
+    let category = merge_optional_field(current_category, input.category.as_deref());
+    let value = merge_optional_field(current_value, input.value.as_deref());
+    let unit = merge_optional_field(current_unit, input.unit.as_deref());
+    let footprint = merge_optional_field(current_footprint, input.footprint.as_deref());
+    let symbol = merge_optional_field(current_symbol, input.symbol.as_deref());
+    let currency = input
+        .currency
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map_or(current_currency, str::to_owned);
+    let manufacturer_id = if let Some(manufacturer) = input.manufacturer.as_deref() {
+        let manufacturer = manufacturer.trim();
+        transaction
+            .execute(
+                "INSERT INTO manufacturers (name) VALUES (?1)
+                 ON CONFLICT(name) DO NOTHING",
+                params![manufacturer],
+            )
+            .map_err(operation_error)?;
+        transaction
+            .query_row(
+                "SELECT id FROM manufacturers WHERE name = ?1",
+                params![manufacturer],
+                |row| row.get(0),
+            )
+            .map_err(operation_error)?
+    } else {
+        current_manufacturer_id
+    };
     ensure_unique_part_numbers(
         &transaction,
-        &input.part_number,
-        &input.company_part_number,
+        &part_number,
+        &company_part_number,
         Some(&input.identifier),
     )?;
-    transaction
-        .execute(
-            "INSERT INTO manufacturers (name) VALUES (ltrim(?1))
-             ON CONFLICT(name) DO NOTHING",
-            params![input.manufacturer],
-        )
-        .map_err(operation_error)?;
-    let manufacturer_id: i64 = transaction
-        .query_row(
-            "SELECT id FROM manufacturers WHERE name = ?1",
-            params![input.manufacturer],
-            |row| row.get(0),
-        )
-        .map_err(operation_error)?;
     let updated = transaction
         .execute(
             "UPDATE parts
-             SET part_number = ltrim(?1),
-                 company_part_number = ltrim(?2),
+             SET part_number = ?1,
+                 company_part_number = ?2,
                  manufacturer_id = ?3,
-                 manufacturer_part_number = ltrim(?4),
-                 description = ltrim(?5),
-                 category = ltrim(?6),
-                 value = ltrim(?7),
-                 unit = ltrim(?8),
-                 footprint = ltrim(?9),
-                 currency = ltrim(?10),
+                 manufacturer_part_number = ?4,
+                 description = ?5,
+                 category = ?6,
+                 value = ?7,
+                 unit = ?8,
+                 footprint = ?9,
+                 symbol = ?10,
+                 currency = ?11,
                  updated_at = CURRENT_TIMESTAMP
-             WHERE part_number = ?11
-                OR company_part_number = ?11
-                OR manufacturer_part_number = ?11",
+             WHERE id = ?12",
             params![
-                input.part_number,
-                input.company_part_number,
+                part_number,
+                company_part_number,
                 manufacturer_id,
-                input.manufacturer_part_number,
-                input.description,
-                input.category,
-                input.value,
-                input.unit,
-                input.footprint,
-                input.currency,
-                input.identifier
+                manufacturer_part_number,
+                description,
+                category,
+                value,
+                unit,
+                footprint,
+                symbol,
+                currency,
+                part_id
             ],
         )
         .map_err(catalog_constraint_error)?;
@@ -688,6 +793,16 @@ pub(crate) fn update_part(connection: &Connection, input: &PartUpdateInput) -> R
     Ok(format!("Updated part {}", input.identifier))
 }
 
+fn merge_optional_field(current: Option<String>, update: Option<&str>) -> Option<String> {
+    match update {
+        Some(value) => {
+            let value = value.trim();
+            (!value.is_empty()).then(|| value.to_owned())
+        }
+        None => current,
+    }
+}
+
 pub(crate) fn list_parts(connection: &Connection) -> Result<String> {
     let mut statement = connection
         .prepare(
@@ -695,6 +810,7 @@ pub(crate) fn list_parts(connection: &Connection) -> Result<String> {
                     p.manufacturer_part_number, p.description,
                     COALESCE(p.category, ''), COALESCE(p.value, ''),
                     COALESCE(p.unit, ''), COALESCE(p.footprint, ''),
+                    COALESCE(p.symbol, ''),
                     COALESCE((
                         SELECT NULLIF(TRIM(cr.url), '')
                         FROM catalog_references cr
@@ -715,7 +831,7 @@ pub(crate) fn list_parts(connection: &Connection) -> Result<String> {
     let rows = statement
         .query_map([], |row| {
             Ok(format!(
-                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
                 row.get::<_, String>(2)?,
@@ -725,7 +841,8 @@ pub(crate) fn list_parts(connection: &Connection) -> Result<String> {
                 row.get::<_, String>(6)?,
                 row.get::<_, String>(7)?,
                 row.get::<_, String>(8)?,
-                row.get::<_, String>(9)?
+                row.get::<_, String>(9)?,
+                row.get::<_, String>(10)?
             ))
         })
         .map_err(operation_error)?;
@@ -762,14 +879,15 @@ pub(crate) fn show_part(connection: &Connection, identifier: &str) -> Result<Str
             "SELECT p.part_number, p.company_part_number, m.name,
                     p.manufacturer_part_number, p.description,
                     COALESCE(p.category, ''), COALESCE(p.value, ''),
-                    COALESCE(p.unit, ''), COALESCE(p.footprint, ''), p.currency
+                    COALESCE(p.unit, ''), COALESCE(p.footprint, ''),
+                    COALESCE(p.symbol, ''), p.currency
              FROM parts p
              JOIN manufacturers m ON m.id = p.manufacturer_id
              WHERE p.id = ?1",
             params![part_id],
             |row| {
                 Ok(format!(
-                    "part_number={}\ncompany_part_number={}\nmanufacturer={}\nmanufacturer_part_number={}\ndescription={}\ncategory={}\nvalue={}\nunit={}\nfootprint={}\ncurrency={}",
+                    "part_number={}\ncompany_part_number={}\nmanufacturer={}\nmanufacturer_part_number={}\ndescription={}\ncategory={}\nvalue={}\nunit={}\nfootprint={}\nsymbol={}\ncurrency={}",
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
                     row.get::<_, String>(2)?,
@@ -779,7 +897,8 @@ pub(crate) fn show_part(connection: &Connection, identifier: &str) -> Result<Str
                     row.get::<_, String>(6)?,
                     row.get::<_, String>(7)?,
                     row.get::<_, String>(8)?,
-                    row.get::<_, String>(9)?
+                    row.get::<_, String>(9)?,
+                    row.get::<_, String>(10)?
                 ))
             },
         )
@@ -830,49 +949,60 @@ pub(crate) fn show_part(connection: &Connection, identifier: &str) -> Result<Str
     Ok(output)
 }
 
+pub(crate) const PART_SEARCH_PREDICATE: &str = "(
+    p.part_number LIKE ?1
+    OR p.company_part_number LIKE ?1
+    OR m.name LIKE ?1
+    OR p.manufacturer_part_number LIKE ?1
+    OR p.description LIKE ?1
+    OR p.category LIKE ?1
+    OR p.value LIKE ?1
+    OR p.unit LIKE ?1
+    OR p.footprint LIKE ?1
+    OR p.symbol LIKE ?1
+    OR EXISTS (
+        SELECT 1 FROM part_aliases a
+        WHERE a.part_id = p.id AND (a.value LIKE ?1 OR a.kind LIKE ?1)
+    )
+    OR EXISTS (
+        SELECT 1 FROM part_tags t
+        WHERE t.part_id = p.id AND t.tag LIKE ?1
+    )
+    OR EXISTS (
+        SELECT 1 FROM part_parameters pp
+        WHERE pp.part_id = p.id
+          AND (pp.name LIKE ?1 OR pp.value LIKE ?1
+               OR pp.unit LIKE ?1 OR pp.tolerance LIKE ?1)
+    )
+)";
+
 #[allow(clippy::too_many_lines)]
 pub(crate) fn search_parts(connection: &Connection, query: &SearchQuery) -> Result<String> {
-    let (sql, value) = match &query.field {
-        SearchField::Text => (
-            "SELECT p.part_number, p.company_part_number, m.name,
-                    p.manufacturer_part_number, p.description,
-                    COALESCE(p.category, ''), COALESCE(p.value, ''),
-                    COALESCE(p.unit, ''), COALESCE(p.footprint, ''),
-                    COALESCE((
-                        SELECT NULLIF(TRIM(cr.url), '')
-                        FROM catalog_references cr
-                        JOIN part_references pr ON pr.reference_id = cr.id
-                        WHERE pr.part_id = p.id
-                          AND NULLIF(TRIM(cr.url), '') IS NOT NULL
-                        ORDER BY CASE LOWER(TRIM(cr.reference_type))
-                            WHEN 'datasheet' THEN 0
-                            ELSE 1
-                        END, cr.id
-                        LIMIT 1
-                    ), '')
-             FROM parts p
-             JOIN manufacturers m ON m.id = p.manufacturer_id
-             WHERE p.part_number LIKE ?1 OR p.company_part_number LIKE ?1
-                OR m.name LIKE ?1 OR p.manufacturer_part_number LIKE ?1
-                OR p.description LIKE ?1 OR p.category LIKE ?1
-                OR p.value LIKE ?1 OR p.unit LIKE ?1 OR p.footprint LIKE ?1
-                OR EXISTS (
-                    SELECT 1 FROM part_aliases a
-                    WHERE a.part_id = p.id AND (a.value LIKE ?1 OR a.kind LIKE ?1)
-                )
-                OR EXISTS (
-                    SELECT 1 FROM part_tags t
-                    WHERE t.part_id = p.id AND t.tag LIKE ?1
-                )
-                OR EXISTS (
-                    SELECT 1 FROM part_parameters pp
-                    WHERE pp.part_id = p.id
-                      AND (pp.name LIKE ?1 OR pp.value LIKE ?1
-                           OR pp.unit LIKE ?1 OR pp.tolerance LIKE ?1)
-                )
-             ORDER BY p.part_number",
-            format!("%{}%", query.value),
-        ),
+    let text_sql = format!(
+        "SELECT p.part_number, p.company_part_number, m.name,
+                p.manufacturer_part_number, p.description,
+                COALESCE(p.category, ''), COALESCE(p.value, ''),
+                COALESCE(p.unit, ''), COALESCE(p.footprint, ''),
+                COALESCE(p.symbol, ''),
+                COALESCE((
+                    SELECT NULLIF(TRIM(cr.url), '')
+                    FROM catalog_references cr
+                    JOIN part_references pr ON pr.reference_id = cr.id
+                    WHERE pr.part_id = p.id
+                      AND NULLIF(TRIM(cr.url), '') IS NOT NULL
+                    ORDER BY CASE LOWER(TRIM(cr.reference_type))
+                        WHEN 'datasheet' THEN 0
+                        ELSE 1
+                    END, cr.id
+                    LIMIT 1
+                ), '')
+         FROM parts p
+         JOIN manufacturers m ON m.id = p.manufacturer_id
+         WHERE {PART_SEARCH_PREDICATE}
+         ORDER BY p.part_number"
+    );
+    let (sql, value): (&str, String) = match &query.field {
+        SearchField::Text => (text_sql.as_str(), format!("%{}%", query.value)),
         SearchField::PartNumber => (
             "SELECT p.part_number, p.company_part_number, m.name,
                     p.manufacturer_part_number, p.description
@@ -1080,6 +1210,182 @@ pub(crate) fn add_tag(connection: &Connection, part_identifier: &str, tag: &str)
     Ok(format!("Added tag to {part_identifier}"))
 }
 
+pub(crate) fn delete_alias(
+    connection: &Connection,
+    part_identifier: &str,
+    id: i64,
+) -> Result<String> {
+    let part_id = find_part_id(connection, part_identifier)?;
+    let deleted = connection
+        .execute(
+            "DELETE FROM part_aliases WHERE id = ?1 AND part_id = ?2",
+            params![id, part_id],
+        )
+        .map_err(operation_error)?;
+    if deleted == 0 {
+        return Err(AppError::Operation(format!("alias not found: {id}")));
+    }
+    Ok(format!("Deleted alias {id}"))
+}
+
+pub(crate) fn delete_parameter(
+    connection: &Connection,
+    part_identifier: &str,
+    id: i64,
+) -> Result<String> {
+    let part_id = find_part_id(connection, part_identifier)?;
+    let deleted = connection
+        .execute(
+            "DELETE FROM part_parameters WHERE id = ?1 AND part_id = ?2",
+            params![id, part_id],
+        )
+        .map_err(operation_error)?;
+    if deleted == 0 {
+        return Err(AppError::Operation(format!("parameter not found: {id}")));
+    }
+    Ok(format!("Deleted parameter {id}"))
+}
+
+pub(crate) fn delete_tag(
+    connection: &Connection,
+    part_identifier: &str,
+    tag: &str,
+) -> Result<String> {
+    let part_id = find_part_id(connection, part_identifier)?;
+    let deleted = connection
+        .execute(
+            "DELETE FROM part_tags WHERE part_id = ?1 AND tag = ltrim(?2)",
+            params![part_id, tag],
+        )
+        .map_err(operation_error)?;
+    if deleted == 0 {
+        return Err(AppError::Operation(format!("tag not found: {tag}")));
+    }
+    Ok(format!("Deleted tag {tag} from {part_identifier}"))
+}
+
+pub(crate) fn delete_reference(
+    connection: &Connection,
+    part_identifier: &str,
+    id: i64,
+) -> Result<String> {
+    let transaction = connection
+        .unchecked_transaction()
+        .map_err(operation_error)?;
+    let part_id = find_part_id(&transaction, part_identifier)?;
+    let deleted = transaction
+        .execute(
+            "DELETE FROM part_references WHERE part_id = ?1 AND reference_id = ?2",
+            params![part_id, id],
+        )
+        .map_err(operation_error)?;
+    if deleted == 0 {
+        return Err(AppError::Operation(format!("reference not found: {id}")));
+    }
+    transaction
+        .execute(
+            "DELETE FROM catalog_references
+             WHERE id = ?1
+               AND NOT EXISTS (
+                   SELECT 1 FROM part_references WHERE reference_id = ?1
+               )",
+            params![id],
+        )
+        .map_err(operation_error)?;
+    transaction.commit().map_err(operation_error)?;
+    Ok(format!("Deleted reference {id}"))
+}
+
+pub(crate) fn delete_part(connection: &Connection, identifier: &str) -> Result<String> {
+    let transaction = connection
+        .unchecked_transaction()
+        .map_err(operation_error)?;
+    let part_id = find_part_id(&transaction, identifier)?;
+    for (table, column, label) in [
+        ("stock_balances", "part_id", "stock balances"),
+        ("stock_lots", "part_id", "stock lots"),
+        ("stock_movements", "part_id", "stock movements"),
+        ("bom_lines", "part_id", "BOM lines"),
+        ("bom_substitutes", "substitute_part_id", "BOM substitutes"),
+        ("purchase_lines", "part_id", "purchase lines"),
+        ("purchase_receipts", "part_id", "purchase receipts"),
+        ("build_reservations", "part_id", "build reservations"),
+        ("build_consumptions", "part_id", "build consumptions"),
+    ] {
+        if table_exists(&transaction, table)? {
+            let referenced: bool = transaction
+                .query_row(
+                    &format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE {column} = ?1)"),
+                    params![part_id],
+                    |row| row.get(0),
+                )
+                .map_err(operation_error)?;
+            if referenced {
+                return Err(AppError::Operation(format!(
+                    "part {identifier} is referenced by {label} and cannot be deleted"
+                )));
+            }
+        }
+    }
+    for statement in [
+        "DELETE FROM part_aliases WHERE part_id = ?1",
+        "DELETE FROM part_parameters WHERE part_id = ?1",
+        "DELETE FROM part_tags WHERE part_id = ?1",
+        "DELETE FROM part_references WHERE part_id = ?1",
+    ] {
+        transaction
+            .execute(statement, params![part_id])
+            .map_err(operation_error)?;
+    }
+    transaction
+        .execute("DELETE FROM parts WHERE id = ?1", params![part_id])
+        .map_err(operation_error)?;
+    transaction
+        .execute(
+            "DELETE FROM catalog_references
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM part_references
+                 WHERE reference_id = catalog_references.id
+             )",
+            [],
+        )
+        .map_err(operation_error)?;
+    transaction.commit().map_err(operation_error)?;
+    Ok(format!("Deleted part {identifier}"))
+}
+
+fn table_exists(connection: &Connection, table: &str) -> Result<bool> {
+    connection
+        .query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM sqlite_master
+                WHERE type = 'table' AND name = ?1
+             )",
+            params![table],
+            |row| row.get(0),
+        )
+        .map_err(operation_error)
+}
+
+pub(crate) fn part_lookup_target(
+    connection: &Connection,
+    identifier: &str,
+) -> Result<PartLookupTarget> {
+    let part_id = find_part_id(connection, identifier)?;
+    connection
+        .query_row(
+            "SELECT part_number, manufacturer_part_number FROM parts WHERE id = ?1",
+            params![part_id],
+            |row| {
+                Ok(PartLookupTarget {
+                    part_number: row.get(0)?,
+                    manufacturer_part_number: row.get(1)?,
+                })
+            },
+        )
+        .map_err(operation_error)
+}
+
 pub(crate) fn find_part_id(connection: &Connection, identifier: &str) -> Result<i64> {
     find_part_id_optional(connection, identifier)?
         .ok_or_else(|| AppError::Operation(format!("part not found: {identifier}")))
@@ -1142,7 +1448,7 @@ fn row_to_line(row: &rusqlite::Row<'_>) -> rusqlite::Result<String> {
 
 fn row_to_detailed_line(row: &rusqlite::Row<'_>) -> rusqlite::Result<String> {
     Ok(format!(
-        "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+        "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
         row.get::<_, String>(0)?,
         row.get::<_, String>(1)?,
         row.get::<_, String>(2)?,
@@ -1152,7 +1458,8 @@ fn row_to_detailed_line(row: &rusqlite::Row<'_>) -> rusqlite::Result<String> {
         row.get::<_, String>(6)?,
         row.get::<_, String>(7)?,
         row.get::<_, String>(8)?,
-        row.get::<_, String>(9)?
+        row.get::<_, String>(9)?,
+        row.get::<_, String>(10)?
     ))
 }
 
@@ -1223,9 +1530,10 @@ mod tests {
     use rusqlite::Connection;
 
     use super::{
-        AliasInput, ParameterInput, PartImportInput, PartInput, ReferenceInput, SearchField,
-        SearchQuery, add_alias, add_parameter, add_part, add_reference, add_tag, apply_migration,
-        import_parts, list_parts, search_parts, show_part,
+        AliasInput, ParameterInput, PartImportInput, PartInput, PartUpdateInput, ReferenceInput,
+        SearchField, SearchQuery, add_alias, add_parameter, add_part, add_reference, add_tag,
+        apply_migration, delete_alias, delete_parameter, delete_part, delete_reference, delete_tag,
+        import_parts, list_parts, search_parts, show_part, update_part,
     };
 
     fn connection() -> Connection {
@@ -1270,8 +1578,8 @@ mod tests {
         ));
         fs::write(
             &file,
-            "part_number,company_part_number,manufacturer,manufacturer_part_number,description,category,value,unit,footprint,datasheet\n\
-             PART-0002,CMP-0002,ACME,MPN-2,Test resistor,resistor,10,kOhm,0603,https://example.com/part-2.pdf\n",
+            "part_number,company_part_number,manufacturer,manufacturer_part_number,description,category,value,unit,footprint,symbol,datasheet\n\
+             PART-0002,CMP-0002,ACME,MPN-2,Test resistor,resistor,10,kOhm,0603,Device:R,https://example.com/part-2.pdf\n",
         )
         .expect("CSV should be written");
 
@@ -1287,6 +1595,7 @@ mod tests {
         assert!(detail.contains("manufacturer=ACME"));
         assert!(detail.contains("value=10"));
         assert!(detail.contains("unit=kOhm"));
+        assert!(detail.contains("symbol=Device:R"));
         assert!(detail.contains("url=https://example.com/part-2.pdf"));
         fs::remove_file(file).expect("CSV should be removed");
     }
@@ -1314,10 +1623,11 @@ mod tests {
             .expect("one part should be listed")
             .split('\t')
             .collect::<Vec<_>>();
-        assert_eq!(cells.len(), 10);
+        assert_eq!(cells.len(), 11);
         assert_eq!(cells[5], "regulator");
         assert_eq!(cells[8], "Package_TO_SOT_THT:TO-220-3");
-        assert_eq!(cells[9], "https://example.com/datasheet");
+        assert_eq!(cells[9], "Regulator_Linear:L7805");
+        assert_eq!(cells[10], "https://example.com/datasheet");
     }
 
     #[test]
@@ -1341,7 +1651,7 @@ mod tests {
         let datasheet = listed
             .lines()
             .next()
-            .and_then(|line| line.split('\t').nth(9))
+            .and_then(|line| line.split('\t').nth(10))
             .expect("datasheet column should be present");
         assert_eq!(datasheet, "https://example.com/product");
     }
@@ -1438,6 +1748,155 @@ mod tests {
                     .contains("PART-0001")
             );
         }
+    }
+
+    #[test]
+    fn updates_searches_and_clears_symbol() {
+        let connection = connection();
+        add_part(&connection, &part()).expect("part should be created");
+
+        let updated = update_part(
+            &connection,
+            &PartUpdateInput {
+                identifier: "PART-0001".to_owned(),
+                part_number: None,
+                company_part_number: None,
+                manufacturer: None,
+                manufacturer_part_number: None,
+                description: None,
+                category: None,
+                value: None,
+                unit: None,
+                footprint: None,
+                symbol: Some("Device:R".to_owned()),
+                currency: None,
+            },
+        )
+        .expect("symbol should update");
+        assert_eq!(updated, "Updated part PART-0001");
+        assert!(
+            show_part(&connection, "PART-0001")
+                .expect("part should be shown")
+                .contains("symbol=Device:R")
+        );
+        let found = search_parts(
+            &connection,
+            &SearchQuery {
+                field: SearchField::Text,
+                value: "Device:R".to_owned(),
+            },
+        )
+        .expect("symbol should be searchable");
+        assert!(found.contains("PART-0001"));
+        assert!(found.contains("Device:R"));
+
+        update_part(
+            &connection,
+            &PartUpdateInput {
+                identifier: "PART-0001".to_owned(),
+                part_number: None,
+                company_part_number: None,
+                manufacturer: None,
+                manufacturer_part_number: None,
+                description: None,
+                category: None,
+                value: None,
+                unit: None,
+                footprint: None,
+                symbol: Some(String::new()),
+                currency: None,
+            },
+        )
+        .expect("symbol should clear");
+        let shown = show_part(&connection, "PART-0001").expect("part should be shown");
+        assert!(shown.contains("symbol=\n"), "{shown}");
+    }
+
+    #[test]
+    fn deletes_catalog_maintenance_records_and_unused_parts() {
+        let connection = connection();
+        add_part(&connection, &part()).expect("part should be created");
+        add_alias(
+            &connection,
+            &AliasInput {
+                part_identifier: "PART-0001".to_owned(),
+                value: "REG-5V".to_owned(),
+                kind: "legacy".to_owned(),
+            },
+        )
+        .expect("alias should be created");
+        add_tag(&connection, "PART-0001", "through-hole").expect("tag should be created");
+        add_parameter(
+            &connection,
+            &ParameterInput {
+                part_identifier: "PART-0001".to_owned(),
+                name: "output_voltage".to_owned(),
+                value: "5".to_owned(),
+                unit: Some("V".to_owned()),
+                tolerance: None,
+            },
+        )
+        .expect("parameter should be created");
+        add_reference(
+            &connection,
+            &ReferenceInput {
+                part_identifier: "PART-0001".to_owned(),
+                reference_type: "datasheet".to_owned(),
+                title: "LM7805 datasheet".to_owned(),
+                url: Some("https://example.com/datasheet".to_owned()),
+                local_path: None,
+                description: None,
+            },
+        )
+        .expect("reference should be created");
+
+        let alias_id: i64 = connection
+            .query_row("SELECT id FROM part_aliases", [], |row| row.get(0))
+            .expect("alias id should exist");
+        let parameter_id: i64 = connection
+            .query_row("SELECT id FROM part_parameters", [], |row| row.get(0))
+            .expect("parameter id should exist");
+        let reference_id: i64 = connection
+            .query_row("SELECT id FROM catalog_references", [], |row| row.get(0))
+            .expect("reference id should exist");
+
+        assert!(
+            delete_alias(&connection, "PART-0001", alias_id)
+                .expect("alias should be deleted")
+                .contains("Deleted alias")
+        );
+        assert!(delete_alias(&connection, "PART-0001", alias_id).is_err());
+        assert!(
+            delete_parameter(&connection, "PART-0001", parameter_id)
+                .expect("parameter should be deleted")
+                .contains("Deleted parameter")
+        );
+        assert!(delete_parameter(&connection, "PART-0001", parameter_id).is_err());
+        assert!(
+            delete_tag(&connection, "PART-0001", "through-hole")
+                .expect("tag should be deleted")
+                .contains("Deleted tag")
+        );
+        assert!(delete_tag(&connection, "PART-0001", "through-hole").is_err());
+        assert!(
+            delete_reference(&connection, "PART-0001", reference_id)
+                .expect("reference should be deleted")
+                .contains("Deleted reference")
+        );
+        let references: i64 = connection
+            .query_row("SELECT COUNT(*) FROM catalog_references", [], |row| {
+                row.get(0)
+            })
+            .expect("reference count should exist");
+        assert_eq!(references, 0);
+
+        let deleted = delete_part(&connection, "PART-0001").expect("part should be deleted");
+        assert_eq!(deleted, "Deleted part PART-0001");
+        let parts: i64 = connection
+            .query_row("SELECT COUNT(*) FROM parts", [], |row| row.get(0))
+            .expect("part count should exist");
+        assert_eq!(parts, 0);
+        assert!(delete_part(&connection, "PART-0001").is_err());
     }
 
     #[test]

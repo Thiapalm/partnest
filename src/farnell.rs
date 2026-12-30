@@ -1,10 +1,36 @@
-use std::{env, time::Duration};
+use std::time::Duration;
 
 use serde::Deserialize;
 
 use crate::{AppError, Result};
 
 const API_URL: &str = "https://api.element14.com/catalog/products";
+
+#[derive(Debug, Clone)]
+pub(crate) struct Config {
+    pub(crate) api_key: String,
+    pub(crate) store_id: String,
+    pub(crate) api_url: String,
+}
+
+impl Config {
+    pub(crate) fn from_environment() -> Option<Self> {
+        let api_key = std::env::var("FARNELL_API_KEY")
+            .ok()
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())?;
+        let store_id = std::env::var("FARNELL_STORE_ID")
+            .ok()
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| "pt.farnell.com".to_owned());
+        Some(Self {
+            api_key,
+            store_id,
+            api_url: API_URL.to_owned(),
+        })
+    }
+}
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct SearchResponse {
@@ -78,21 +104,17 @@ impl Product {
     }
 }
 
-pub(crate) fn search(keyword: &str) -> Result<Vec<Product>> {
-    let api_key = env::var("FARNELL_API_KEY").map_err(|_| {
-        AppError::Operation("Farnell is not configured: set FARNELL_API_KEY".to_owned())
-    })?;
-    let store_id = env::var("FARNELL_STORE_ID").unwrap_or_else(|_| "pt.farnell.com".to_owned());
+pub(crate) fn search(keyword: &str, config: &Config) -> Result<Vec<Product>> {
     let response = reqwest::blocking::Client::builder()
         .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(10))
         .build()
         .map_err(network_error)?
-        .get(API_URL)
+        .get(&config.api_url)
         .query(&[
             ("term", format!("manuPartNum:{keyword}")),
-            ("storeInfo.id", store_id),
-            ("callInfo.apiKey", api_key),
+            ("storeInfo.id", config.store_id.clone()),
+            ("callInfo.apiKey", config.api_key.clone()),
             ("callInfo.responseDataFormat", "JSON".to_owned()),
             ("resultsSettings.responseGroup", "large".to_owned()),
         ])

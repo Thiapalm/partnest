@@ -4,7 +4,6 @@ use axum::{
     Form, Router,
     extract::{Multipart, Query, State},
     http::{StatusCode, header},
-    response::Redirect,
     response::{Html, IntoResponse, Json, Response},
     routing::{get, post},
 };
@@ -12,10 +11,11 @@ use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::runtime::Builder;
+use url::form_urlencoded;
 
 use crate::{
-    AppError, Language, Result, apply_migrations, bom, build, catalog, database_path, inventory,
-    open_database,
+    AppError, Language, Result, apply_migrations, bom, build, catalog, database_path, distributors,
+    inventory, open_database,
 };
 
 impl IntoResponse for AppError {
@@ -35,6 +35,7 @@ impl IntoResponse for AppError {
 struct AppState {
     data_dir: PathBuf,
     language: Language,
+    distributors: distributors::DistributorSettings,
 }
 
 #[derive(Debug, Deserialize)]
@@ -61,6 +62,7 @@ struct PartForm {
     parameter_unit: Option<String>,
     parameter_tolerance: Option<String>,
     tag: Option<String>,
+    symbol: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -69,6 +71,7 @@ struct StockInForm {
     quantity: f64,
     location: String,
     lot: Option<String>,
+    unit_cost: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -76,6 +79,7 @@ struct StockOutForm {
     part: String,
     quantity: f64,
     location: String,
+    reason: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -87,13 +91,65 @@ struct StockMoveForm {
 }
 
 #[derive(Debug, Deserialize)]
-struct StockQuery {
+struct SearchQuery {
     search: Option<String>,
+    page: Option<u32>,
+    page_size: Option<u32>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MovementQuery {
+    search: Option<String>,
+    #[serde(rename = "type")]
+    event_type: Option<String>,
+    page: Option<u32>,
+    page_size: Option<u32>,
 }
 
 #[derive(Debug, Deserialize)]
 struct PartViewQuery {
     part: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct PartLookupForm {
+    part: String,
+    mpn: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct PartEnrichForm {
+    part: String,
+    mpn: Option<String>,
+    distributor: Option<String>,
+    manufacturer: Option<String>,
+    description: Option<String>,
+    category: Option<String>,
+    footprint: Option<String>,
+    datasheet_url: Option<String>,
+    product_url: Option<String>,
+    reference_description: Option<String>,
+    parameters: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DistributorLookupQuery {
+    mpn: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ApiPartEnrichForm {
+    part: String,
+    mpn: Option<String>,
+    distributor: Option<String>,
+    manufacturer: Option<String>,
+    description: Option<String>,
+    category: Option<String>,
+    footprint: Option<String>,
+    datasheet_url: Option<String>,
+    product_url: Option<String>,
+    reference_description: Option<String>,
+    parameters: Option<Vec<distributors::DistributorParameter>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -107,6 +163,7 @@ struct PartUpdateForm {
     value: Option<String>,
     unit: Option<String>,
     footprint: Option<String>,
+    symbol: Option<String>,
     currency: Option<String>,
 }
 
@@ -146,6 +203,72 @@ struct ReferenceUpdateForm {
     description: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+struct PartDeleteForm {
+    part: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct AliasDeleteForm {
+    id: i64,
+    part: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ParameterDeleteForm {
+    id: i64,
+    part: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct TagDeleteForm {
+    part: String,
+    tag: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ReferenceDeleteForm {
+    id: i64,
+    part: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct StockBalanceDeleteForm {
+    part: String,
+    location: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct StockLotDeleteForm {
+    lot_id: i64,
+}
+
+#[derive(Debug, Deserialize)]
+struct StockMovementDeleteForm {
+    movement_id: i64,
+}
+
+#[derive(Debug, Deserialize)]
+struct BomLineDeleteForm {
+    line_id: i64,
+}
+
+#[derive(Debug, Deserialize)]
+struct BomLineLinkForm {
+    line_id: i64,
+    part: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct BomLineUpdateForm {
+    line_id: i64,
+    identifier: Option<String>,
+    description: Option<String>,
+    quantity: Option<String>,
+    dnp: Option<String>,
+    expected_loss: Option<String>,
+}
+
 #[derive(Debug, Serialize)]
 struct ApiPart {
     part_number: String,
@@ -157,6 +280,7 @@ struct ApiPart {
     value: Option<String>,
     unit: Option<String>,
     footprint: Option<String>,
+    symbol: Option<String>,
     currency: String,
 }
 
@@ -167,6 +291,98 @@ struct ApiStockRow {
     quantity_on_hand: f64,
     quantity_reserved: f64,
     quantity_available: f64,
+}
+
+#[derive(Debug, Serialize)]
+struct ApiMovement {
+    event_id: String,
+    event_type: String,
+    component: String,
+    quantity: f64,
+    source: String,
+    destination: String,
+    status: String,
+    created_at: String,
+    purchase_list_id: Option<i64>,
+}
+
+const DEFAULT_PAGE_SIZE: usize = 25;
+const MAX_PAGE_SIZE: usize = 100;
+
+#[derive(Debug, Clone, Copy)]
+struct Pagination {
+    page: usize,
+    page_size: usize,
+}
+
+impl Pagination {
+    fn from_query(page: Option<u32>, page_size: Option<u32>) -> Self {
+        let page = usize::try_from(page.unwrap_or(1)).unwrap_or(1).max(1);
+        let page_size = page_size
+            .map_or(DEFAULT_PAGE_SIZE, |value| {
+                usize::try_from(value).unwrap_or(DEFAULT_PAGE_SIZE)
+            })
+            .clamp(1, MAX_PAGE_SIZE);
+        Self { page, page_size }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PageInfo {
+    page: usize,
+    page_size: usize,
+    total: usize,
+    total_pages: usize,
+}
+
+impl PageInfo {
+    fn new(requested: Pagination, total: usize) -> Self {
+        let total_pages = total.div_ceil(requested.page_size).max(1);
+        Self {
+            page: requested.page.min(total_pages),
+            page_size: requested.page_size,
+            total,
+            total_pages,
+        }
+    }
+
+    fn offset(self) -> usize {
+        (self.page - 1) * self.page_size
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct Paginated<T> {
+    items: Vec<T>,
+    page: usize,
+    page_size: usize,
+    total: usize,
+    total_pages: usize,
+}
+
+impl<T> Paginated<T> {
+    fn new(items: Vec<T>, info: PageInfo) -> Self {
+        Self {
+            items,
+            page: info.page,
+            page_size: info.page_size,
+            total: info.total,
+            total_pages: info.total_pages,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct StockTableRow {
+    part_number: String,
+    location: String,
+    quantity_on_hand: f64,
+    quantity_reserved: f64,
+    quantity_available: f64,
+    company_part_number: String,
+    manufacturer_part_number: String,
+    value: String,
+    unit: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -302,6 +518,48 @@ struct BoardForm {
 }
 
 #[derive(Debug, Deserialize)]
+struct BoardUpdateForm {
+    board: String,
+    revision: Option<String>,
+    name: String,
+    description: Option<String>,
+    revision_name: Option<String>,
+    source_file: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct BoardDeleteForm {
+    board: String,
+    revision: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ImportPathForm {
+    file: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct BuildStatusForm {
+    order_id: i64,
+    status: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct BuildDeleteForm {
+    order_id: i64,
+}
+
+#[derive(Debug, Deserialize)]
+struct ApiBomLineUpdateRequest {
+    line_id: i64,
+    identifier: Option<String>,
+    description: Option<String>,
+    quantity: Option<f64>,
+    dnp: Option<bool>,
+    expected_loss: Option<f64>,
+}
+
+#[derive(Debug, Deserialize)]
 struct BomImportForm {
     board: String,
     revision: String,
@@ -324,6 +582,7 @@ struct PurchaseListQuery {
 struct PurchaseStatusForm {
     list_id: i64,
     status: String,
+    return_to: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -336,6 +595,13 @@ struct PurchaseLineUpdateForm {
     list_id: i64,
     line_id: i64,
     required_quantity: f64,
+}
+
+#[derive(Debug, Deserialize)]
+struct PurchaseLineLinkForm {
+    list_id: i64,
+    line_id: i64,
+    part: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -415,6 +681,22 @@ pub(crate) fn serve(
     bind: &str,
     port: u16,
 ) -> Result<String> {
+    serve_with_distributors(
+        data_dir,
+        language,
+        bind,
+        port,
+        distributors::DistributorSettings::from_environment(),
+    )
+}
+
+fn serve_with_distributors(
+    data_dir: PathBuf,
+    language: Language,
+    bind: &str,
+    port: u16,
+    distributor_settings: distributors::DistributorSettings,
+) -> Result<String> {
     let address = format!("{bind}:{port}");
     let socket_address: SocketAddr = address
         .parse()
@@ -430,7 +712,11 @@ pub(crate) fn serve(
         let actual_address = listener.local_addr().map_err(|error| {
             AppError::Operation(format!("could not read server address: {error}"))
         })?;
-        let state = Arc::new(AppState { data_dir, language });
+        let state = Arc::new(AppState {
+            data_dir,
+            language,
+            distributors: distributor_settings,
+        });
         let router = router(state);
         println!("PartNest web server listening on http://{actual_address}");
         axum::serve(listener, router)
@@ -442,6 +728,7 @@ pub(crate) fn serve(
     })
 }
 
+#[allow(clippy::too_many_lines)]
 fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/", get(index))
@@ -450,27 +737,105 @@ fn router(state: Arc<AppState>) -> Router {
         .route("/health", get(health))
         .route("/api/v1/health", get(api_health))
         .route("/api/v1/openapi.json", get(openapi))
-        .route("/api/v1/parts", get(api_parts))
+        .route("/api/v1/parts", get(api_parts).post(api_add_part))
+        .route("/api/v1/parts/update", post(api_update_part))
+        .route("/api/v1/parts/enrich", post(api_enrich_part))
+        .route("/api/v1/distributors/lookup", get(api_lookup_distributor))
+        .route("/api/v1/parts/delete", post(api_delete_part))
+        .route("/api/v1/parts/import", post(api_import_parts))
+        .route("/api/v1/parts/aliases", post(api_add_alias))
+        .route("/api/v1/parts/aliases/update", post(api_update_alias))
+        .route("/api/v1/parts/aliases/delete", post(api_delete_alias))
+        .route("/api/v1/parts/parameters", post(api_add_parameter))
+        .route(
+            "/api/v1/parts/parameters/update",
+            post(api_update_parameter),
+        )
+        .route(
+            "/api/v1/parts/parameters/delete",
+            post(api_delete_parameter),
+        )
+        .route("/api/v1/parts/tags", post(api_add_tag))
+        .route("/api/v1/parts/tags/update", post(api_update_tag))
+        .route("/api/v1/parts/tags/delete", post(api_delete_tag))
+        .route("/api/v1/parts/references", post(api_add_reference))
+        .route(
+            "/api/v1/parts/references/update",
+            post(api_update_reference),
+        )
+        .route(
+            "/api/v1/parts/references/delete",
+            post(api_delete_reference),
+        )
         .route("/api/v1/stock", get(api_stock))
         .route("/api/v1/stock/in", post(api_stock_in))
         .route("/api/v1/stock/out", post(api_stock_out))
         .route("/api/v1/stock/move", post(api_stock_move))
+        .route("/api/v1/stock/import", post(api_import_stock))
+        .route(
+            "/api/v1/stock/balance-delete",
+            post(api_delete_stock_balance),
+        )
+        .route("/api/v1/stock/lot-delete", post(api_delete_stock_lot))
+        .route(
+            "/api/v1/stock/movement-delete",
+            post(api_delete_stock_movement),
+        )
+        .route("/api/v1/stock/reconcile", get(api_stock_reconcile))
+        .route("/api/v1/stock/history", get(api_stock_history))
+        .route("/api/v1/movements", get(api_movements))
         .route("/api/v1/reports/stock", get(api_stock_report))
+        .route("/api/v1/boards", get(api_boards).post(api_add_board))
+        .route("/api/v1/boards/update", post(api_update_board))
+        .route("/api/v1/boards/delete", post(api_delete_board))
+        .route("/api/v1/boms/import", post(api_import_bom))
+        .route("/api/v1/boms/import-xml", post(api_import_bom_xml))
+        .route("/api/v1/boms/contents", get(api_bom_contents))
         .route("/api/v1/boms/check", get(api_bom_check))
         .route("/api/v1/boms/report", get(api_bom_report))
         .route("/api/v1/boms/purchase-lists", post(api_purchase_list))
+        .route("/api/v1/boms/lines/update", post(api_update_bom_line))
+        .route("/api/v1/boms/lines/delete", post(api_delete_bom_line))
+        .route("/api/v1/boms/lines/link", post(api_link_bom_line))
+        .route("/api/v1/boms/substitutes", post(api_add_substitute))
+        .route("/api/v1/purchases/show", get(api_show_purchase_list))
+        .route("/api/v1/purchases/manual", post(api_manual_purchase))
+        .route(
+            "/api/v1/purchases/lines/update",
+            post(api_update_purchase_line),
+        )
+        .route("/api/v1/purchases/status", post(api_update_purchase_status))
+        .route("/api/v1/purchases/receive", post(api_receive_purchase))
+        .route("/api/v1/purchases/delete", post(api_delete_purchase_list))
+        .route("/api/v1/builds/plan", get(api_build_plan))
+        .route("/api/v1/builds/prepare", post(api_build_prepare))
+        .route("/api/v1/builds/report", get(api_build_report))
         .route("/api/v1/builds/reserve", post(api_build_reserve))
         .route("/api/v1/builds/consume", post(api_build_consume))
         .route("/api/v1/builds/loss", post(api_build_loss))
         .route("/api/v1/builds/cancel", post(api_build_cancel))
+        .route("/api/v1/builds/status", post(api_build_status))
+        .route("/api/v1/builds/delete", post(api_delete_build))
+        .route("/api/v1/export", post(api_export))
+        .route("/api/v1/backup", post(api_backup))
+        .route("/api/v1/restore", post(api_restore))
         .route("/parts", get(parts))
         .route("/parts/view", get(part_view))
         .route("/parts/add", post(add_part))
+        .route("/parts/lookup", post(lookup_distributor))
+        .route("/parts/enrich", post(enrich_part))
+        .route("/parts/import", post(import_parts_path))
+        .route("/parts/import-upload", post(import_parts_upload))
         .route("/parts/update", post(update_part))
+        .route("/parts/delete", post(delete_part))
         .route("/parts/alias/update", post(update_alias))
+        .route("/parts/alias/delete", post(delete_alias))
         .route("/parts/parameter/update", post(update_parameter))
+        .route("/parts/parameter/delete", post(delete_parameter))
         .route("/parts/tag/update", post(update_tag))
+        .route("/parts/tag/delete", post(delete_tag))
         .route("/parts/reference/update", post(update_reference))
+        .route("/parts/reference/delete", post(delete_reference))
         .route("/export", post(export_data))
         .route("/backup", post(backup_data))
         .route("/restore", post(restore_data))
@@ -483,12 +848,19 @@ fn router(state: Arc<AppState>) -> Router {
         .route("/stock/in", post(stock_in))
         .route("/stock/out", post(stock_out))
         .route("/stock/move", post(stock_move))
+        .route("/stock/import", post(import_stock_path))
+        .route("/stock/import-upload", post(import_stock_upload))
+        .route("/stock/balance-delete", post(delete_stock_balance))
+        .route("/stock/lot-delete", post(delete_stock_lot))
+        .route("/stock/movement-delete", post(delete_stock_movement))
         .route("/stock/reconcile", get(reconcile_stock))
         .route("/reports/stock", get(stock_report))
         .route("/reports/build", get(build_report))
         .route("/builds", get(builds))
         .route("/boards", get(boards))
         .route("/boards/add", post(add_board))
+        .route("/boards/update", post(update_board))
+        .route("/boards/delete", post(delete_board))
         .route("/bom/import", post(import_bom))
         .route("/bom/import-xml", post(import_bom_xml))
         .route("/bom/import-upload", post(import_bom_upload))
@@ -503,6 +875,10 @@ fn router(state: Arc<AppState>) -> Router {
         .route("/bom/purchase-status", post(update_purchase_status))
         .route("/bom/purchase-delete", post(delete_purchase_list))
         .route("/bom/substitute", post(add_substitute))
+        .route("/bom/line-update", post(update_bom_line))
+        .route("/bom/line-delete", post(delete_bom_line))
+        .route("/bom/line-link", post(link_bom_line))
+        .route("/bom/purchase-line-link", post(link_purchase_line))
         .route("/bom/receive", post(receive_purchase))
         .route("/build/plan", get(build_plan))
         .route("/build/prepare", post(build_prepare))
@@ -510,6 +886,8 @@ fn router(state: Arc<AppState>) -> Router {
         .route("/build/consume", post(build_consume))
         .route("/build/loss", post(build_loss))
         .route("/build/cancel", post(build_cancel))
+        .route("/build/status", post(update_build_status))
+        .route("/build/delete", post(delete_build))
         .route("/purchase/manual", post(manual_purchase))
         .with_state(state)
 }
@@ -539,8 +917,1704 @@ async fn api_health() -> Json<Value> {
     Json(json!({ "status": "ok", "service": "partnest", "api_version": "v1" }))
 }
 
+fn openapi_schema_ref(name: &str) -> Value {
+    json!({ "$ref": format!("#/components/schemas/{name}") })
+}
+
+fn openapi_json_content(schema: &str) -> Value {
+    json!({ "application/json": { "schema": openapi_schema_ref(schema) } })
+}
+
+fn openapi_get(
+    summary: &str,
+    description: &str,
+    parameters: Vec<Value>,
+    response_schema: &str,
+    response_description: &str,
+) -> Value {
+    let mut operation = json!({
+        "summary": summary,
+        "description": description,
+        "responses": {
+            "200": {
+                "description": response_description,
+                "content": openapi_json_content(response_schema)
+            },
+            "400": {
+                "description": "Invalid request parameters",
+                "content": openapi_json_content("ErrorResponse")
+            },
+            "500": {
+                "description": "Operation failed",
+                "content": openapi_json_content("ErrorResponse")
+            }
+        }
+    });
+    if !parameters.is_empty() {
+        operation["parameters"] = Value::Array(parameters);
+    }
+    operation
+}
+
+fn openapi_post(
+    summary: &str,
+    description: &str,
+    request_schema: &str,
+    response_schema: &str,
+    response_description: &str,
+) -> Value {
+    json!({
+        "summary": summary,
+        "description": description,
+        "requestBody": {
+            "required": true,
+            "content": openapi_json_content(request_schema)
+        },
+        "responses": {
+            "200": {
+                "description": response_description,
+                "content": openapi_json_content(response_schema)
+            },
+            "400": {
+                "description": "Invalid request body",
+                "content": openapi_json_content("ErrorResponse")
+            },
+            "500": {
+                "description": "Operation failed",
+                "content": openapi_json_content("ErrorResponse")
+            }
+        }
+    })
+}
+
+#[allow(clippy::needless_pass_by_value)]
+fn openapi_query_param(name: &str, description: &str, schema: Value) -> Value {
+    json!({
+        "name": name,
+        "in": "query",
+        "required": false,
+        "description": description,
+        "schema": schema
+    })
+}
+
+#[allow(clippy::needless_pass_by_value)]
+fn openapi_required_query_param(name: &str, description: &str, schema: Value) -> Value {
+    json!({
+        "name": name,
+        "in": "query",
+        "required": true,
+        "description": description,
+        "schema": schema
+    })
+}
+
+fn openapi_search_param(description: &str) -> Value {
+    openapi_query_param("search", description, json!({ "type": "string" }))
+}
+
+fn openapi_page_params() -> Vec<Value> {
+    vec![
+        openapi_query_param(
+            "page",
+            "One-based page number; values below 1 or beyond the last page are clamped",
+            json!({ "type": "integer", "minimum": 1, "default": 1 }),
+        ),
+        openapi_query_param(
+            "page_size",
+            "Items per page (clamped to 1..=100)",
+            json!({
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 100,
+                "default": 25
+            }),
+        ),
+    ]
+}
+
+#[allow(clippy::too_many_lines)]
+fn openapi_schemas() -> Value {
+    let string = json!({ "type": "string" });
+    let nullable_string = json!({ "type": "string", "nullable": true });
+    let number = json!({ "type": "number" });
+    let integer = json!({ "type": "integer" });
+    let boolean = json!({ "type": "boolean" });
+    let mut schemas = serde_json::Map::new();
+    let mut insert = |name: &str, schema: Value| {
+        schemas.insert(name.to_owned(), schema);
+    };
+    insert(
+        "ErrorResponse",
+        json!({
+            "type": "object",
+            "properties": {
+                "error": string,
+                "message": string
+            },
+            "additionalProperties": true
+        }),
+    );
+    insert(
+        "MessageResponse",
+        json!({
+            "type": "object",
+            "required": ["message"],
+            "properties": { "message": string }
+        }),
+    );
+    insert(
+        "HealthResponse",
+        json!({
+            "type": "object",
+            "required": ["status", "service", "api_version"],
+            "properties": {
+                "status": string,
+                "service": string,
+                "api_version": string
+            }
+        }),
+    );
+    insert(
+        "Part",
+        json!({
+            "type": "object",
+            "required": [
+                "part_number", "company_part_number", "manufacturer",
+                "manufacturer_part_number", "description", "currency"
+            ],
+            "properties": {
+                "part_number": string,
+                "company_part_number": string,
+                "manufacturer": string,
+                "manufacturer_part_number": string,
+                "description": string,
+                "category": nullable_string,
+                "value": nullable_string,
+                "unit": nullable_string,
+                "footprint": nullable_string,
+                "symbol": nullable_string,
+                "currency": string
+            }
+        }),
+    );
+    insert(
+        "PartCreateRequest",
+        json!({
+            "type": "object",
+            "required": [
+                "part_number", "company_part_number", "manufacturer",
+                "manufacturer_part_number", "description"
+            ],
+            "properties": {
+                "part_number": string,
+                "company_part_number": string,
+                "manufacturer": string,
+                "manufacturer_part_number": string,
+                "description": string,
+                "category": nullable_string,
+                "value": nullable_string,
+                "unit": nullable_string,
+                "footprint": nullable_string,
+                "symbol": nullable_string,
+                "currency": nullable_string,
+                "alias_value": nullable_string,
+                "alias_kind": nullable_string,
+                "reference_type": nullable_string,
+                "reference_title": nullable_string,
+                "reference_url": nullable_string,
+                "reference_local_path": nullable_string,
+                "reference_description": nullable_string,
+                "parameter_name": nullable_string,
+                "parameter_value": nullable_string,
+                "parameter_unit": nullable_string,
+                "parameter_tolerance": nullable_string,
+                "tag": nullable_string
+            }
+        }),
+    );
+    insert(
+        "PartUpdateRequest",
+        json!({
+            "type": "object",
+            "required": [
+                "part", "company_part_number", "manufacturer",
+                "manufacturer_part_number", "description"
+            ],
+            "properties": {
+                "part": string,
+                "company_part_number": string,
+                "manufacturer": string,
+                "manufacturer_part_number": string,
+                "description": string,
+                "category": nullable_string,
+                "value": nullable_string,
+                "unit": nullable_string,
+                "footprint": nullable_string,
+                "symbol": nullable_string,
+                "currency": nullable_string
+            }
+        }),
+    );
+    insert(
+        "DistributorParameter",
+        json!({
+            "type": "object",
+            "required": ["name", "value"],
+            "properties": { "name": string, "value": string }
+        }),
+    );
+    insert(
+        "DistributorProposal",
+        json!({
+            "type": "object",
+            "required": ["distributor", "mpn", "parameters"],
+            "properties": {
+                "distributor": string,
+                "mpn": string,
+                "manufacturer": nullable_string,
+                "description": nullable_string,
+                "category": nullable_string,
+                "footprint": nullable_string,
+                "datasheet_url": nullable_string,
+                "product_url": nullable_string,
+                "reference_description": nullable_string,
+                "parameters": {
+                    "type": "array",
+                    "items": openapi_schema_ref("DistributorParameter")
+                }
+            }
+        }),
+    );
+    insert(
+        "PartEnrichRequest",
+        json!({
+            "type": "object",
+            "required": ["part"],
+            "properties": {
+                "part": string,
+                "mpn": nullable_string,
+                "distributor": nullable_string,
+                "manufacturer": nullable_string,
+                "description": nullable_string,
+                "category": nullable_string,
+                "footprint": nullable_string,
+                "datasheet_url": nullable_string,
+                "product_url": nullable_string,
+                "reference_description": nullable_string,
+                "parameters": {
+                    "type": "array",
+                    "items": openapi_schema_ref("DistributorParameter")
+                }
+            }
+        }),
+    );
+    insert(
+        "DistributorAttempt",
+        json!({
+            "type": "object",
+            "required": ["distributor", "status", "returned"],
+            "properties": {
+                "distributor": string,
+                "status": {
+                    "type": "string",
+                    "enum": ["matched", "no_match", "error"]
+                },
+                "returned": { "type": "array", "items": string },
+                "message": nullable_string
+            }
+        }),
+    );
+    insert(
+        "DistributorLookup",
+        json!({
+            "type": "object",
+            "required": ["mpn", "matched", "proposal", "attempts"],
+            "properties": {
+                "mpn": string,
+                "matched": boolean,
+                "proposal": {
+                    "nullable": true,
+                    "allOf": [openapi_schema_ref("DistributorProposal")]
+                },
+                "attempts": {
+                    "type": "array",
+                    "items": openapi_schema_ref("DistributorAttempt")
+                }
+            }
+        }),
+    );
+    insert(
+        "StockRow",
+        json!({
+            "type": "object",
+            "required": [
+                "part_number", "location", "quantity_on_hand",
+                "quantity_reserved", "quantity_available"
+            ],
+            "properties": {
+                "part_number": string,
+                "location": string,
+                "quantity_on_hand": number,
+                "quantity_reserved": number,
+                "quantity_available": number
+            }
+        }),
+    );
+    insert(
+        "Movement",
+        json!({
+            "type": "object",
+            "required": [
+                "event_id", "event_type", "component", "quantity",
+                "source", "destination", "status", "created_at"
+            ],
+            "properties": {
+                "event_id": string,
+                "event_type": string,
+                "component": string,
+                "quantity": number,
+                "source": string,
+                "destination": string,
+                "status": string,
+                "created_at": string,
+                "purchase_list_id": { "type": "integer", "nullable": true }
+            }
+        }),
+    );
+    for (name, item_schema) in [
+        ("PaginatedParts", "Part"),
+        ("PaginatedStock", "StockRow"),
+        ("PaginatedMovements", "Movement"),
+    ] {
+        insert(
+            name,
+            json!({
+                "type": "object",
+                "required": ["items", "page", "page_size", "total", "total_pages"],
+                "properties": {
+                    "items": {
+                        "type": "array",
+                        "items": openapi_schema_ref(item_schema)
+                    },
+                    "page": { "type": "integer", "minimum": 1 },
+                    "page_size": {
+                        "type": "integer", "minimum": 1, "maximum": 100
+                    },
+                    "total": { "type": "integer", "minimum": 0 },
+                    "total_pages": { "type": "integer", "minimum": 1 }
+                }
+            }),
+        );
+    }
+    insert(
+        "StockInRequest",
+        json!({
+            "type": "object",
+            "required": ["part", "quantity", "location"],
+            "properties": {
+                "part": string,
+                "quantity": number,
+                "location": string,
+                "lot": nullable_string,
+                "unit_cost": { "type": "number", "nullable": true },
+                "source": nullable_string
+            }
+        }),
+    );
+    insert(
+        "StockOutRequest",
+        json!({
+            "type": "object",
+            "required": ["part", "quantity", "location"],
+            "properties": {
+                "part": string,
+                "quantity": number,
+                "location": string,
+                "reason": nullable_string
+            }
+        }),
+    );
+    insert(
+        "StockMoveRequest",
+        json!({
+            "type": "object",
+            "required": ["part", "quantity", "from", "to"],
+            "properties": {
+                "part": string,
+                "quantity": number,
+                "from": string,
+                "to": string
+            }
+        }),
+    );
+    insert(
+        "StockHistoryResponse",
+        json!({
+            "type": "object",
+            "required": ["history"],
+            "properties": { "history": string }
+        }),
+    );
+    insert(
+        "StockReportRow",
+        json!({
+            "type": "object",
+            "required": [
+                "part_number", "quantity_on_hand", "quantity_reserved",
+                "quantity_available", "estimated_value"
+            ],
+            "properties": {
+                "part_number": string,
+                "quantity_on_hand": number,
+                "quantity_reserved": number,
+                "quantity_available": number,
+                "estimated_value": number
+            }
+        }),
+    );
+    insert(
+        "StockReport",
+        json!({
+            "type": "object",
+            "required": [
+                "rows", "total_on_hand", "total_reserved",
+                "total_available", "total_value"
+            ],
+            "properties": {
+                "rows": {
+                    "type": "array",
+                    "items": openapi_schema_ref("StockReportRow")
+                },
+                "total_on_hand": number,
+                "total_reserved": number,
+                "total_available": number,
+                "total_value": number
+            }
+        }),
+    );
+    insert(
+        "PartIdentifierRequest",
+        json!({
+            "type": "object",
+            "required": ["part"],
+            "properties": { "part": string }
+        }),
+    );
+    insert(
+        "IdPartRequest",
+        json!({
+            "type": "object",
+            "required": ["id", "part"],
+            "properties": { "id": integer, "part": string }
+        }),
+    );
+    insert(
+        "AliasRequest",
+        json!({
+            "type": "object",
+            "required": ["part", "value"],
+            "properties": {
+                "part": string,
+                "value": string,
+                "kind": nullable_string
+            }
+        }),
+    );
+    insert(
+        "AliasUpdateRequest",
+        json!({
+            "type": "object",
+            "required": ["id", "part", "value", "kind"],
+            "properties": {
+                "id": integer,
+                "part": string,
+                "value": string,
+                "kind": string
+            }
+        }),
+    );
+    insert(
+        "ParameterRequest",
+        json!({
+            "type": "object",
+            "required": ["part", "name", "value"],
+            "properties": {
+                "part": string,
+                "name": string,
+                "value": string,
+                "unit": nullable_string,
+                "tolerance": nullable_string
+            }
+        }),
+    );
+    insert(
+        "ParameterUpdateRequest",
+        json!({
+            "type": "object",
+            "required": ["id", "part", "name", "value"],
+            "properties": {
+                "id": integer,
+                "part": string,
+                "name": string,
+                "value": string,
+                "unit": nullable_string,
+                "tolerance": nullable_string
+            }
+        }),
+    );
+    insert(
+        "TagRequest",
+        json!({
+            "type": "object",
+            "required": ["part", "tag"],
+            "properties": { "part": string, "tag": string }
+        }),
+    );
+    insert(
+        "TagUpdateRequest",
+        json!({
+            "type": "object",
+            "required": ["part", "old_tag", "tag"],
+            "properties": {
+                "part": string,
+                "old_tag": string,
+                "tag": string
+            }
+        }),
+    );
+    insert(
+        "ReferenceRequest",
+        json!({
+            "type": "object",
+            "required": ["part", "reference_type", "title"],
+            "properties": {
+                "part": string,
+                "reference_type": string,
+                "title": string,
+                "url": nullable_string,
+                "local_path": nullable_string,
+                "description": nullable_string
+            }
+        }),
+    );
+    insert(
+        "ReferenceUpdateRequest",
+        json!({
+            "type": "object",
+            "required": ["id", "part", "reference_type", "title"],
+            "properties": {
+                "id": integer,
+                "part": string,
+                "reference_type": string,
+                "title": string,
+                "url": nullable_string,
+                "local_path": nullable_string,
+                "description": nullable_string
+            }
+        }),
+    );
+    insert(
+        "FileImportRequest",
+        json!({
+            "type": "object",
+            "required": ["file"],
+            "properties": { "file": string }
+        }),
+    );
+    insert(
+        "ExportRequest",
+        json!({
+            "type": "object",
+            "required": ["format", "output"],
+            "properties": {
+                "format": { "type": "string", "enum": ["json", "csv", "stock-csv"] },
+                "output": string
+            }
+        }),
+    );
+    insert(
+        "BackupRequest",
+        json!({
+            "type": "object",
+            "required": ["output"],
+            "properties": { "output": string }
+        }),
+    );
+    insert(
+        "RestoreRequest",
+        json!({
+            "type": "object",
+            "required": ["input"],
+            "properties": { "input": string }
+        }),
+    );
+    insert(
+        "StockBalanceDeleteRequest",
+        json!({
+            "type": "object",
+            "required": ["part", "location"],
+            "properties": { "part": string, "location": string }
+        }),
+    );
+    insert(
+        "StockLotDeleteRequest",
+        json!({
+            "type": "object",
+            "required": ["lot_id"],
+            "properties": { "lot_id": integer }
+        }),
+    );
+    insert(
+        "StockMovementDeleteRequest",
+        json!({
+            "type": "object",
+            "required": ["movement_id"],
+            "properties": { "movement_id": integer }
+        }),
+    );
+    insert(
+        "BoardCreateRequest",
+        json!({
+            "type": "object",
+            "required": ["name"],
+            "properties": { "name": string, "description": nullable_string }
+        }),
+    );
+    insert(
+        "BoardUpdateRequest",
+        json!({
+            "type": "object",
+            "required": ["board", "name"],
+            "properties": {
+                "board": string,
+                "revision": nullable_string,
+                "name": string,
+                "description": nullable_string,
+                "revision_name": nullable_string,
+                "source_file": nullable_string
+            }
+        }),
+    );
+    insert(
+        "BoardDeleteRequest",
+        json!({
+            "type": "object",
+            "required": ["board"],
+            "properties": { "board": string, "revision": nullable_string }
+        }),
+    );
+    insert(
+        "BomImportRequest",
+        json!({
+            "type": "object",
+            "required": ["board", "revision", "file"],
+            "properties": { "board": string, "revision": string, "file": string }
+        }),
+    );
+    insert(
+        "BomLineUpdateRequest",
+        json!({
+            "type": "object",
+            "required": ["line_id"],
+            "properties": {
+                "line_id": integer,
+                "identifier": nullable_string,
+                "description": nullable_string,
+                "quantity": { "type": "number", "nullable": true },
+                "dnp": { "type": "boolean", "nullable": true },
+                "expected_loss": { "type": "number", "nullable": true }
+            }
+        }),
+    );
+    insert(
+        "BomLineDeleteRequest",
+        json!({
+            "type": "object",
+            "required": ["line_id"],
+            "properties": { "line_id": integer }
+        }),
+    );
+    insert(
+        "BomLineLinkRequest",
+        json!({
+            "type": "object",
+            "required": ["line_id", "part"],
+            "properties": { "line_id": integer, "part": string }
+        }),
+    );
+    insert(
+        "SubstituteRequest",
+        json!({
+            "type": "object",
+            "required": ["line_id", "part"],
+            "properties": { "line_id": integer, "part": string, "note": nullable_string }
+        }),
+    );
+    insert(
+        "PurchaseListRequest",
+        json!({
+            "type": "object",
+            "required": ["board", "revision"],
+            "properties": { "board": string, "revision": string }
+        }),
+    );
+    insert(
+        "ManualPurchaseRequest",
+        json!({
+            "type": "object",
+            "required": ["part", "quantity"],
+            "properties": {
+                "part": string,
+                "quantity": number,
+                "reason": nullable_string
+            }
+        }),
+    );
+    insert(
+        "PurchaseLineUpdateRequest",
+        json!({
+            "type": "object",
+            "required": ["list_id", "line_id", "required_quantity"],
+            "properties": {
+                "list_id": integer,
+                "line_id": integer,
+                "required_quantity": number
+            }
+        }),
+    );
+    insert(
+        "PurchaseStatusRequest",
+        json!({
+            "type": "object",
+            "required": ["list_id", "status"],
+            "properties": {
+                "list_id": integer,
+                "status": { "type": "string", "enum": ["waiting", "executed"] },
+                "return_to": nullable_string
+            }
+        }),
+    );
+    insert(
+        "PurchaseReceiveRequest",
+        json!({
+            "type": "object",
+            "required": ["list_id", "part", "quantity", "location"],
+            "properties": {
+                "list_id": integer,
+                "part": string,
+                "quantity": number,
+                "location": string,
+                "lot": nullable_string,
+                "unit_cost": { "type": "number", "nullable": true }
+            }
+        }),
+    );
+    insert(
+        "PurchaseDeleteRequest",
+        json!({
+            "type": "object",
+            "required": ["list_id"],
+            "properties": { "list_id": integer }
+        }),
+    );
+    insert(
+        "BoardRevisionQuantityRequest",
+        json!({
+            "type": "object",
+            "required": ["board", "revision", "quantity"],
+            "properties": { "board": string, "revision": string, "quantity": number }
+        }),
+    );
+    insert(
+        "BuildConsumeRequest",
+        json!({
+            "type": "object",
+            "required": ["order_id", "quantity"],
+            "properties": {
+                "order_id": integer,
+                "quantity": number,
+                "output_part": nullable_string,
+                "output_location": nullable_string
+            }
+        }),
+    );
+    insert(
+        "BuildLossRequest",
+        json!({
+            "type": "object",
+            "required": ["order_id", "part", "quantity", "reason"],
+            "properties": {
+                "order_id": integer,
+                "part": string,
+                "quantity": number,
+                "reason": string
+            }
+        }),
+    );
+    insert(
+        "BuildOrderRequest",
+        json!({
+            "type": "object",
+            "required": ["order_id"],
+            "properties": { "order_id": integer }
+        }),
+    );
+    insert(
+        "BuildStatusRequest",
+        json!({
+            "type": "object",
+            "required": ["order_id", "status"],
+            "properties": { "order_id": integer, "status": string }
+        }),
+    );
+    for (name, field) in [
+        ("BoardsResponse", "boards"),
+        ("BomReportResponse", "report"),
+        ("BuildPlanResponse", "plan"),
+        ("BuildReportResponse", "report"),
+        ("PurchaseListResponse", "purchase_list"),
+    ] {
+        insert(
+            name,
+            json!({
+                "type": "object",
+                "required": [field],
+                "properties": { field: string }
+            }),
+        );
+    }
+    insert(
+        "BomContentsResponse",
+        json!({
+            "type": "object",
+            "required": ["contents"],
+            "properties": { "contents": string }
+        }),
+    );
+    insert(
+        "OpenApiDocument",
+        json!({
+            "type": "object",
+            "required": ["openapi", "info", "paths", "components"],
+            "properties": {
+                "openapi": string,
+                "info": { "type": "object" },
+                "paths": { "type": "object" },
+                "components": { "type": "object" }
+            }
+        }),
+    );
+    Value::Object(schemas)
+}
+
 #[allow(clippy::too_many_lines)]
 async fn openapi() -> Json<Value> {
+    let mut paths = serde_json::Map::new();
+    let search_description = "Matches part identifiers, customer code, manufacturer, MPN, description, category, value, unit, footprint, symbol, aliases, tags and parameters";
+    let movement_search_description =
+        "Matches component fields, locations, reason, provenance or purchase data";
+    let mut list_params = vec![openapi_search_param(search_description)];
+    list_params.extend(openapi_page_params());
+
+    paths.insert(
+        "/api/v1/health".to_owned(),
+        json!({
+            "get": openapi_get(
+                "Service health",
+                "Returns local API health information.",
+                Vec::new(),
+                "HealthResponse",
+                "Service is healthy"
+            )
+        }),
+    );
+    paths.insert(
+        "/api/v1/openapi.json".to_owned(),
+        json!({
+            "get": openapi_get(
+                "OpenAPI document",
+                "Returns this OpenAPI 3.0 document with paths, components and schemas.",
+                Vec::new(),
+                "OpenApiDocument",
+                "OpenAPI document"
+            )
+        }),
+    );
+    paths.insert(
+        "/api/v1/parts".to_owned(),
+        json!({
+            "get": openapi_get(
+                "List catalog components",
+                "Returns a paginated catalog list filtered by the same criteria used in the Web interface.",
+                list_params.clone(),
+                "PaginatedParts",
+                "Paginated component page"
+            ),
+            "post": openapi_post(
+                "Create component",
+                "Creates a catalog component and optional alias, reference, parameter and tag.",
+                "PartCreateRequest",
+                "MessageResponse",
+                "Component created"
+            )
+        }),
+    );
+    paths.insert(
+        "/api/v1/stock".to_owned(),
+        json!({
+            "get": openapi_get(
+                "List stock balances",
+                "Returns paginated stock balances filtered by catalog search criteria.",
+                list_params,
+                "PaginatedStock",
+                "Paginated stock balance page"
+            )
+        }),
+    );
+    let mut movement_params = vec![
+        openapi_search_param(movement_search_description),
+        openapi_query_param(
+            "type",
+            "Filters by event type (purchase, receipt, issue, transfer or build-consumption)",
+            json!({
+                "type": "string",
+                "enum": ["purchase", "receipt", "issue", "transfer", "build-consumption"]
+            }),
+        ),
+    ];
+    movement_params.extend(openapi_page_params());
+    paths.insert(
+        "/api/v1/movements".to_owned(),
+        json!({
+            "get": openapi_get(
+                "List consolidated movements",
+                "Returns paginated purchase, receipt, issue, transfer and build-consumption events.",
+                movement_params,
+                "PaginatedMovements",
+                "Paginated movement page"
+            )
+        }),
+    );
+    paths.insert(
+        "/api/v1/stock/reconcile".to_owned(),
+        json!({
+            "get": openapi_get(
+                "Reconcile stock",
+                "Rebuilds stock balances from stock lots and movements.",
+                Vec::new(),
+                "MessageResponse",
+                "Reconciliation result"
+            )
+        }),
+    );
+    paths.insert(
+        "/api/v1/stock/history".to_owned(),
+        json!({
+            "get": openapi_get(
+                "Stock history",
+                "Returns stock movement history for one component.",
+                vec![openapi_required_query_param(
+                    "part",
+                    "Component identifier",
+                    json!({ "type": "string" })
+                )],
+                "StockHistoryResponse",
+                "Component movement history"
+            )
+        }),
+    );
+    paths.insert(
+        "/api/v1/reports/stock".to_owned(),
+        json!({
+            "get": openapi_get(
+                "Stock valuation report",
+                "Returns stock quantities and estimated value per component.",
+                Vec::new(),
+                "StockReport",
+                "Stock valuation report"
+            )
+        }),
+    );
+    paths.insert(
+        "/api/v1/distributors/lookup".to_owned(),
+        json!({
+            "get": openapi_get(
+                "Look up distributors",
+                "Queries configured distributors for an MPN without changing the catalog.",
+                vec![openapi_required_query_param(
+                    "mpn",
+                    "Manufacturer part number",
+                    json!({ "type": "string" })
+                )],
+                "DistributorLookup",
+                "Distributor lookup result"
+            )
+        }),
+    );
+    let board_revision_params = vec![
+        openapi_required_query_param("board", "Board name", json!({ "type": "string" })),
+        openapi_required_query_param("revision", "Board revision", json!({ "type": "string" })),
+    ];
+    paths.insert(
+        "/api/v1/boards".to_owned(),
+        json!({
+            "get": openapi_get(
+                "List boards",
+                "Lists boards and their revisions.",
+                Vec::new(),
+                "BoardsResponse",
+                "Boards and revisions"
+            ),
+            "post": openapi_post(
+                "Create board",
+                "Creates a board with a default revision.",
+                "BoardCreateRequest",
+                "MessageResponse",
+                "Board created"
+            )
+        }),
+    );
+    paths.insert(
+        "/api/v1/boards/update".to_owned(),
+        json!({
+            "post": openapi_post(
+                "Update board",
+                "Updates a board or one of its revisions.",
+                "BoardUpdateRequest",
+                "MessageResponse",
+                "Board or revision updated"
+            )
+        }),
+    );
+    paths.insert(
+        "/api/v1/boards/delete".to_owned(),
+        json!({
+            "post": openapi_post(
+                "Delete board",
+                "Deletes a board or one of its revisions.",
+                "BoardDeleteRequest",
+                "MessageResponse",
+                "Board or revision deleted"
+            )
+        }),
+    );
+    paths.insert(
+        "/api/v1/boms/import".to_owned(),
+        json!({
+            "post": openapi_post(
+                "Import BOM CSV",
+                "Imports a BOM CSV file into a board revision.",
+                "BomImportRequest",
+                "MessageResponse",
+                "BOM imported from CSV"
+            )
+        }),
+    );
+    paths.insert(
+        "/api/v1/boms/import-xml".to_owned(),
+        json!({
+            "post": openapi_post(
+                "Import BOM XML",
+                "Imports an XML BOM file into a board revision.",
+                "BomImportRequest",
+                "MessageResponse",
+                "BOM imported from XML"
+            )
+        }),
+    );
+    paths.insert(
+        "/api/v1/boms/contents".to_owned(),
+        json!({
+            "get": openapi_get(
+                "BOM contents",
+                "Lists BOM lines for a board revision.",
+                board_revision_params.clone(),
+                "BomContentsResponse",
+                "BOM contents"
+            )
+        }),
+    );
+    paths.insert(
+        "/api/v1/boms/check".to_owned(),
+        json!({
+            "get": openapi_get(
+                "Check BOM availability",
+                "Checks stock availability and shortages for a board revision.",
+                board_revision_params.clone(),
+                "MessageResponse",
+                "BOM availability result"
+            )
+        }),
+    );
+    paths.insert(
+        "/api/v1/boms/report".to_owned(),
+        json!({
+            "get": openapi_get(
+                "BOM cost report",
+                "Returns the BOM cost report for a board revision.",
+                board_revision_params,
+                "BomReportResponse",
+                "BOM cost report"
+            )
+        }),
+    );
+    paths.insert(
+        "/api/v1/boms/purchase-lists".to_owned(),
+        json!({
+            "post": openapi_post(
+                "Create purchase list",
+                "Creates a purchase list from BOM shortages for a board revision.",
+                "PurchaseListRequest",
+                "MessageResponse",
+                "Purchase list created"
+            )
+        }),
+    );
+    paths.insert(
+        "/api/v1/boms/lines/update".to_owned(),
+        json!({
+            "post": openapi_post(
+                "Update BOM line",
+                "Updates editable fields of a BOM line.",
+                "BomLineUpdateRequest",
+                "MessageResponse",
+                "BOM line updated"
+            )
+        }),
+    );
+    paths.insert(
+        "/api/v1/boms/lines/delete".to_owned(),
+        json!({
+            "post": openapi_post(
+                "Delete BOM line",
+                "Deletes a BOM line.",
+                "BomLineDeleteRequest",
+                "MessageResponse",
+                "BOM line deleted"
+            )
+        }),
+    );
+    paths.insert(
+        "/api/v1/boms/lines/link".to_owned(),
+        json!({
+            "post": openapi_post(
+                "Link BOM line",
+                "Links a BOM line to a catalog component.",
+                "BomLineLinkRequest",
+                "MessageResponse",
+                "BOM line linked to a component"
+            )
+        }),
+    );
+    paths.insert(
+        "/api/v1/boms/substitutes".to_owned(),
+        json!({
+            "post": openapi_post(
+                "Add approved substitute",
+                "Adds an approved substitute to a BOM line.",
+                "SubstituteRequest",
+                "MessageResponse",
+                "Approved substitute added"
+            )
+        }),
+    );
+    paths.insert(
+        "/api/v1/purchases/show".to_owned(),
+        json!({
+            "get": openapi_get(
+                "Show purchase list",
+                "Returns purchase list details and lines.",
+                vec![openapi_required_query_param(
+                    "list_id",
+                    "Purchase list identifier",
+                    json!({ "type": "integer" })
+                )],
+                "PurchaseListResponse",
+                "Purchase list lines"
+            )
+        }),
+    );
+    paths.insert(
+        "/api/v1/purchases/manual".to_owned(),
+        json!({
+            "post": openapi_post(
+                "Create manual purchase list",
+                "Creates a purchase list for a component and quantity.",
+                "ManualPurchaseRequest",
+                "MessageResponse",
+                "Manual purchase list created"
+            )
+        }),
+    );
+    paths.insert(
+        "/api/v1/purchases/lines/update".to_owned(),
+        json!({
+            "post": openapi_post(
+                "Update purchase line",
+                "Updates the required quantity of a purchase line.",
+                "PurchaseLineUpdateRequest",
+                "MessageResponse",
+                "Purchase line updated"
+            )
+        }),
+    );
+    paths.insert(
+        "/api/v1/purchases/status".to_owned(),
+        json!({
+            "post": openapi_post(
+                "Update purchase list status",
+                "Changes a purchase list status between waiting and executed.",
+                "PurchaseStatusRequest",
+                "MessageResponse",
+                "Purchase list status updated"
+            )
+        }),
+    );
+    paths.insert(
+        "/api/v1/purchases/receive".to_owned(),
+        json!({
+            "post": openapi_post(
+                "Receive purchase",
+                "Receives stock against a purchase list line.",
+                "PurchaseReceiveRequest",
+                "MessageResponse",
+                "Purchase received into stock"
+            )
+        }),
+    );
+    paths.insert(
+        "/api/v1/purchases/delete".to_owned(),
+        json!({
+            "post": openapi_post(
+                "Delete purchase list",
+                "Deletes a waiting purchase list.",
+                "PurchaseDeleteRequest",
+                "MessageResponse",
+                "Purchase list deleted"
+            )
+        }),
+    );
+    paths.insert(
+        "/api/v1/builds/plan".to_owned(),
+        json!({
+            "get": openapi_get(
+                "Build plan",
+                "Returns buildable quantity and shortages for a board revision.",
+                board_revision_params_owned(),
+                "BuildPlanResponse",
+                "Buildable quantity"
+            )
+        }),
+    );
+    paths.insert(
+        "/api/v1/builds/prepare".to_owned(),
+        json!({
+            "post": openapi_post(
+                "Prepare build",
+                "Prepares a build by reserving stock or using purchase-backed shortages.",
+                "BoardRevisionQuantityRequest",
+                "MessageResponse",
+                "Build prepared (reserved or purchase-backed)"
+            )
+        }),
+    );
+    paths.insert(
+        "/api/v1/builds/report".to_owned(),
+        json!({
+            "get": openapi_get(
+                "Build report",
+                "Returns the build orders report.",
+                Vec::new(),
+                "BuildReportResponse",
+                "Build order report"
+            )
+        }),
+    );
+    paths.insert(
+        "/api/v1/builds/reserve".to_owned(),
+        json!({
+            "post": openapi_post(
+                "Reserve build",
+                "Reserves stock for a build order.",
+                "BoardRevisionQuantityRequest",
+                "MessageResponse",
+                "Build stock reserved"
+            )
+        }),
+    );
+    paths.insert(
+        "/api/v1/builds/consume".to_owned(),
+        json!({
+            "post": openapi_post(
+                "Consume build",
+                "Consumes reserved stock for a build order.",
+                "BuildConsumeRequest",
+                "MessageResponse",
+                "Build stock consumed"
+            )
+        }),
+    );
+    paths.insert(
+        "/api/v1/builds/loss".to_owned(),
+        json!({
+            "post": openapi_post(
+                "Register build loss",
+                "Registers a loss for a build order.",
+                "BuildLossRequest",
+                "MessageResponse",
+                "Build loss registered"
+            )
+        }),
+    );
+    paths.insert(
+        "/api/v1/builds/cancel".to_owned(),
+        json!({
+            "post": openapi_post(
+                "Cancel build",
+                "Cancels a build order and releases reservations.",
+                "BuildOrderRequest",
+                "MessageResponse",
+                "Build cancelled"
+            )
+        }),
+    );
+    paths.insert(
+        "/api/v1/builds/status".to_owned(),
+        json!({
+            "post": openapi_post(
+                "Update build status",
+                "Updates the status of a build order.",
+                "BuildStatusRequest",
+                "MessageResponse",
+                "Build status updated"
+            )
+        }),
+    );
+    paths.insert(
+        "/api/v1/builds/delete".to_owned(),
+        json!({
+            "post": openapi_post(
+                "Delete build",
+                "Deletes an unexecuted build order.",
+                "BuildOrderRequest",
+                "MessageResponse",
+                "Unexecuted build deleted"
+            )
+        }),
+    );
+    paths.insert(
+        "/api/v1/parts/update".to_owned(),
+        json!({
+            "post": openapi_post(
+                "Update component",
+                "Updates catalog master data for a component.",
+                "PartUpdateRequest",
+                "MessageResponse",
+                "Component updated"
+            )
+        }),
+    );
+    paths.insert(
+        "/api/v1/parts/enrich".to_owned(),
+        json!({
+            "post": openapi_post(
+                "Apply reviewed distributor data",
+                "Applies explicitly reviewed distributor fields and parameters to a component.",
+                "PartEnrichRequest",
+                "MessageResponse",
+                "Reviewed distributor data applied to a component"
+            )
+        }),
+    );
+    paths.insert(
+        "/api/v1/parts/delete".to_owned(),
+        json!({
+            "post": openapi_post(
+                "Delete component",
+                "Deletes an unused catalog component.",
+                "PartIdentifierRequest",
+                "MessageResponse",
+                "Component deleted"
+            )
+        }),
+    );
+    paths.insert(
+        "/api/v1/parts/import".to_owned(),
+        json!({
+            "post": openapi_post(
+                "Import components",
+                "Imports components from a CSV file path.",
+                "FileImportRequest",
+                "MessageResponse",
+                "Components imported from CSV"
+            )
+        }),
+    );
+    paths.insert(
+        "/api/v1/parts/aliases".to_owned(),
+        json!({
+            "post": openapi_post(
+                "Add alias",
+                "Adds an alias to a component.",
+                "AliasRequest",
+                "MessageResponse",
+                "Alias added"
+            )
+        }),
+    );
+    paths.insert(
+        "/api/v1/parts/aliases/update".to_owned(),
+        json!({
+            "post": openapi_post(
+                "Update alias",
+                "Updates an alias value or kind.",
+                "AliasUpdateRequest",
+                "MessageResponse",
+                "Alias updated"
+            )
+        }),
+    );
+    paths.insert(
+        "/api/v1/parts/aliases/delete".to_owned(),
+        json!({
+            "post": openapi_post(
+                "Delete alias",
+                "Deletes a component alias.",
+                "IdPartRequest",
+                "MessageResponse",
+                "Alias deleted"
+            )
+        }),
+    );
+    paths.insert(
+        "/api/v1/parts/parameters".to_owned(),
+        json!({
+            "post": openapi_post(
+                "Add parameter",
+                "Adds a parameter to a component.",
+                "ParameterRequest",
+                "MessageResponse",
+                "Parameter added"
+            )
+        }),
+    );
+    paths.insert(
+        "/api/v1/parts/parameters/update".to_owned(),
+        json!({
+            "post": openapi_post(
+                "Update parameter",
+                "Updates a component parameter.",
+                "ParameterUpdateRequest",
+                "MessageResponse",
+                "Parameter updated"
+            )
+        }),
+    );
+    paths.insert(
+        "/api/v1/parts/parameters/delete".to_owned(),
+        json!({
+            "post": openapi_post(
+                "Delete parameter",
+                "Deletes a component parameter.",
+                "IdPartRequest",
+                "MessageResponse",
+                "Parameter deleted"
+            )
+        }),
+    );
+    paths.insert(
+        "/api/v1/parts/tags".to_owned(),
+        json!({
+            "post": openapi_post(
+                "Add tag",
+                "Adds a tag to a component.",
+                "TagRequest",
+                "MessageResponse",
+                "Tag added"
+            )
+        }),
+    );
+    paths.insert(
+        "/api/v1/parts/tags/update".to_owned(),
+        json!({
+            "post": openapi_post(
+                "Update tag",
+                "Renames a component tag.",
+                "TagUpdateRequest",
+                "MessageResponse",
+                "Tag updated"
+            )
+        }),
+    );
+    paths.insert(
+        "/api/v1/parts/tags/delete".to_owned(),
+        json!({
+            "post": openapi_post(
+                "Delete tag",
+                "Deletes a component tag.",
+                "TagRequest",
+                "MessageResponse",
+                "Tag deleted"
+            )
+        }),
+    );
+    paths.insert(
+        "/api/v1/parts/references".to_owned(),
+        json!({
+            "post": openapi_post(
+                "Add reference",
+                "Adds a reference to a component.",
+                "ReferenceRequest",
+                "MessageResponse",
+                "Reference added"
+            )
+        }),
+    );
+    paths.insert(
+        "/api/v1/parts/references/update".to_owned(),
+        json!({
+            "post": openapi_post(
+                "Update reference",
+                "Updates a component reference.",
+                "ReferenceUpdateRequest",
+                "MessageResponse",
+                "Reference updated"
+            )
+        }),
+    );
+    paths.insert(
+        "/api/v1/parts/references/delete".to_owned(),
+        json!({
+            "post": openapi_post(
+                "Delete reference",
+                "Deletes a component reference.",
+                "IdPartRequest",
+                "MessageResponse",
+                "Reference deleted"
+            )
+        }),
+    );
+    paths.insert(
+        "/api/v1/stock/in".to_owned(),
+        json!({
+            "post": openapi_post(
+                "Receive stock",
+                "Adds stock to a location, optionally with lot and unit cost.",
+                "StockInRequest",
+                "MessageResponse",
+                "Stock received"
+            )
+        }),
+    );
+    paths.insert(
+        "/api/v1/stock/out".to_owned(),
+        json!({
+            "post": openapi_post(
+                "Issue stock",
+                "Removes stock from a location.",
+                "StockOutRequest",
+                "MessageResponse",
+                "Stock issued"
+            )
+        }),
+    );
+    paths.insert(
+        "/api/v1/stock/move".to_owned(),
+        json!({
+            "post": openapi_post(
+                "Move stock",
+                "Transfers stock between locations.",
+                "StockMoveRequest",
+                "MessageResponse",
+                "Stock transferred"
+            )
+        }),
+    );
+    paths.insert(
+        "/api/v1/stock/import".to_owned(),
+        json!({
+            "post": openapi_post(
+                "Import stock",
+                "Imports stock from a CSV or XML file path.",
+                "FileImportRequest",
+                "MessageResponse",
+                "Stock imported from CSV or XML"
+            )
+        }),
+    );
+    paths.insert(
+        "/api/v1/stock/balance-delete".to_owned(),
+        json!({
+            "post": openapi_post(
+                "Delete stock balance",
+                "Deletes an empty stock balance.",
+                "StockBalanceDeleteRequest",
+                "MessageResponse",
+                "Empty stock balance deleted"
+            )
+        }),
+    );
+    paths.insert(
+        "/api/v1/stock/lot-delete".to_owned(),
+        json!({
+            "post": openapi_post(
+                "Delete stock lot",
+                "Deletes an empty stock lot.",
+                "StockLotDeleteRequest",
+                "MessageResponse",
+                "Empty stock lot deleted"
+            )
+        }),
+    );
+    paths.insert(
+        "/api/v1/stock/movement-delete".to_owned(),
+        json!({
+            "post": openapi_post(
+                "Delete stock movement",
+                "Reverses and deletes a stock movement.",
+                "StockMovementDeleteRequest",
+                "MessageResponse",
+                "Stock movement reversed and deleted"
+            )
+        }),
+    );
+    paths.insert(
+        "/api/v1/export".to_owned(),
+        json!({
+            "post": openapi_post(
+                "Export data",
+                "Exports the database as JSON, components CSV or stock CSV.",
+                "ExportRequest",
+                "MessageResponse",
+                "Data exported"
+            )
+        }),
+    );
+    paths.insert(
+        "/api/v1/backup".to_owned(),
+        json!({
+            "post": openapi_post(
+                "Create backup",
+                "Creates a database backup file.",
+                "BackupRequest",
+                "MessageResponse",
+                "Database backup created"
+            )
+        }),
+    );
+    paths.insert(
+        "/api/v1/restore".to_owned(),
+        json!({
+            "post": openapi_post(
+                "Restore backup",
+                "Restores a validated PartNest backup file.",
+                "RestoreRequest",
+                "MessageResponse",
+                "Database backup restored"
+            )
+        }),
+    );
     Json(json!({
         "openapi": "3.0.3",
         "info": {
@@ -548,123 +2622,58 @@ async fn openapi() -> Json<Value> {
             "version": "1.0.0",
             "description": "Local offline-first API for electronic component inventory"
         },
-        "paths": {
-            "/api/v1/health": {
-                "get": {
-                    "responses": { "200": { "description": "Service health" } }
-                }
-            },
-            "/api/v1/parts": {
-                "get": {
-                    "parameters": [{
-                        "name": "search",
-                        "in": "query",
-                        "required": false,
-                        "schema": { "type": "string" }
-                    }],
-                    "responses": { "200": { "description": "Catalog components" } }
-                }
-            },
-            "/api/v1/stock": {
-                "get": {
-                    "parameters": [{
-                        "name": "search",
-                        "in": "query",
-                        "required": false,
-                        "schema": { "type": "string" }
-                    }],
-                    "responses": { "200": { "description": "Stock balances" } }
-                }
-            },
-            "/api/v1/stock/in": {
-                "post": {
-                    "requestBody": { "required": true },
-                    "responses": { "200": { "description": "Stock received" } }
-                }
-            },
-            "/api/v1/stock/out": {
-                "post": {
-                    "requestBody": { "required": true },
-                    "responses": { "200": { "description": "Stock issued" } }
-                }
-            },
-            "/api/v1/stock/move": {
-                "post": {
-                    "requestBody": { "required": true },
-                    "responses": { "200": { "description": "Stock transferred" } }
-                }
-            },
-            "/api/v1/reports/stock": {
-                "get": {
-                    "responses": { "200": { "description": "Stock valuation report" } }
-                }
-            },
-            "/api/v1/boms/check": {
-                "get": {
-                    "responses": { "200": { "description": "BOM availability" } }
-                }
-            },
-            "/api/v1/boms/report": {
-                "get": {
-                    "responses": { "200": { "description": "BOM cost report" } }
-                }
-            },
-            "/api/v1/boms/purchase-lists": {
-                "post": {
-                    "requestBody": { "required": true },
-                    "responses": { "200": { "description": "Purchase list created" } }
-                }
-            },
-            "/api/v1/builds/reserve": {
-                "post": {
-                    "requestBody": { "required": true },
-                    "responses": { "200": { "description": "Build stock reserved" } }
-                }
-            },
-            "/api/v1/builds/consume": {
-                "post": {
-                    "requestBody": { "required": true },
-                    "responses": { "200": { "description": "Build stock consumed" } }
-                }
-            },
-            "/api/v1/builds/loss": {
-                "post": {
-                    "requestBody": { "required": true },
-                    "responses": { "200": { "description": "Build loss registered" } }
-                }
-            },
-            "/api/v1/builds/cancel": {
-                "post": {
-                    "requestBody": { "required": true },
-                    "responses": { "200": { "description": "Build cancelled" } }
-                }
-            }
-        }
+        "paths": Value::Object(paths),
+        "components": { "schemas": openapi_schemas() }
     }))
 }
 
-async fn api_parts(
-    State(state): State<Arc<AppState>>,
-    Query(query): Query<StockQuery>,
-) -> Result<Json<Vec<ApiPart>>> {
-    let connection = connection(&state)?;
-    let pattern = query.search.map(|value| format!("%{value}%"));
-    let mut statement = connection
-        .prepare(
-            "SELECT p.part_number, p.company_part_number, m.name,
-                    p.manufacturer_part_number, p.description, p.category,
-                    p.value, p.unit, p.footprint, p.currency
-             FROM parts p
-             JOIN manufacturers m ON m.id = p.manufacturer_id
-             WHERE (?1 IS NULL OR p.part_number LIKE ?1
-                    OR p.company_part_number LIKE ?1
-                    OR p.manufacturer_part_number LIKE ?1
-                    OR p.description LIKE ?1)
-             ORDER BY p.part_number",
-        )
+fn board_revision_params_owned() -> Vec<Value> {
+    vec![
+        openapi_required_query_param("board", "Board name", json!({ "type": "string" })),
+        openapi_required_query_param("revision", "Board revision", json!({ "type": "string" })),
+    ]
+}
+
+fn normalized_search_pattern(search: Option<&str>) -> Option<String> {
+    search
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|value| format!("%{value}%"))
+}
+
+fn load_parts_page(
+    connection: &rusqlite::Connection,
+    search: Option<&str>,
+    pagination: Pagination,
+) -> Result<(Vec<ApiPart>, PageInfo)> {
+    let pattern = normalized_search_pattern(search);
+    let count_sql = format!(
+        "SELECT COUNT(*)
+         FROM parts p
+         JOIN manufacturers m ON m.id = p.manufacturer_id
+         WHERE ?1 IS NULL OR {}",
+        catalog::PART_SEARCH_PREDICATE
+    );
+    let total: i64 = connection
+        .query_row(&count_sql, params![pattern.as_deref()], |row| row.get(0))
         .map_err(operation_error)?;
+    let info = PageInfo::new(pagination, usize::try_from(total).unwrap_or(0));
+    let sql = format!(
+        "SELECT p.part_number, p.company_part_number, m.name,
+                p.manufacturer_part_number, p.description, p.category,
+                p.value, p.unit, p.footprint, p.symbol, p.currency
+         FROM parts p
+         JOIN manufacturers m ON m.id = p.manufacturer_id
+         WHERE ?1 IS NULL OR {}
+         ORDER BY p.part_number
+         LIMIT ?2 OFFSET ?3",
+        catalog::PART_SEARCH_PREDICATE
+    );
+    let limit = i64::try_from(info.page_size).unwrap_or(i64::MAX);
+    let offset = i64::try_from(info.offset()).unwrap_or(i64::MAX);
+    let mut statement = connection.prepare(&sql).map_err(operation_error)?;
     let rows = statement
-        .query_map(params![pattern], |row| {
+        .query_map(params![pattern.as_deref(), limit, offset], |row| {
             Ok(ApiPart {
                 part_number: row.get(0)?,
                 company_part_number: row.get(1)?,
@@ -675,48 +2684,163 @@ async fn api_parts(
                 value: row.get(6)?,
                 unit: row.get(7)?,
                 footprint: row.get(8)?,
-                currency: row.get(9)?,
+                symbol: row.get(9)?,
+                currency: row.get(10)?,
             })
         })
         .map_err(operation_error)?;
-    rows.map(|row| row.map_err(operation_error))
-        .collect::<Result<Vec<_>>>()
-        .map(Json)
+    let items = rows
+        .map(|row| row.map_err(operation_error))
+        .collect::<Result<Vec<_>>>()?;
+    Ok((items, info))
 }
 
-async fn api_stock(
-    State(state): State<Arc<AppState>>,
-    Query(query): Query<StockQuery>,
-) -> Result<Json<Vec<ApiStockRow>>> {
-    let connection = connection(&state)?;
-    let pattern = query.search.map(|value| format!("%{value}%"));
-    let mut statement = connection
-        .prepare(
-            "SELECT p.part_number, l.name, b.quantity_on_hand,
-                    b.quantity_reserved, b.quantity_available
-             FROM stock_balances b
-             JOIN parts p ON p.id = b.part_id
-             JOIN locations l ON l.id = b.location_id
-             WHERE (?1 IS NULL OR p.part_number LIKE ?1
-                    OR p.company_part_number LIKE ?1
-                    OR p.manufacturer_part_number LIKE ?1)
-             ORDER BY p.part_number, l.name",
-        )
+fn load_stock_page(
+    connection: &rusqlite::Connection,
+    search: Option<&str>,
+    pagination: Pagination,
+) -> Result<(Vec<StockTableRow>, PageInfo)> {
+    let pattern = normalized_search_pattern(search);
+    let count_sql = format!(
+        "SELECT COUNT(*)
+         FROM stock_balances b
+         JOIN parts p ON p.id = b.part_id
+         JOIN manufacturers m ON m.id = p.manufacturer_id
+         JOIN locations l ON l.id = b.location_id
+         WHERE ?1 IS NULL OR {}",
+        catalog::PART_SEARCH_PREDICATE
+    );
+    let total: i64 = connection
+        .query_row(&count_sql, params![pattern.as_deref()], |row| row.get(0))
         .map_err(operation_error)?;
+    let info = PageInfo::new(pagination, usize::try_from(total).unwrap_or(0));
+    let sql = format!(
+        "SELECT p.part_number, l.name, b.quantity_on_hand,
+                b.quantity_reserved, b.quantity_available,
+                p.company_part_number, p.manufacturer_part_number,
+                COALESCE(p.value, ''), COALESCE(p.unit, '')
+         FROM stock_balances b
+         JOIN parts p ON p.id = b.part_id
+         JOIN manufacturers m ON m.id = p.manufacturer_id
+         JOIN locations l ON l.id = b.location_id
+         WHERE ?1 IS NULL OR {}
+         ORDER BY p.part_number, l.name
+         LIMIT ?2 OFFSET ?3",
+        catalog::PART_SEARCH_PREDICATE
+    );
+    let limit = i64::try_from(info.page_size).unwrap_or(i64::MAX);
+    let offset = i64::try_from(info.offset()).unwrap_or(i64::MAX);
+    let mut statement = connection.prepare(&sql).map_err(operation_error)?;
     let rows = statement
-        .query_map(params![pattern], |row| {
-            Ok(ApiStockRow {
+        .query_map(params![pattern.as_deref(), limit, offset], |row| {
+            Ok(StockTableRow {
                 part_number: row.get(0)?,
                 location: row.get(1)?,
                 quantity_on_hand: row.get(2)?,
                 quantity_reserved: row.get(3)?,
                 quantity_available: row.get(4)?,
+                company_part_number: row.get(5)?,
+                manufacturer_part_number: row.get(6)?,
+                value: row.get(7)?,
+                unit: row.get(8)?,
             })
         })
         .map_err(operation_error)?;
-    rows.map(|row| row.map_err(operation_error))
-        .collect::<Result<Vec<_>>>()
-        .map(Json)
+    let items = rows
+        .map(|row| row.map_err(operation_error))
+        .collect::<Result<Vec<_>>>()?;
+    Ok((items, info))
+}
+
+fn page_href(
+    base_path: &str,
+    search: Option<&str>,
+    event_type: Option<&str>,
+    page: usize,
+    page_size: usize,
+) -> String {
+    let mut serializer = form_urlencoded::Serializer::new(String::new());
+    if let Some(search) = search.map(str::trim).filter(|value| !value.is_empty()) {
+        serializer.append_pair("search", search);
+    }
+    if let Some(event_type) = event_type.map(str::trim).filter(|value| !value.is_empty()) {
+        serializer.append_pair("type", event_type);
+    }
+    serializer.append_pair("page", &page.to_string());
+    serializer.append_pair("page_size", &page_size.to_string());
+    format!("{base_path}?{}", serializer.finish())
+}
+
+fn pagination_nav(
+    pt: bool,
+    base_path: &str,
+    search: Option<&str>,
+    event_type: Option<&str>,
+    info: PageInfo,
+) -> String {
+    let summary = if pt {
+        format!(
+            "Página {} de {} ({} itens)",
+            info.page, info.total_pages, info.total
+        )
+    } else {
+        format!(
+            "Page {} of {} ({} items)",
+            info.page, info.total_pages, info.total
+        )
+    };
+    let mut html =
+        format!("<nav class=\"pagination\" aria-label=\"Pagination\"><span>{summary}</span>");
+    if info.page > 1 {
+        let href = page_href(base_path, search, event_type, info.page - 1, info.page_size);
+        let _ = write!(
+            html,
+            "<a class=\"button secondary\" href=\"{}\">{}</a>",
+            escape_html(&href),
+            if pt { "Anterior" } else { "Previous" }
+        );
+    }
+    if info.page < info.total_pages {
+        let href = page_href(base_path, search, event_type, info.page + 1, info.page_size);
+        let _ = write!(
+            html,
+            "<a class=\"button secondary\" href=\"{}\">{}</a>",
+            escape_html(&href),
+            if pt { "Próxima" } else { "Next" }
+        );
+    }
+    html.push_str("</nav>");
+    html
+}
+
+async fn api_parts(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<SearchQuery>,
+) -> Result<Json<Paginated<ApiPart>>> {
+    let connection = connection(&state)?;
+    let pagination = Pagination::from_query(query.page, query.page_size);
+    let (items, info) = load_parts_page(&connection, query.search.as_deref(), pagination)?;
+    Ok(Json(Paginated::new(items, info)))
+}
+
+async fn api_stock(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<SearchQuery>,
+) -> Result<Json<Paginated<ApiStockRow>>> {
+    let connection = connection(&state)?;
+    let pagination = Pagination::from_query(query.page, query.page_size);
+    let (rows, info) = load_stock_page(&connection, query.search.as_deref(), pagination)?;
+    let items = rows
+        .into_iter()
+        .map(|row| ApiStockRow {
+            part_number: row.part_number,
+            location: row.location,
+            quantity_on_hand: row.quantity_on_hand,
+            quantity_reserved: row.quantity_reserved,
+            quantity_available: row.quantity_available,
+        })
+        .collect();
+    Ok(Json(Paginated::new(items, info)))
 }
 
 async fn api_stock_in(
@@ -906,6 +3030,657 @@ async fn api_build_cancel(
     Ok(Json(json!({ "message": message })))
 }
 
+fn message_json(message: &str) -> Json<Value> {
+    Json(json!({ "message": message }))
+}
+
+async fn api_add_part(
+    State(state): State<Arc<AppState>>,
+    Json(form): Json<PartForm>,
+) -> Result<Json<Value>> {
+    let connection = connection(&state)?;
+    let message = catalog::add_part_bundle(&connection, &part_bundle_from_form(form)?)?;
+    Ok(message_json(&message))
+}
+
+async fn api_update_part(
+    State(state): State<Arc<AppState>>,
+    Json(form): Json<PartUpdateForm>,
+) -> Result<Json<Value>> {
+    let connection = connection(&state)?;
+    let message = catalog::update_part(&connection, &part_update_input(form))?;
+    Ok(message_json(&message))
+}
+
+async fn lookup_distributors(
+    mpn: String,
+    data_dir: PathBuf,
+    settings: distributors::DistributorSettings,
+) -> Result<distributors::DistributorLookup> {
+    tokio::task::spawn_blocking(move || distributors::lookup(&mpn, &data_dir, &settings))
+        .await
+        .map_err(|error| AppError::Operation(format!("distributor lookup task failed: {error}")))?
+}
+
+async fn api_lookup_distributor(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<DistributorLookupQuery>,
+) -> Result<Json<distributors::DistributorLookup>> {
+    let lookup = lookup_distributors(
+        query.mpn,
+        state.data_dir.clone(),
+        state.distributors.clone(),
+    )
+    .await?;
+    Ok(Json(lookup))
+}
+
+async fn api_enrich_part(
+    State(state): State<Arc<AppState>>,
+    Json(form): Json<ApiPartEnrichForm>,
+) -> Result<Json<Value>> {
+    let ApiPartEnrichForm {
+        part,
+        mpn,
+        distributor,
+        manufacturer,
+        description,
+        category,
+        footprint,
+        datasheet_url,
+        product_url,
+        reference_description,
+        parameters,
+    } = form;
+    let proposal = distributors::proposal_from_enrich_fields(
+        mpn,
+        distributor,
+        manufacturer,
+        description,
+        category,
+        footprint,
+        datasheet_url,
+        product_url,
+        reference_description,
+        parameters.unwrap_or_default(),
+    );
+    let connection = connection(&state)?;
+    let message = distributors::apply_proposal(&connection, &part, &proposal)?;
+    Ok(message_json(&message))
+}
+
+async fn api_delete_part(
+    State(state): State<Arc<AppState>>,
+    Json(form): Json<PartDeleteForm>,
+) -> Result<Json<Value>> {
+    let connection = connection(&state)?;
+    let message = catalog::delete_part(&connection, &form.part)?;
+    Ok(message_json(&message))
+}
+
+async fn api_import_parts(
+    State(state): State<Arc<AppState>>,
+    Json(form): Json<ImportPathForm>,
+) -> Result<Json<Value>> {
+    let connection = connection(&state)?;
+    let message = catalog::import_parts(
+        &connection,
+        &catalog::PartImportInput {
+            file: PathBuf::from(form.file),
+        },
+    )?;
+    Ok(message_json(&message))
+}
+
+async fn api_add_alias(
+    State(state): State<Arc<AppState>>,
+    Json(form): Json<AliasForm>,
+) -> Result<Json<Value>> {
+    let connection = connection(&state)?;
+    let message = catalog::add_alias(
+        &connection,
+        &catalog::AliasInput {
+            part_identifier: form.part,
+            value: form.value,
+            kind: form
+                .kind
+                .filter(|kind| !kind.trim().is_empty())
+                .unwrap_or_else(|| "other".to_owned()),
+        },
+    )?;
+    Ok(message_json(&message))
+}
+
+async fn api_update_alias(
+    State(state): State<Arc<AppState>>,
+    Json(form): Json<AliasUpdateForm>,
+) -> Result<Json<Value>> {
+    let connection = connection(&state)?;
+    let message = catalog::update_alias(
+        &connection,
+        &catalog::AliasUpdateInput {
+            id: form.id,
+            part_identifier: form.part,
+            value: form.value,
+            kind: form.kind,
+        },
+    )?;
+    Ok(message_json(&message))
+}
+
+async fn api_delete_alias(
+    State(state): State<Arc<AppState>>,
+    Json(form): Json<AliasDeleteForm>,
+) -> Result<Json<Value>> {
+    let connection = connection(&state)?;
+    let message = catalog::delete_alias(&connection, &form.part, form.id)?;
+    Ok(message_json(&message))
+}
+
+async fn api_add_parameter(
+    State(state): State<Arc<AppState>>,
+    Json(form): Json<ParameterForm>,
+) -> Result<Json<Value>> {
+    let connection = connection(&state)?;
+    let message = catalog::add_parameter(
+        &connection,
+        &catalog::ParameterInput {
+            part_identifier: form.part,
+            name: form.name,
+            value: form.value,
+            unit: form.unit.filter(|value| !value.trim().is_empty()),
+            tolerance: form.tolerance,
+        },
+    )?;
+    Ok(message_json(&message))
+}
+
+async fn api_update_parameter(
+    State(state): State<Arc<AppState>>,
+    Json(form): Json<ParameterUpdateForm>,
+) -> Result<Json<Value>> {
+    let connection = connection(&state)?;
+    let message = catalog::update_parameter(
+        &connection,
+        &catalog::ParameterUpdateInput {
+            id: form.id,
+            part_identifier: form.part,
+            name: form.name,
+            value: form.value,
+            unit: form.unit,
+            tolerance: form.tolerance,
+        },
+    )?;
+    Ok(message_json(&message))
+}
+
+async fn api_delete_parameter(
+    State(state): State<Arc<AppState>>,
+    Json(form): Json<ParameterDeleteForm>,
+) -> Result<Json<Value>> {
+    let connection = connection(&state)?;
+    let message = catalog::delete_parameter(&connection, &form.part, form.id)?;
+    Ok(message_json(&message))
+}
+
+async fn api_add_tag(
+    State(state): State<Arc<AppState>>,
+    Json(form): Json<TagForm>,
+) -> Result<Json<Value>> {
+    let connection = connection(&state)?;
+    let message = catalog::add_tag(&connection, &form.part, &form.tag)?;
+    Ok(message_json(&message))
+}
+
+async fn api_update_tag(
+    State(state): State<Arc<AppState>>,
+    Json(form): Json<TagUpdateForm>,
+) -> Result<Json<Value>> {
+    let connection = connection(&state)?;
+    let message = catalog::update_tag(&connection, &form.part, &form.old_tag, &form.tag)?;
+    Ok(message_json(&message))
+}
+
+async fn api_delete_tag(
+    State(state): State<Arc<AppState>>,
+    Json(form): Json<TagDeleteForm>,
+) -> Result<Json<Value>> {
+    let connection = connection(&state)?;
+    let message = catalog::delete_tag(&connection, &form.part, &form.tag)?;
+    Ok(message_json(&message))
+}
+
+async fn api_add_reference(
+    State(state): State<Arc<AppState>>,
+    Json(form): Json<ReferenceForm>,
+) -> Result<Json<Value>> {
+    let connection = connection(&state)?;
+    let message = catalog::add_reference(
+        &connection,
+        &catalog::ReferenceInput {
+            part_identifier: form.part,
+            reference_type: form.reference_type,
+            title: form.title,
+            url: form.url.filter(|value| !value.trim().is_empty()),
+            local_path: form.local_path.filter(|value| !value.trim().is_empty()),
+            description: form.description.filter(|value| !value.trim().is_empty()),
+        },
+    )?;
+    Ok(message_json(&message))
+}
+
+async fn api_update_reference(
+    State(state): State<Arc<AppState>>,
+    Json(form): Json<ReferenceUpdateForm>,
+) -> Result<Json<Value>> {
+    let connection = connection(&state)?;
+    let message = catalog::update_reference(
+        &connection,
+        &catalog::ReferenceUpdateInput {
+            id: form.id,
+            part_identifier: form.part,
+            reference_type: form.reference_type,
+            title: form.title,
+            url: form.url.filter(|value| !value.trim().is_empty()),
+            local_path: form.local_path.filter(|value| !value.trim().is_empty()),
+            description: form.description,
+        },
+    )?;
+    Ok(message_json(&message))
+}
+
+async fn api_delete_reference(
+    State(state): State<Arc<AppState>>,
+    Json(form): Json<ReferenceDeleteForm>,
+) -> Result<Json<Value>> {
+    let connection = connection(&state)?;
+    let message = catalog::delete_reference(&connection, &form.part, form.id)?;
+    Ok(message_json(&message))
+}
+
+async fn api_import_stock(
+    State(state): State<Arc<AppState>>,
+    Json(form): Json<ImportPathForm>,
+) -> Result<Json<Value>> {
+    let connection = connection(&state)?;
+    let message = inventory::import_stock(
+        &connection,
+        &inventory::StockImportInput {
+            file: PathBuf::from(form.file),
+        },
+    )?;
+    Ok(message_json(&message))
+}
+
+async fn api_delete_stock_balance(
+    State(state): State<Arc<AppState>>,
+    Json(form): Json<StockBalanceDeleteForm>,
+) -> Result<Json<Value>> {
+    let connection = connection(&state)?;
+    let message = inventory::delete_stock_balance(&connection, &form.part, &form.location)?;
+    Ok(message_json(&message))
+}
+
+async fn api_delete_stock_lot(
+    State(state): State<Arc<AppState>>,
+    Json(form): Json<StockLotDeleteForm>,
+) -> Result<Json<Value>> {
+    let connection = connection(&state)?;
+    let message = inventory::delete_stock_lot(&connection, form.lot_id)?;
+    Ok(message_json(&message))
+}
+
+async fn api_delete_stock_movement(
+    State(state): State<Arc<AppState>>,
+    Json(form): Json<StockMovementDeleteForm>,
+) -> Result<Json<Value>> {
+    let connection = connection(&state)?;
+    let message = inventory::delete_stock_movement(&connection, form.movement_id)?;
+    Ok(message_json(&message))
+}
+
+async fn api_stock_reconcile(State(state): State<Arc<AppState>>) -> Result<Json<Value>> {
+    let connection = connection(&state)?;
+    let message = inventory::reconcile(&connection)?;
+    Ok(message_json(&message))
+}
+
+async fn api_stock_history(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<PartViewQuery>,
+) -> Result<Json<Value>> {
+    let connection = connection(&state)?;
+    let message = inventory::history(&connection, &query.part)?;
+    Ok(Json(json!({ "history": message })))
+}
+
+async fn api_movements(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<MovementQuery>,
+) -> Result<Json<Paginated<ApiMovement>>> {
+    let connection = connection(&state)?;
+    let pagination = Pagination::from_query(query.page, query.page_size);
+    let (_, total) = inventory::movement_records_page(
+        &connection,
+        query.search.as_deref(),
+        query.event_type.as_deref(),
+        0,
+        0,
+    )?;
+    let info = PageInfo::new(pagination, total);
+    let records = if total == 0 {
+        Vec::new()
+    } else {
+        inventory::movement_records_page(
+            &connection,
+            query.search.as_deref(),
+            query.event_type.as_deref(),
+            info.page_size,
+            info.offset(),
+        )?
+        .0
+    };
+    let items = records
+        .into_iter()
+        .map(|record| ApiMovement {
+            event_id: record.event_id,
+            event_type: record.event_type,
+            component: record.component,
+            quantity: record.quantity,
+            source: record.source,
+            destination: record.destination,
+            status: record.status,
+            created_at: record.created_at,
+            purchase_list_id: record.purchase_list_id,
+        })
+        .collect();
+    Ok(Json(Paginated::new(items, info)))
+}
+
+async fn api_boards(State(state): State<Arc<AppState>>) -> Result<Json<Value>> {
+    let connection = connection(&state)?;
+    let message = bom::list_boards(&connection)?;
+    Ok(Json(json!({ "boards": message })))
+}
+
+async fn api_add_board(
+    State(state): State<Arc<AppState>>,
+    Json(form): Json<BoardForm>,
+) -> Result<Json<Value>> {
+    let connection = connection(&state)?;
+    let message = bom::create_board(
+        &connection,
+        &bom::BoardInput {
+            name: form.name,
+            description: form.description,
+        },
+    )?;
+    Ok(message_json(&message))
+}
+
+async fn api_update_board(
+    State(state): State<Arc<AppState>>,
+    Json(form): Json<BoardUpdateForm>,
+) -> Result<Json<Value>> {
+    let connection = connection(&state)?;
+    let message = bom::update_board(
+        &connection,
+        &bom::BoardUpdateInput {
+            board: form.board,
+            revision: form.revision,
+            name: form.name,
+            description: form.description,
+            revision_name: form.revision_name,
+            source_file: form.source_file,
+        },
+    )?;
+    Ok(message_json(&message))
+}
+
+async fn api_delete_board(
+    State(state): State<Arc<AppState>>,
+    Json(form): Json<BoardDeleteForm>,
+) -> Result<Json<Value>> {
+    let connection = connection(&state)?;
+    let revision = form.revision.unwrap_or_default();
+    let message = bom::delete_board(&connection, &form.board, &revision)?;
+    Ok(message_json(&message))
+}
+
+async fn api_import_bom(
+    State(state): State<Arc<AppState>>,
+    Json(form): Json<BomImportForm>,
+) -> Result<Json<Value>> {
+    let connection = connection(&state)?;
+    let message = bom::import_bom(
+        &connection,
+        &bom::BomImportInput {
+            board: form.board,
+            revision: form.revision,
+            file: PathBuf::from(form.file),
+        },
+    )?;
+    Ok(message_json(&message))
+}
+
+async fn api_import_bom_xml(
+    State(state): State<Arc<AppState>>,
+    Json(form): Json<BomImportForm>,
+) -> Result<Json<Value>> {
+    let connection = connection(&state)?;
+    let message = bom::import_bom_xml(
+        &connection,
+        &bom::BomXmlImportInput {
+            board: form.board,
+            revision: form.revision,
+            file: PathBuf::from(form.file),
+        },
+    )?;
+    Ok(message_json(&message))
+}
+
+async fn api_bom_contents(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<BomQuery>,
+) -> Result<Json<Value>> {
+    let connection = connection(&state)?;
+    let message = bom::contents(&connection, &query.board, &query.revision)?;
+    Ok(Json(json!({ "contents": message })))
+}
+
+async fn api_update_bom_line(
+    State(state): State<Arc<AppState>>,
+    Json(form): Json<ApiBomLineUpdateRequest>,
+) -> Result<Json<Value>> {
+    let connection = connection(&state)?;
+    let message = bom::update_bom_line(
+        &connection,
+        &bom::BomLineUpdateInput {
+            line_id: form.line_id,
+            identifier: form.identifier,
+            description: form.description,
+            quantity: form.quantity,
+            dnp: form.dnp,
+            expected_loss: form.expected_loss,
+        },
+    )?;
+    Ok(message_json(&message))
+}
+
+async fn api_delete_bom_line(
+    State(state): State<Arc<AppState>>,
+    Json(form): Json<BomLineDeleteForm>,
+) -> Result<Json<Value>> {
+    let connection = connection(&state)?;
+    let message = bom::delete_bom_line(&connection, form.line_id)?;
+    Ok(message_json(&message))
+}
+
+async fn api_link_bom_line(
+    State(state): State<Arc<AppState>>,
+    Json(form): Json<BomLineLinkForm>,
+) -> Result<Json<Value>> {
+    let connection = connection(&state)?;
+    let message = bom::link_bom_line_part(&connection, form.line_id, &form.part)?;
+    Ok(message_json(&message))
+}
+
+async fn api_add_substitute(
+    State(state): State<Arc<AppState>>,
+    Json(form): Json<SubstituteForm>,
+) -> Result<Json<Value>> {
+    let connection = connection(&state)?;
+    let message = bom::add_substitute(
+        &connection,
+        &bom::SubstituteInput {
+            bom_line_id: form.line_id,
+            substitute_identifier: form.part,
+            note: form.note,
+        },
+    )?;
+    Ok(message_json(&message))
+}
+
+async fn api_show_purchase_list(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<PurchaseListQuery>,
+) -> Result<Json<Value>> {
+    let connection = connection(&state)?;
+    let message = bom::show_purchase_list(&connection, query.list_id)?;
+    Ok(Json(json!({ "purchase_list": message })))
+}
+
+async fn api_manual_purchase(
+    State(state): State<Arc<AppState>>,
+    Json(form): Json<ManualPurchaseForm>,
+) -> Result<Json<Value>> {
+    let connection = connection(&state)?;
+    let reason = form
+        .reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|reason| !reason.is_empty());
+    let message = bom::create_manual_purchase_list(&connection, &form.part, form.quantity, reason)?;
+    Ok(message_json(&message))
+}
+
+async fn api_update_purchase_line(
+    State(state): State<Arc<AppState>>,
+    Json(form): Json<PurchaseLineUpdateForm>,
+) -> Result<Json<Value>> {
+    let connection = connection(&state)?;
+    let message = bom::update_purchase_line(
+        &connection,
+        form.list_id,
+        form.line_id,
+        form.required_quantity,
+    )?;
+    Ok(message_json(&message))
+}
+
+async fn api_update_purchase_status(
+    State(state): State<Arc<AppState>>,
+    Json(form): Json<PurchaseStatusForm>,
+) -> Result<Json<Value>> {
+    let connection = connection(&state)?;
+    let message = bom::update_purchase_status(&connection, form.list_id, &form.status)?;
+    Ok(message_json(&message))
+}
+
+async fn api_receive_purchase(
+    State(state): State<Arc<AppState>>,
+    Json(form): Json<PurchaseReceiveForm>,
+) -> Result<Json<Value>> {
+    let connection = connection(&state)?;
+    let message = bom::receive_purchase(
+        &connection,
+        &bom::PurchaseReceiptInput {
+            purchase_list_id: form.list_id,
+            part_identifier: form.part,
+            quantity: form.quantity,
+            location: form.location,
+            lot: form.lot,
+            unit_cost: form.unit_cost,
+        },
+    )?;
+    Ok(message_json(&message))
+}
+
+async fn api_delete_purchase_list(
+    State(state): State<Arc<AppState>>,
+    Json(form): Json<PurchaseDeleteForm>,
+) -> Result<Json<Value>> {
+    let connection = connection(&state)?;
+    let message = bom::delete_purchase_list(&connection, form.list_id)?;
+    Ok(message_json(&message))
+}
+
+async fn api_build_plan(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<BuildPlanQuery>,
+) -> Result<Json<Value>> {
+    let connection = connection(&state)?;
+    let message = build::plan(&connection, &query.board, &query.revision)?;
+    Ok(Json(json!({ "plan": message })))
+}
+
+async fn api_build_prepare(
+    State(state): State<Arc<AppState>>,
+    Json(form): Json<BuildPrepareForm>,
+) -> Result<Json<Value>> {
+    let connection = connection(&state)?;
+    let message = build::prepare(&connection, &form.board, &form.revision, form.quantity)?;
+    Ok(message_json(&message))
+}
+
+async fn api_build_report(State(state): State<Arc<AppState>>) -> Result<Json<Value>> {
+    let connection = connection(&state)?;
+    let message = build::report(&connection)?;
+    Ok(Json(json!({ "report": message })))
+}
+
+async fn api_build_status(
+    State(state): State<Arc<AppState>>,
+    Json(form): Json<BuildStatusForm>,
+) -> Result<Json<Value>> {
+    let connection = connection(&state)?;
+    let message = build::update_status(&connection, form.order_id, &form.status)?;
+    Ok(message_json(&message))
+}
+
+async fn api_delete_build(
+    State(state): State<Arc<AppState>>,
+    Json(form): Json<BuildDeleteForm>,
+) -> Result<Json<Value>> {
+    let connection = connection(&state)?;
+    let message = build::delete(&connection, form.order_id)?;
+    Ok(message_json(&message))
+}
+
+async fn api_export(
+    State(state): State<Arc<AppState>>,
+    Json(form): Json<ExportForm>,
+) -> Result<Json<Value>> {
+    let message = export_data_file(&state.data_dir, &form.format, &PathBuf::from(form.output))?;
+    Ok(message_json(&message))
+}
+
+async fn api_backup(
+    State(state): State<Arc<AppState>>,
+    Json(form): Json<BackupForm>,
+) -> Result<Json<Value>> {
+    let message = crate::transfer::backup(&state.data_dir, &PathBuf::from(form.output))?;
+    Ok(message_json(&message))
+}
+
+async fn api_restore(
+    State(state): State<Arc<AppState>>,
+    Json(form): Json<RestoreForm>,
+) -> Result<Json<Value>> {
+    let message = crate::transfer::restore(&state.data_dir, &PathBuf::from(form.input))?;
+    Ok(message_json(&message))
+}
+
 fn dashboard_metrics(connection: &rusqlite::Connection) -> Result<(i64, i64, i64, i64)> {
     let parts = connection
         .query_row("SELECT COUNT(*) FROM parts", [], |row| row.get(0))
@@ -966,32 +3741,17 @@ fn text_table(raw: &str, headers: &[&str], empty_message: &str) -> String {
     html
 }
 
-fn parts_table(connection: &rusqlite::Connection, pt: bool) -> Result<String> {
-    let mut statement = connection
-        .prepare(
-            "SELECT p.part_number, p.company_part_number, m.name,
-                    p.manufacturer_part_number, p.description,
-                    p.value, p.unit, p.footprint, p.currency
-             FROM parts p
-             JOIN manufacturers m ON m.id = p.manufacturer_id
-             ORDER BY p.part_number",
-        )
-        .map_err(operation_error)?;
-    let rows = statement
-        .query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
-                row.get::<_, String>(4)?,
-                row.get::<_, Option<String>>(5)?,
-                row.get::<_, Option<String>>(6)?,
-                row.get::<_, Option<String>>(7)?,
-                row.get::<_, String>(8)?,
-            ))
-        })
-        .map_err(operation_error)?;
+fn parts_table(rows: &[ApiPart], pt: bool) -> String {
+    if rows.is_empty() {
+        return format!(
+            "<div class=\"empty\">{}</div>",
+            if pt {
+                "Nenhum componente cadastrado."
+            } else {
+                "No components found."
+            }
+        );
+    }
     let mut html = String::from("<div class=\"table-wrap\"><table><thead><tr>");
     for header in [
         if pt { "Componente" } else { "Part number" },
@@ -1009,49 +3769,37 @@ fn parts_table(connection: &rusqlite::Connection, pt: bool) -> Result<String> {
         if pt { "Descrição" } else { "Description" },
         if pt { "Valor" } else { "Value" },
         "Footprint",
+        "Symbol",
         if pt { "Moeda" } else { "Currency" },
         if pt { "Ações" } else { "Actions" },
     ] {
         let _ = write!(html, "<th>{header}</th>");
     }
     html.push_str("</tr></thead><tbody>");
-    let mut count = 0;
     for row in rows {
-        let (part, company, manufacturer, mpn, description, value, unit, footprint, currency) =
-            row.map_err(operation_error)?;
-        count += 1;
         let _ = write!(
             html,
-            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{} {}</td><td>{}</td><td>{}</td>\
+            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{} {}</td><td>{}</td><td>{}</td><td>{}</td>\
              <td><a class=\"button secondary\" href=\"/parts/view?part={}\">{}</a>\
              <a class=\"button secondary\" href=\"/parts/view?part={}#component-edit\">{}</a></td></tr>",
-            escape_html(&part),
-            escape_html(&company),
-            escape_html(&manufacturer),
-            escape_html(&mpn),
-            escape_html(&description),
-            escape_html(value.as_deref().unwrap_or("")),
-            escape_html(unit.as_deref().unwrap_or("")),
-            escape_html(footprint.as_deref().unwrap_or("")),
-            escape_html(&currency),
-            escape_html(&part),
+            escape_html(&row.part_number),
+            escape_html(&row.company_part_number),
+            escape_html(&row.manufacturer),
+            escape_html(&row.manufacturer_part_number),
+            escape_html(&row.description),
+            escape_html(row.value.as_deref().unwrap_or("")),
+            escape_html(row.unit.as_deref().unwrap_or("")),
+            escape_html(row.footprint.as_deref().unwrap_or("")),
+            escape_html(row.symbol.as_deref().unwrap_or("")),
+            escape_html(&row.currency),
+            escape_html(&row.part_number),
             if pt { "Abrir" } else { "Open" },
-            escape_html(&part),
+            escape_html(&row.part_number),
             if pt { "Editar" } else { "Edit" }
         );
     }
-    if count == 0 {
-        return Ok(format!(
-            "<div class=\"empty\">{}</div>",
-            if pt {
-                "Nenhum componente cadastrado."
-            } else {
-                "No components found."
-            }
-        ));
-    }
     html.push_str("</tbody></table></div>");
-    Ok(html)
+    html
 }
 
 fn report_table(raw: &str, headers: &[&str], empty_message: &str) -> String {
@@ -1113,7 +3861,11 @@ async fn index(State(state): State<Arc<AppState>>) -> ResultHtml {
                <a class=\"button\" href=\"/parts#new-part\">{}</a>
              </section>
              <section class=\"card\"><h2>{}</h2><form method=\"post\" action=\"/export\">
-               <input type=\"hidden\" name=\"format\" value=\"json\">
+               <label>{}<select name=\"format\">
+                 <option value=\"json\">JSON</option>
+                 <option value=\"csv\">{}</option>
+                 <option value=\"stock-csv\">{}</option>
+               </select></label>
                <label>{}<input name=\"output\" required></label>
                <button type=\"submit\">{}</button>
              </form></section>
@@ -1164,10 +3916,17 @@ async fn index(State(state): State<Arc<AppState>>) -> ResultHtml {
                 "Add component"
             },
             if pt { "Exportar dados" } else { "Export data" },
+            if pt { "Formato" } else { "Format" },
             if pt {
-                "Caminho do arquivo JSON"
+                "CSV de componentes"
             } else {
-                "JSON output path"
+                "Components CSV"
+            },
+            if pt { "CSV de estoque" } else { "Stock CSV" },
+            if pt {
+                "Caminho do arquivo de saída"
+            } else {
+                "Output file path"
             },
             if pt { "Exportar" } else { "Export" },
             if pt { "Criar backup" } else { "Create backup" },
@@ -1193,10 +3952,16 @@ async fn index(State(state): State<Arc<AppState>>) -> ResultHtml {
 }
 
 #[allow(clippy::too_many_lines)]
-async fn parts(State(state): State<Arc<AppState>>) -> ResultHtml {
+async fn parts(State(state): State<Arc<AppState>>, Query(query): Query<SearchQuery>) -> ResultHtml {
     let connection = connection(&state)?;
     let pt = matches!(state.language, Language::PortugueseBrazil);
-    let table = parts_table(&connection, pt)?;
+    let pagination = Pagination::from_query(query.page, query.page_size);
+    let (rows, page_info) = load_parts_page(&connection, query.search.as_deref(), pagination)?;
+    let table = format!(
+        "{}{}",
+        parts_table(&rows, pt),
+        pagination_nav(pt, "/parts", query.search.as_deref(), None, page_info)
+    );
     let new_component_panel = format!(
         "<details class=\"panel\" id=\"new-part\" open><summary>{}</summary>
          <form method=\"post\" action=\"/parts/add\">
@@ -1207,6 +3972,7 @@ async fn parts(State(state): State<Arc<AppState>>) -> ResultHtml {
            <label>{}<input name=\"description\" required></label>
            <label>{}<input name=\"category\"></label>
            <label>{}<input name=\"footprint\"></label>
+           <label>{}<input name=\"symbol\"></label>
            <label>{}<input name=\"value\"></label>
            <label>{}<input name=\"unit\"></label>
            <label>{}<input name=\"currency\" value=\"BRL\" maxlength=\"3\"></label>
@@ -1248,6 +4014,7 @@ async fn parts(State(state): State<Arc<AppState>>) -> ResultHtml {
         if pt { "Descrição" } else { "Description" },
         if pt { "Categoria" } else { "Category" },
         "Footprint",
+        "Symbol",
         if pt { "Valor" } else { "Value" },
         if pt { "Unidade do valor" } else { "Value unit" },
         if pt { "Moeda" } else { "Currency" },
@@ -1301,7 +4068,18 @@ async fn parts(State(state): State<Arc<AppState>>) -> ResultHtml {
         &state,
         if pt { "Componentes" } else { "Parts" },
         &format!(
-            "<div class=\"toolbar\"><p>{}</p></div>
+            "<div class=\"toolbar\"><p>{}</p><form class=\"inline\" method=\"get\" action=\"/parts\">
+               <input name=\"search\" placeholder=\"{}\" value=\"{}\"><button type=\"submit\">{}</button>
+             </form></div>
+             <div class=\"grid\">
+             <details class=\"panel\"><summary>{}</summary><form method=\"post\" action=\"/parts/import\">
+               <label>{}<input name=\"file\" required></label>
+               <button type=\"submit\">{}</button>
+             </form></details>
+             <details class=\"panel\"><summary>{}</summary><form method=\"post\" action=\"/parts/import-upload\" enctype=\"multipart/form-data\">
+               <label>{}<input name=\"file\" type=\"file\" accept=\".csv\" required></label>
+               <button type=\"submit\">{}</button>
+             </form></details></div>
              {}
              {}
              <p class=\"muted\">{}</p>",
@@ -1310,6 +4088,27 @@ async fn parts(State(state): State<Arc<AppState>>) -> ResultHtml {
             } else {
                 "Component catalog"
             },
+            if pt {
+                "Pesquisar componente..."
+            } else {
+                "Search component..."
+            },
+            escape_html(query.search.as_deref().unwrap_or("")),
+            if pt { "Pesquisar" } else { "Search" },
+            if pt {
+                "Importar componentes por caminho"
+            } else {
+                "Import components by path"
+            },
+            if pt { "Arquivo CSV" } else { "CSV file" },
+            if pt { "Importar" } else { "Import" },
+            if pt {
+                "Importar componentes por upload"
+            } else {
+                "Import components by upload"
+            },
+            if pt { "Arquivo CSV" } else { "CSV file" },
+            if pt { "Importar" } else { "Import" },
             table,
             new_component_panel,
             if pt {
@@ -1331,7 +4130,7 @@ async fn part_view(
         .query_row(
             "SELECT p.part_number, p.company_part_number, m.name,
                     p.manufacturer_part_number, p.description, p.category,
-                    p.value, p.unit, p.footprint, p.currency
+                    p.value, p.unit, p.footprint, p.symbol, p.currency
              FROM parts p JOIN manufacturers m ON m.id = p.manufacturer_id
              WHERE p.part_number = ?1",
             [&query.part],
@@ -1346,7 +4145,8 @@ async fn part_view(
                     row.get::<_, Option<String>>(6)?,
                     row.get::<_, Option<String>>(7)?,
                     row.get::<_, Option<String>>(8)?,
-                    row.get::<_, String>(9)?,
+                    row.get::<_, Option<String>>(9)?,
+                    row.get::<_, String>(10)?,
                 ))
             },
         )
@@ -1362,6 +4162,7 @@ async fn part_view(
         value,
         unit,
         footprint,
+        symbol,
         currency,
     ) = part;
     let mut body = format!(
@@ -1377,6 +4178,7 @@ async fn part_view(
            <label>{}<input name=\"value\" value=\"{}\"></label>
            <label>{}<input name=\"unit\" value=\"{}\"></label>
            <label>{}<input name=\"footprint\" value=\"{}\"></label>
+           <label>Symbol<input name=\"symbol\" value=\"{}\"></label>
            <label>{}<input name=\"currency\" value=\"{}\" maxlength=\"3\" required></label>
            <button type=\"submit\">{}</button>
          </form></section>",
@@ -1411,6 +4213,7 @@ async fn part_view(
         escape_html(unit.as_deref().unwrap_or("")),
         "Footprint",
         escape_html(footprint.as_deref().unwrap_or("")),
+        escape_html(symbol.as_deref().unwrap_or("")),
         if pt { "Moeda" } else { "Currency" },
         escape_html(&currency),
         if pt {
@@ -1420,6 +4223,31 @@ async fn part_view(
         },
     );
 
+    let part_attribute = escape_html(&part_number);
+    let _ = write!(
+        body,
+        "<section class=\"card\" id=\"component-enrich\"><h2>{}</h2>
+         <p class=\"muted\">{}</p>
+         <form method=\"post\" action=\"/parts/lookup\">
+           <input type=\"hidden\" name=\"part\" value=\"{}\">
+           <label>MPN<input name=\"mpn\" value=\"{}\" required></label>
+           <button type=\"submit\">{}</button>
+         </form></section>",
+        if pt {
+            "Consultar distribuidores"
+        } else {
+            "Look up distributors"
+        },
+        if pt {
+            "A consulta exibe os dados retornados para revisão antes de aplicar ao componente."
+        } else {
+            "Lookup shows returned data for review before applying it to the component."
+        },
+        escape_html(&part_number),
+        escape_html(&mpn),
+        if pt { "Consultar" } else { "Look up" },
+    );
+    let delete_label = if pt { "Excluir" } else { "Delete" };
     let mut aliases = String::new();
     let mut statement = connection
         .prepare(
@@ -1442,10 +4270,12 @@ async fn part_view(
         let _ = write!(
             aliases,
             "<tr><td><form class=\"inline-form\" method=\"post\" action=\"/parts/alias/update\">
-             <input type=\"hidden\" name=\"id\" value=\"{id}\"><input type=\"hidden\" name=\"part\" value=\"{}\">
+             <input type=\"hidden\" name=\"id\" value=\"{id}\"><input type=\"hidden\" name=\"part\" value=\"{part_attribute}\">
              <input name=\"value\" value=\"{}\" required></td><td><input name=\"kind\" value=\"{}\" required>
-             <button type=\"submit\">{}</button></form></td></tr>",
-            escape_html(&part_number),
+             <button type=\"submit\">{}</button></form>
+             <form class=\"inline-form\" method=\"post\" action=\"/parts/alias/delete\">
+             <input type=\"hidden\" name=\"id\" value=\"{id}\"><input type=\"hidden\" name=\"part\" value=\"{part_attribute}\">
+             <button class=\"danger\" type=\"submit\">{delete_label}</button></form></td></tr>",
             escape_html(&value),
             escape_html(&kind),
             if pt { "Salvar" } else { "Save" }
@@ -1476,11 +4306,13 @@ async fn part_view(
         let _ = write!(
             parameters,
             "<tr><td><form class=\"inline-form\" method=\"post\" action=\"/parts/parameter/update\">
-             <input type=\"hidden\" name=\"id\" value=\"{id}\"><input type=\"hidden\" name=\"part\" value=\"{}\">
+             <input type=\"hidden\" name=\"id\" value=\"{id}\"><input type=\"hidden\" name=\"part\" value=\"{part_attribute}\">
              <input name=\"name\" value=\"{}\" required></td><td><input name=\"value\" value=\"{}\" required></td>
              <td><input name=\"unit\" value=\"{}\"></td><td><input name=\"tolerance\" value=\"{}\">
-             <button type=\"submit\">{}</button></form></td></tr>",
-            escape_html(&part_number),
+             <button type=\"submit\">{}</button></form>
+             <form class=\"inline-form\" method=\"post\" action=\"/parts/parameter/delete\">
+             <input type=\"hidden\" name=\"id\" value=\"{id}\"><input type=\"hidden\" name=\"part\" value=\"{part_attribute}\">
+             <button class=\"danger\" type=\"submit\">{delete_label}</button></form></td></tr>",
             escape_html(&name),
             escape_html(&value),
             escape_html(unit.as_deref().unwrap_or("")),
@@ -1505,13 +4337,16 @@ async fn part_view(
         let _ = write!(
             tags,
             "<tr><td><form class=\"inline-form\" method=\"post\" action=\"/parts/tag/update\">
-             <input type=\"hidden\" name=\"part\" value=\"{}\"><input type=\"hidden\" name=\"old_tag\" value=\"{}\">
+             <input type=\"hidden\" name=\"part\" value=\"{part_attribute}\"><input type=\"hidden\" name=\"old_tag\" value=\"{}\">
              <input name=\"tag\" value=\"{}\" required><button type=\"submit\">{}</button>
-             </form></td></tr>",
-            escape_html(&part_number),
+             </form>
+             <form class=\"inline-form\" method=\"post\" action=\"/parts/tag/delete\">
+             <input type=\"hidden\" name=\"part\" value=\"{part_attribute}\"><input type=\"hidden\" name=\"tag\" value=\"{}\">
+             <button class=\"danger\" type=\"submit\">{delete_label}</button></form></td></tr>",
             escape_html(&tag),
             escape_html(&tag),
-            if pt { "Salvar" } else { "Save" }
+            if pt { "Salvar" } else { "Save" },
+            escape_html(&tag)
         );
     }
 
@@ -1543,12 +4378,14 @@ async fn part_view(
         let _ = write!(
             references,
             "<tr><td colspan=\"2\"><form class=\"inline-form\" method=\"post\" action=\"/parts/reference/update\">
-             <input type=\"hidden\" name=\"id\" value=\"{id}\"><input type=\"hidden\" name=\"part\" value=\"{}\">
+             <input type=\"hidden\" name=\"id\" value=\"{id}\"><input type=\"hidden\" name=\"part\" value=\"{part_attribute}\">
              <input name=\"reference_type\" value=\"{}\" required><input name=\"title\" value=\"{}\" required>
              <input name=\"url\" value=\"{}\" placeholder=\"URL\"><input name=\"local_path\" value=\"{}\" placeholder=\"Path\">
              <input name=\"description\" value=\"{}\"><button type=\"submit\">{}</button>
-             </form></td></tr>",
-            escape_html(&part_number),
+             </form>
+             <form class=\"inline-form\" method=\"post\" action=\"/parts/reference/delete\">
+             <input type=\"hidden\" name=\"id\" value=\"{id}\"><input type=\"hidden\" name=\"part\" value=\"{part_attribute}\">
+             <button class=\"danger\" type=\"submit\">{delete_label}</button></form></td></tr>",
             escape_html(&reference_type),
             escape_html(&title),
             escape_html(url.as_deref().unwrap_or("")),
@@ -1583,6 +4420,13 @@ async fn part_view(
         if pt { "Referências" } else { "References" },
         if references.is_empty() { empty } else { &references },
     );
+    let _ = write!(
+        body,
+        "<section class=\"card\"><h3>{}</h3><form class=\"inline-form\" method=\"post\" action=\"/parts/delete\">
+         <input type=\"hidden\" name=\"part\" value=\"{part_attribute}\">
+         <button class=\"danger\" type=\"submit\">{delete_label}</button></form></section>",
+        if pt { "Excluir componente" } else { "Delete component" }
+    );
     Ok(Html(page(
         &state,
         if pt {
@@ -1594,8 +4438,7 @@ async fn part_view(
     )))
 }
 
-async fn add_part(State(state): State<Arc<AppState>>, Form(form): Form<PartForm>) -> ResultHtml {
-    let connection = connection(&state)?;
+fn part_bundle_from_form(form: PartForm) -> Result<catalog::PartBundleInput> {
     let alias = form
         .alias_value
         .filter(|value| !value.trim().is_empty())
@@ -1658,97 +4501,394 @@ async fn add_part(State(state): State<Arc<AppState>>, Form(form): Form<PartForm>
             ));
         }
     };
-    catalog::add_part_bundle(
+    Ok(catalog::PartBundleInput {
+        part: catalog::PartInput {
+            part_number: form.part_number,
+            company_part_number: form.company_part_number,
+            manufacturer: form.manufacturer,
+            manufacturer_part_number: form.manufacturer_part_number,
+            description: form.description,
+            category: form.category,
+            value: form.value,
+            unit: form.unit,
+            footprint: form.footprint,
+            symbol: form.symbol,
+        },
+        currency: form
+            .currency
+            .filter(|value| !value.trim().is_empty())
+            .map(|value| value.to_uppercase()),
+        alias,
+        reference,
+        parameter,
+        tag: form.tag.filter(|value| !value.trim().is_empty()),
+    })
+}
+
+fn part_update_input(form: PartUpdateForm) -> catalog::PartUpdateInput {
+    let currency = form
+        .currency
+        .filter(|value| !value.trim().is_empty())
+        .map(|value| value.to_uppercase());
+    catalog::PartUpdateInput {
+        identifier: form.part.clone(),
+        part_number: Some(form.part),
+        company_part_number: Some(form.company_part_number),
+        manufacturer: Some(form.manufacturer),
+        manufacturer_part_number: Some(form.manufacturer_part_number),
+        description: Some(form.description),
+        category: form.category,
+        value: form.value,
+        unit: form.unit,
+        footprint: form.footprint,
+        symbol: form.symbol,
+        currency,
+    }
+}
+
+fn export_data_file(
+    data_dir: &std::path::Path,
+    format: &str,
+    output: &std::path::Path,
+) -> Result<String> {
+    match format.trim().to_ascii_lowercase().as_str() {
+        "json" => crate::transfer::export_json(data_dir, output),
+        "csv" => crate::transfer::export_components_csv(data_dir, output),
+        "stock-csv" => crate::transfer::export_stock_csv(data_dir, output),
+        _ => Err(AppError::InvalidArguments(
+            "supported export formats are json, csv and stock-csv".to_owned(),
+        )),
+    }
+}
+
+async fn add_part(State(state): State<Arc<AppState>>, Form(form): Form<PartForm>) -> ResultHtml {
+    let connection = connection(&state)?;
+    let message = catalog::add_part_bundle(&connection, &part_bundle_from_form(form)?)?;
+    Ok(maintenance_page(&state, "/parts", &message))
+}
+
+async fn import_parts_path(
+    State(state): State<Arc<AppState>>,
+    Form(form): Form<ImportPathForm>,
+) -> ResultHtml {
+    let connection = connection(&state)?;
+    let message = catalog::import_parts(
         &connection,
-        &catalog::PartBundleInput {
-            part: catalog::PartInput {
-                part_number: form.part_number,
-                company_part_number: form.company_part_number,
-                manufacturer: form.manufacturer,
-                manufacturer_part_number: form.manufacturer_part_number,
-                description: form.description,
-                category: form.category,
-                value: form.value,
-                unit: form.unit,
-                footprint: form.footprint,
-                symbol: None,
-            },
-            currency: form
-                .currency
-                .filter(|value| !value.trim().is_empty())
-                .map(|value| value.to_uppercase()),
-            alias,
-            reference,
-            parameter,
-            tag: form.tag.filter(|value| !value.trim().is_empty()),
+        &catalog::PartImportInput {
+            file: PathBuf::from(form.file),
         },
     )?;
-    Ok(Html(page(
-        &state,
-        "PartNest",
-        "<p>Component saved.</p><p><a href=\"/parts\">Back to parts</a></p>",
-    )))
+    Ok(maintenance_page(&state, "/parts", &message))
+}
+
+async fn read_single_upload(mut multipart: Multipart) -> Result<(Option<String>, Vec<u8>)> {
+    let mut file_name = None;
+    let mut file_bytes = None;
+    while let Some(field) = multipart.next_field().await.map_err(operation_error)? {
+        match field.name() {
+            Some("file") => {
+                file_name = field.file_name().map(str::to_owned);
+                file_bytes = Some(field.bytes().await.map_err(operation_error)?);
+            }
+            Some(name) => {
+                return Err(AppError::InvalidArguments(format!(
+                    "unexpected upload field: {name}"
+                )));
+            }
+            None => {
+                return Err(AppError::InvalidArguments(
+                    "upload field has no name".to_owned(),
+                ));
+            }
+        }
+    }
+    let file_bytes = file_bytes
+        .ok_or_else(|| AppError::InvalidArguments("upload is missing file".to_owned()))?;
+    if file_bytes.is_empty() {
+        return Err(AppError::InvalidArguments(
+            "uploaded file is empty".to_owned(),
+        ));
+    }
+    Ok((file_name, file_bytes.to_vec()))
+}
+
+fn upload_extension(file_name: Option<&str>) -> Option<String> {
+    file_name
+        .and_then(|name| std::path::Path::new(name).extension())
+        .and_then(|extension| extension.to_str())
+        .map(str::to_ascii_lowercase)
+}
+
+fn write_upload_temp(state: &AppState, extension: &str, bytes: &[u8]) -> Result<PathBuf> {
+    std::fs::create_dir_all(&state.data_dir).map_err(operation_error)?;
+    let suffix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(operation_error)?
+        .as_nanos();
+    let path = state.data_dir.join(format!(
+        ".partnest-upload-{}-{suffix}.{extension}",
+        std::process::id()
+    ));
+    std::fs::write(&path, bytes).map_err(operation_error)?;
+    Ok(path)
+}
+
+async fn import_parts_upload(
+    State(state): State<Arc<AppState>>,
+    multipart: Multipart,
+) -> ResultHtml {
+    let (file_name, bytes) = read_single_upload(multipart).await?;
+    let extension = match upload_extension(file_name.as_deref()) {
+        None => "csv",
+        Some(extension) if extension == "csv" => "csv",
+        Some(_) => {
+            return Err(AppError::Operation(
+                "component import file must have a .csv extension".to_owned(),
+            ));
+        }
+    };
+    let path = write_upload_temp(&state, extension, &bytes)?;
+    let connection = connection(&state)?;
+    let result = catalog::import_parts(
+        &connection,
+        &catalog::PartImportInput { file: path.clone() },
+    );
+    let _ = std::fs::remove_file(&path);
+    let message = result?;
+    Ok(maintenance_page(&state, "/parts", &message))
+}
+
+async fn import_stock_path(
+    State(state): State<Arc<AppState>>,
+    Form(form): Form<ImportPathForm>,
+) -> ResultHtml {
+    let connection = connection(&state)?;
+    let message = inventory::import_stock(
+        &connection,
+        &inventory::StockImportInput {
+            file: PathBuf::from(form.file),
+        },
+    )?;
+    Ok(maintenance_page(&state, "/stock", &message))
+}
+
+async fn import_stock_upload(
+    State(state): State<Arc<AppState>>,
+    multipart: Multipart,
+) -> ResultHtml {
+    let (file_name, bytes) = read_single_upload(multipart).await?;
+    let extension = match upload_extension(file_name.as_deref()) {
+        Some(extension) if extension == "csv" || extension == "xml" => extension,
+        Some(_) => {
+            return Err(AppError::Operation(
+                "stock import file must have a .csv or .xml extension".to_owned(),
+            ));
+        }
+        None => {
+            if bytes.iter().find(|byte| !byte.is_ascii_whitespace()) == Some(&b'<') {
+                "xml".to_owned()
+            } else {
+                "csv".to_owned()
+            }
+        }
+    };
+    let path = write_upload_temp(&state, &extension, &bytes)?;
+    let connection = connection(&state)?;
+    let result = inventory::import_stock(
+        &connection,
+        &inventory::StockImportInput { file: path.clone() },
+    );
+    let _ = std::fs::remove_file(&path);
+    let message = result?;
+    Ok(maintenance_page(&state, "/stock", &message))
+}
+
+async fn lookup_distributor(
+    State(state): State<Arc<AppState>>,
+    Form(form): Form<PartLookupForm>,
+) -> ResultHtml {
+    {
+        let connection = connection(&state)?;
+        let _ = catalog::find_part_id(&connection, &form.part)?;
+    }
+    let lookup =
+        lookup_distributors(form.mpn, state.data_dir.clone(), state.distributors.clone()).await?;
+    if let Some(proposal) = lookup.proposal.as_ref() {
+        Ok(review_proposal_page(&state, &form.part, proposal))
+    } else {
+        Ok(part_maintenance_page(
+            &state,
+            &form.part,
+            &lookup.no_match_message(),
+        ))
+    }
+}
+
+async fn enrich_part(
+    State(state): State<Arc<AppState>>,
+    Form(form): Form<PartEnrichForm>,
+) -> ResultHtml {
+    let PartEnrichForm {
+        part,
+        mpn,
+        distributor,
+        manufacturer,
+        description,
+        category,
+        footprint,
+        datasheet_url,
+        product_url,
+        reference_description,
+        parameters,
+    } = form;
+    let parameters = parameters
+        .as_deref()
+        .map(parse_parameters_json)
+        .transpose()?
+        .unwrap_or_default();
+    let proposal = distributors::proposal_from_enrich_fields(
+        mpn,
+        distributor,
+        manufacturer,
+        description,
+        category,
+        footprint,
+        datasheet_url,
+        product_url,
+        reference_description,
+        parameters,
+    );
+    let connection = connection(&state)?;
+    let message = distributors::apply_proposal(&connection, &part, &proposal)?;
+    Ok(part_maintenance_page(&state, &part, &message))
+}
+
+fn parse_parameters_json(value: &str) -> Result<Vec<distributors::DistributorParameter>> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Ok(Vec::new());
+    }
+    serde_json::from_str(value).map_err(|error| {
+        AppError::InvalidArguments(format!("invalid distributor parameters: {error}"))
+    })
+}
+
+fn parameters_json(parameters: &[distributors::DistributorParameter]) -> String {
+    serde_json::to_string(parameters).unwrap_or_else(|_| "[]".to_owned())
+}
+
+fn review_proposal_page(
+    state: &AppState,
+    part: &str,
+    proposal: &distributors::DistributorProposal,
+) -> Html<String> {
+    let pt = matches!(state.language, Language::PortugueseBrazil);
+    let parameter_rows = if proposal.parameters.is_empty() {
+        format!(
+            "<tr><td colspan=\"2\">{}</td></tr>",
+            if pt {
+                "Nenhum parâmetro retornado."
+            } else {
+                "No parameters returned."
+            }
+        )
+    } else {
+        let mut rows = String::new();
+        for parameter in &proposal.parameters {
+            let _ = write!(
+                rows,
+                "<tr><td>{}</td><td>{}</td></tr>",
+                escape_html(&parameter.name),
+                escape_html(&parameter.value)
+            );
+        }
+        rows
+    };
+    let body = format!(
+        "<p><a href=\"/parts/view?part={}\">← {}</a></p>
+         <section class=\"card\"><h2>{}</h2>
+         <p>{}: <strong>{}</strong> · MPN: <strong>{}</strong></p>
+         <form method=\"post\" action=\"/parts/enrich\">
+           <input type=\"hidden\" name=\"part\" value=\"{}\">
+           <input type=\"hidden\" name=\"mpn\" value=\"{}\">
+           <input type=\"hidden\" name=\"distributor\" value=\"{}\">
+           <input type=\"hidden\" name=\"reference_description\" value=\"{}\">
+           <input type=\"hidden\" name=\"parameters\" value=\"{}\">
+           <label>{}<input name=\"manufacturer\" value=\"{}\"></label>
+           <label>{}<input name=\"description\" value=\"{}\"></label>
+           <label>{}<input name=\"category\" value=\"{}\"></label>
+           <label>{}<input name=\"footprint\" value=\"{}\"></label>
+           <label>{}<input name=\"datasheet_url\" value=\"{}\"></label>
+           <label>{}<input name=\"product_url\" value=\"{}\"></label>
+           <button type=\"submit\">{}</button>
+         </form>
+         <h3>{}</h3>
+         <table><thead><tr><th>{}</th><th>{}</th></tr></thead><tbody>{}</tbody></table>
+         </section>",
+        escape_html(part),
+        if pt {
+            "Voltar ao componente"
+        } else {
+            "Back to component"
+        },
+        if pt {
+            "Revisar dados do distribuidor"
+        } else {
+            "Review distributor data"
+        },
+        if pt { "Distribuidor" } else { "Distributor" },
+        escape_html(&proposal.distributor),
+        escape_html(&proposal.mpn),
+        escape_html(part),
+        escape_html(&proposal.mpn),
+        escape_html(&proposal.distributor),
+        escape_html(proposal.reference_description.as_deref().unwrap_or("")),
+        escape_html(&parameters_json(&proposal.parameters)),
+        if pt { "Fabricante" } else { "Manufacturer" },
+        escape_html(proposal.manufacturer.as_deref().unwrap_or("")),
+        if pt { "Descrição" } else { "Description" },
+        escape_html(proposal.description.as_deref().unwrap_or("")),
+        if pt { "Categoria" } else { "Category" },
+        escape_html(proposal.category.as_deref().unwrap_or("")),
+        "Footprint",
+        escape_html(proposal.footprint.as_deref().unwrap_or("")),
+        if pt {
+            "URL do datasheet"
+        } else {
+            "Datasheet URL"
+        },
+        escape_html(proposal.datasheet_url.as_deref().unwrap_or("")),
+        if pt { "URL do produto" } else { "Product URL" },
+        escape_html(proposal.product_url.as_deref().unwrap_or("")),
+        if pt {
+            "Aplicar dados revisados"
+        } else {
+            "Apply reviewed data"
+        },
+        if pt { "Parâmetros" } else { "Parameters" },
+        if pt { "Nome" } else { "Name" },
+        if pt { "Valor" } else { "Value" },
+        parameter_rows,
+    );
+    Html(page(
+        state,
+        if pt {
+            "Revisão de distribuidor"
+        } else {
+            "Distributor review"
+        },
+        &body,
+    ))
 }
 
 async fn update_part(
     State(state): State<Arc<AppState>>,
     Form(form): Form<PartUpdateForm>,
 ) -> ResultHtml {
-    let mut connection = connection(&state)?;
-    let transaction = connection.transaction().map_err(operation_error)?;
-    transaction
-        .execute(
-            "INSERT INTO manufacturers (name) VALUES (?1) ON CONFLICT(name) DO NOTHING",
-            [&form.manufacturer],
-        )
-        .map_err(operation_error)?;
-    let manufacturer_id: i64 = transaction
-        .query_row(
-            "SELECT id FROM manufacturers WHERE name = ?1",
-            [&form.manufacturer],
-            |row| row.get(0),
-        )
-        .map_err(operation_error)?;
-    transaction
-        .execute(
-            "UPDATE parts SET company_part_number = ?1, manufacturer_id = ?2,
-                    manufacturer_part_number = ?3, description = ?4, category = ?5,
-                    value = ?6, unit = ?7, footprint = ?8, currency = ?9,
-                    updated_at = CURRENT_TIMESTAMP
-             WHERE part_number = ?10",
-            params![
-                form.company_part_number,
-                manufacturer_id,
-                form.manufacturer_part_number,
-                form.description,
-                form.category,
-                form.value,
-                form.unit,
-                form.footprint,
-                form.currency.as_deref().unwrap_or("BRL").to_uppercase(),
-                form.part
-            ],
-        )
-        .map_err(operation_error)?;
-    transaction.commit().map_err(operation_error)?;
-    Ok(Html(page(
-        &state,
-        "PartNest",
-        &format!(
-            "<p>{}</p><p><a href=\"/parts/view?part={}\">{}</a></p>",
-            if matches!(state.language, Language::PortugueseBrazil) {
-                "Componente atualizado."
-            } else {
-                "Component updated."
-            },
-            escape_html(&form.part),
-            if matches!(state.language, Language::PortugueseBrazil) {
-                "Voltar ao componente"
-            } else {
-                "Back to component"
-            }
-        ),
-    )))
+    let part = form.part.clone();
+    let connection = connection(&state)?;
+    let message = catalog::update_part(&connection, &part_update_input(form))?;
+    Ok(part_maintenance_page(&state, &part, &message))
 }
 
 async fn update_alias(
@@ -1756,31 +4896,16 @@ async fn update_alias(
     Form(form): Form<AliasUpdateForm>,
 ) -> ResultHtml {
     let connection = connection(&state)?;
-    connection
-        .execute(
-            "UPDATE part_aliases SET value = ?1, kind = ?2 WHERE id = ?3
-             AND part_id = (SELECT id FROM parts WHERE part_number = ?4)",
-            params![form.value, form.kind, form.id, form.part],
-        )
-        .map_err(operation_error)?;
-    Ok(Html(page(
-        &state,
-        "PartNest",
-        &format!(
-            "<p>{}</p><p><a href=\"/parts/view?part={}\">{} </a></p>",
-            if matches!(state.language, Language::PortugueseBrazil) {
-                "Alias atualizado."
-            } else {
-                "Alias updated."
-            },
-            escape_html(&form.part),
-            if matches!(state.language, Language::PortugueseBrazil) {
-                "Voltar"
-            } else {
-                "Back"
-            }
-        ),
-    )))
+    let message = catalog::update_alias(
+        &connection,
+        &catalog::AliasUpdateInput {
+            id: form.id,
+            part_identifier: form.part.clone(),
+            value: form.value,
+            kind: form.kind,
+        },
+    )?;
+    Ok(part_maintenance_page(&state, &form.part, &message))
 }
 
 async fn update_parameter(
@@ -1788,84 +4913,27 @@ async fn update_parameter(
     Form(form): Form<ParameterUpdateForm>,
 ) -> ResultHtml {
     let connection = connection(&state)?;
-    connection
-        .execute(
-            "UPDATE part_parameters SET name = ?1, value = ?2, unit = ?3, tolerance = ?4
-             WHERE id = ?5 AND part_id = (SELECT id FROM parts WHERE part_number = ?6)",
-            params![
-                form.name,
-                form.value,
-                form.unit,
-                form.tolerance,
-                form.id,
-                form.part
-            ],
-        )
-        .map_err(operation_error)?;
-    Ok(Html(page(
-        &state,
-        "PartNest",
-        &format!(
-            "<p>{}</p><p><a href=\"/parts/view?part={}\">{}</a></p>",
-            if matches!(state.language, Language::PortugueseBrazil) {
-                "Parâmetro atualizado."
-            } else {
-                "Parameter updated."
-            },
-            escape_html(&form.part),
-            if matches!(state.language, Language::PortugueseBrazil) {
-                "Voltar"
-            } else {
-                "Back"
-            }
-        ),
-    )))
+    let message = catalog::update_parameter(
+        &connection,
+        &catalog::ParameterUpdateInput {
+            id: form.id,
+            part_identifier: form.part.clone(),
+            name: form.name,
+            value: form.value,
+            unit: form.unit,
+            tolerance: form.tolerance,
+        },
+    )?;
+    Ok(part_maintenance_page(&state, &form.part, &message))
 }
 
 async fn update_tag(
     State(state): State<Arc<AppState>>,
     Form(form): Form<TagUpdateForm>,
 ) -> ResultHtml {
-    let mut connection = connection(&state)?;
-    let transaction = connection.transaction().map_err(operation_error)?;
-    let part_id: i64 = transaction
-        .query_row(
-            "SELECT id FROM parts WHERE part_number = ?1",
-            [&form.part],
-            |row| row.get(0),
-        )
-        .map_err(operation_error)?;
-    transaction
-        .execute(
-            "DELETE FROM part_tags WHERE part_id = ?1 AND tag = ?2",
-            params![part_id, form.old_tag],
-        )
-        .map_err(operation_error)?;
-    transaction
-        .execute(
-            "INSERT INTO part_tags (part_id, tag) VALUES (?1, ?2)",
-            params![part_id, form.tag],
-        )
-        .map_err(operation_error)?;
-    transaction.commit().map_err(operation_error)?;
-    Ok(Html(page(
-        &state,
-        "PartNest",
-        &format!(
-            "<p>{}</p><p><a href=\"/parts/view?part={}\">{}</a></p>",
-            if matches!(state.language, Language::PortugueseBrazil) {
-                "Tag atualizada."
-            } else {
-                "Tag updated."
-            },
-            escape_html(&form.part),
-            if matches!(state.language, Language::PortugueseBrazil) {
-                "Voltar"
-            } else {
-                "Back"
-            }
-        ),
-    )))
+    let connection = connection(&state)?;
+    let message = catalog::update_tag(&connection, &form.part, &form.old_tag, &form.tag)?;
+    Ok(part_maintenance_page(&state, &form.part, &message))
 }
 
 async fn update_reference(
@@ -1879,66 +4947,220 @@ async fn update_reference(
             "a reference needs a URL or local path".to_owned(),
         ));
     }
+    let part = form.part.clone();
     let connection = connection(&state)?;
-    connection
-        .execute(
-            "UPDATE catalog_references
-             SET reference_type = ?1, title = ?2, url = ?3, local_path = ?4, description = ?5
-             WHERE id = ?6 AND EXISTS (
-               SELECT 1 FROM part_references pr
-               JOIN parts p ON p.id = pr.part_id
-               WHERE pr.reference_id = ?6 AND p.part_number = ?7
-             )",
-            params![
-                form.reference_type,
-                form.title,
-                url,
-                local_path,
-                form.description,
-                form.id,
-                form.part
-            ],
-        )
-        .map_err(operation_error)?;
+    let message = catalog::update_reference(
+        &connection,
+        &catalog::ReferenceUpdateInput {
+            id: form.id,
+            part_identifier: form.part,
+            reference_type: form.reference_type,
+            title: form.title,
+            url,
+            local_path,
+            description: form.description,
+        },
+    )?;
+    Ok(part_maintenance_page(&state, &part, &message))
+}
+
+async fn delete_part(
+    State(state): State<Arc<AppState>>,
+    Form(form): Form<PartDeleteForm>,
+) -> ResultHtml {
+    let connection = connection(&state)?;
+    let message = catalog::delete_part(&connection, &form.part)?;
     Ok(Html(page(
         &state,
         "PartNest",
         &format!(
-            "<p>{}</p><p><a href=\"/parts/view?part={}\">{}</a></p>",
+            "<p>{}</p><p><a href=\"/parts\">{}</a></p>",
+            escape_html(&message),
             if matches!(state.language, Language::PortugueseBrazil) {
-                "Referência atualizada."
+                "Voltar aos componentes"
             } else {
-                "Reference updated."
-            },
-            escape_html(&form.part),
+                "Back to parts"
+            }
+        ),
+    )))
+}
+
+async fn delete_alias(
+    State(state): State<Arc<AppState>>,
+    Form(form): Form<AliasDeleteForm>,
+) -> ResultHtml {
+    let connection = connection(&state)?;
+    let message = catalog::delete_alias(&connection, &form.part, form.id)?;
+    Ok(part_maintenance_page(&state, &form.part, &message))
+}
+
+async fn delete_parameter(
+    State(state): State<Arc<AppState>>,
+    Form(form): Form<ParameterDeleteForm>,
+) -> ResultHtml {
+    let connection = connection(&state)?;
+    let message = catalog::delete_parameter(&connection, &form.part, form.id)?;
+    Ok(part_maintenance_page(&state, &form.part, &message))
+}
+
+async fn delete_tag(
+    State(state): State<Arc<AppState>>,
+    Form(form): Form<TagDeleteForm>,
+) -> ResultHtml {
+    let connection = connection(&state)?;
+    let message = catalog::delete_tag(&connection, &form.part, &form.tag)?;
+    Ok(part_maintenance_page(&state, &form.part, &message))
+}
+
+async fn delete_reference(
+    State(state): State<Arc<AppState>>,
+    Form(form): Form<ReferenceDeleteForm>,
+) -> ResultHtml {
+    let connection = connection(&state)?;
+    let message = catalog::delete_reference(&connection, &form.part, form.id)?;
+    Ok(part_maintenance_page(&state, &form.part, &message))
+}
+
+fn part_maintenance_page(state: &AppState, part: &str, message: &str) -> Html<String> {
+    Html(page(
+        state,
+        "PartNest",
+        &format!(
+            "<p>{}</p><p><a href=\"/parts/view?part={}\">{}</a></p>",
+            escape_html(message),
+            escape_html(part),
             if matches!(state.language, Language::PortugueseBrazil) {
                 "Voltar"
             } else {
                 "Back"
             }
         ),
-    )))
+    ))
+}
+
+async fn delete_stock_balance(
+    State(state): State<Arc<AppState>>,
+    Form(form): Form<StockBalanceDeleteForm>,
+) -> ResultHtml {
+    let connection = connection(&state)?;
+    let message = inventory::delete_stock_balance(&connection, &form.part, &form.location)?;
+    Ok(maintenance_page(&state, "/stock", &message))
+}
+
+async fn delete_stock_lot(
+    State(state): State<Arc<AppState>>,
+    Form(form): Form<StockLotDeleteForm>,
+) -> ResultHtml {
+    let connection = connection(&state)?;
+    let message = inventory::delete_stock_lot(&connection, form.lot_id)?;
+    Ok(maintenance_page(&state, "/stock", &message))
+}
+
+async fn delete_stock_movement(
+    State(state): State<Arc<AppState>>,
+    Form(form): Form<StockMovementDeleteForm>,
+) -> ResultHtml {
+    let connection = connection(&state)?;
+    let message = inventory::delete_stock_movement(&connection, form.movement_id)?;
+    Ok(maintenance_page(&state, "/movements", &message))
+}
+
+async fn update_bom_line(
+    State(state): State<Arc<AppState>>,
+    Form(form): Form<BomLineUpdateForm>,
+) -> ResultHtml {
+    let connection = connection(&state)?;
+    let dnp = form
+        .dnp
+        .filter(|value| !value.trim().is_empty())
+        .map(|value| match value.trim().to_ascii_lowercase().as_str() {
+            "true" | "on" | "1" | "yes" => Ok(true),
+            "false" | "off" | "0" | "no" => Ok(false),
+            _ => Err(AppError::InvalidArguments(
+                "dnp must be true or false".to_owned(),
+            )),
+        })
+        .transpose()?;
+    let input = bom::BomLineUpdateInput {
+        line_id: form.line_id,
+        identifier: form.identifier.filter(|value| !value.trim().is_empty()),
+        description: form.description.filter(|value| !value.trim().is_empty()),
+        quantity: optional_number(form.quantity, "quantity")?,
+        dnp,
+        expected_loss: optional_number(form.expected_loss, "expected_loss")?,
+    };
+    let message = bom::update_bom_line(&connection, &input)?;
+    Ok(maintenance_page(&state, "/boards", &message))
+}
+
+async fn delete_bom_line(
+    State(state): State<Arc<AppState>>,
+    Form(form): Form<BomLineDeleteForm>,
+) -> ResultHtml {
+    let connection = connection(&state)?;
+    let message = bom::delete_bom_line(&connection, form.line_id)?;
+    Ok(maintenance_page(&state, "/boards", &message))
+}
+
+async fn link_bom_line(
+    State(state): State<Arc<AppState>>,
+    Form(form): Form<BomLineLinkForm>,
+) -> ResultHtml {
+    let connection = connection(&state)?;
+    let message = bom::link_bom_line_part(&connection, form.line_id, &form.part)?;
+    Ok(maintenance_page(&state, "/boards", &message))
+}
+
+async fn link_purchase_line(
+    State(state): State<Arc<AppState>>,
+    Form(form): Form<PurchaseLineLinkForm>,
+) -> ResultHtml {
+    let connection = connection(&state)?;
+    let message =
+        bom::link_purchase_line_part(&connection, form.list_id, form.line_id, &form.part)?;
+    Ok(maintenance_page(
+        &state,
+        &format!("/bom/purchase-list?list_id={}", form.list_id),
+        &message,
+    ))
+}
+
+fn optional_number(value: Option<String>, field: &str) -> Result<Option<f64>> {
+    value
+        .filter(|value| !value.trim().is_empty())
+        .map(|value| {
+            value
+                .trim()
+                .parse::<f64>()
+                .map_err(|_| AppError::InvalidArguments(format!("{field} must be a number")))
+        })
+        .transpose()
+}
+
+fn maintenance_page(state: &AppState, href: &str, message: &str) -> Html<String> {
+    Html(page(
+        state,
+        "PartNest",
+        &format!(
+            "<p>{}</p><p><a href=\"{}\">{}</a></p>",
+            escape_html(message),
+            escape_html(href),
+            if matches!(state.language, Language::PortugueseBrazil) {
+                "Voltar"
+            } else {
+                "Back"
+            }
+        ),
+    ))
 }
 
 async fn export_data(
     State(state): State<Arc<AppState>>,
     Form(form): Form<ExportForm>,
 ) -> ResultHtml {
-    if form.format != "json" {
-        return Err(AppError::InvalidArguments(
-            "only JSON export is currently supported".to_owned(),
-        ));
-    }
     let output = std::path::PathBuf::from(form.output);
-    let result = crate::transfer::export_json(&state.data_dir, &output)?;
-    Ok(Html(page(
-        &state,
-        "PartNest",
-        &format!(
-            "<p>{}</p><p><a href=\"/\">Back to dashboard</a></p>",
-            escape_html(&result)
-        ),
-    )))
+    let result = export_data_file(&state.data_dir, &form.format, &output)?;
+    Ok(maintenance_page(&state, "/", &result))
 }
 
 async fn backup_data(
@@ -1946,14 +5168,7 @@ async fn backup_data(
     Form(form): Form<BackupForm>,
 ) -> ResultHtml {
     let result = crate::transfer::backup(&state.data_dir, &PathBuf::from(form.output))?;
-    Ok(Html(page(
-        &state,
-        "PartNest",
-        &format!(
-            "<p>{}</p><p><a href=\"/\">Back to dashboard</a></p>",
-            escape_html(&result)
-        ),
-    )))
+    Ok(maintenance_page(&state, "/", &result))
 }
 
 async fn restore_data(
@@ -1961,14 +5176,7 @@ async fn restore_data(
     Form(form): Form<RestoreForm>,
 ) -> ResultHtml {
     let result = crate::transfer::restore(&state.data_dir, &PathBuf::from(form.input))?;
-    Ok(Html(page(
-        &state,
-        "PartNest",
-        &format!(
-            "<p>{}</p><p><a href=\"/\">Back to dashboard</a></p>",
-            escape_html(&result)
-        ),
-    )))
+    Ok(maintenance_page(&state, "/", &result))
 }
 
 async fn add_reference(
@@ -1976,39 +5184,34 @@ async fn add_reference(
     Form(form): Form<ReferenceForm>,
 ) -> ResultHtml {
     let connection = connection(&state)?;
-    catalog::add_reference(
+    let message = catalog::add_reference(
         &connection,
         &catalog::ReferenceInput {
-            part_identifier: form.part,
+            part_identifier: form.part.clone(),
             reference_type: form.reference_type,
             title: form.title,
-            url: form.url.filter(|value| !value.is_empty()),
-            local_path: form.local_path.filter(|value| !value.is_empty()),
-            description: form.description.filter(|value| !value.is_empty()),
+            url: form.url.filter(|value| !value.trim().is_empty()),
+            local_path: form.local_path.filter(|value| !value.trim().is_empty()),
+            description: form.description.filter(|value| !value.trim().is_empty()),
         },
     )?;
-    Ok(Html(page(
-        &state,
-        "PartNest",
-        "<p>Reference saved.</p><p><a href=\"/parts\">Back to parts</a></p>",
-    )))
+    Ok(part_maintenance_page(&state, &form.part, &message))
 }
 
 async fn add_alias(State(state): State<Arc<AppState>>, Form(form): Form<AliasForm>) -> ResultHtml {
     let connection = connection(&state)?;
-    catalog::add_alias(
+    let message = catalog::add_alias(
         &connection,
         &catalog::AliasInput {
-            part_identifier: form.part,
+            part_identifier: form.part.clone(),
             value: form.value,
-            kind: form.kind.unwrap_or_else(|| "other".to_owned()),
+            kind: form
+                .kind
+                .filter(|kind| !kind.trim().is_empty())
+                .unwrap_or_else(|| "other".to_owned()),
         },
     )?;
-    Ok(Html(page(
-        &state,
-        "PartNest",
-        "<p>Alias saved.</p><p><a href=\"/parts\">Back to parts</a></p>",
-    )))
+    Ok(part_maintenance_page(&state, &form.part, &message))
 }
 
 async fn add_parameter(
@@ -2016,48 +5219,122 @@ async fn add_parameter(
     Form(form): Form<ParameterForm>,
 ) -> ResultHtml {
     let connection = connection(&state)?;
-    catalog::add_parameter(
+    let message = catalog::add_parameter(
         &connection,
         &catalog::ParameterInput {
-            part_identifier: form.part,
+            part_identifier: form.part.clone(),
             name: form.name,
             value: form.value,
-            unit: form.unit.filter(|value| !value.is_empty()),
+            unit: form.unit.filter(|value| !value.trim().is_empty()),
             tolerance: form.tolerance,
         },
     )?;
-    Ok(Html(page(
-        &state,
-        "PartNest",
-        "<p>Parameter saved.</p><p><a href=\"/parts\">Back to parts</a></p>",
-    )))
+    Ok(part_maintenance_page(&state, &form.part, &message))
 }
 
 async fn add_tag(State(state): State<Arc<AppState>>, Form(form): Form<TagForm>) -> ResultHtml {
     let connection = connection(&state)?;
-    catalog::add_tag(&connection, &form.part, &form.tag)?;
-    Ok(Html(page(
-        &state,
-        "PartNest",
-        "<p>Tag saved.</p><p><a href=\"/parts\">Back to parts</a></p>",
-    )))
+    let message = catalog::add_tag(&connection, &form.part, &form.tag)?;
+    Ok(part_maintenance_page(&state, &form.part, &message))
 }
 
-async fn stock(State(state): State<Arc<AppState>>, Query(query): Query<StockQuery>) -> ResultHtml {
+#[allow(clippy::too_many_lines)]
+async fn stock(State(state): State<Arc<AppState>>, Query(query): Query<SearchQuery>) -> ResultHtml {
     let connection = connection(&state)?;
-    let rows = inventory::stock(&connection, query.search.as_deref())?;
-    let table = text_table(
-        &rows,
-        &["Component", "Location", "On hand", "Reserved", "Available"],
-        if matches!(state.language, Language::PortugueseBrazil) {
-            "Nenhum saldo encontrado para este filtro."
-        } else {
-            "No stock found for this filter."
-        },
+    let pt = matches!(state.language, Language::PortugueseBrazil);
+    let pagination = Pagination::from_query(query.page, query.page_size);
+    let (rows, page_info) = load_stock_page(&connection, query.search.as_deref(), pagination)?;
+    let rows_text = rows
+        .iter()
+        .map(|row| {
+            format!(
+                "{}\t{}\t{:.0}\t{:.0}\t{:.0}\t{}\t{}\t{}\t{}",
+                row.part_number,
+                row.location,
+                row.quantity_on_hand,
+                row.quantity_reserved,
+                row.quantity_available,
+                row.company_part_number,
+                row.manufacturer_part_number,
+                row.value,
+                row.unit
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let headers: [&str; 9] = if pt {
+        [
+            "Componente",
+            "Local",
+            "Em estoque",
+            "Reservado",
+            "Disponível",
+            "Código empresa",
+            "Código fabricante",
+            "Valor",
+            "Unidade",
+        ]
+    } else {
+        [
+            "Component",
+            "Location",
+            "On hand",
+            "Reserved",
+            "Available",
+            "Company code",
+            "Manufacturer code",
+            "Value",
+            "Unit",
+        ]
+    };
+    let table = format!(
+        "{}{}",
+        text_table(
+            &rows_text,
+            &headers,
+            if pt {
+                "Nenhum saldo encontrado para este filtro."
+            } else {
+                "No stock found for this filter."
+            },
+        ),
+        pagination_nav(pt, "/stock", query.search.as_deref(), None, page_info)
     );
     let parts = part_options(&connection)?;
     let locations = location_options(&connection)?;
-    let pt = matches!(state.language, Language::PortugueseBrazil);
+    let import_panels = format!(
+        "<div class=\"grid\">
+         <details class=\"panel\"><summary>{}</summary><form method=\"post\" action=\"/stock/import\">
+           <label>{}<input name=\"file\" required></label>
+           <button type=\"submit\">{}</button>
+         </form></details>
+         <details class=\"panel\"><summary>{}</summary><form method=\"post\" action=\"/stock/import-upload\" enctype=\"multipart/form-data\">
+           <label>{}<input name=\"file\" type=\"file\" accept=\".csv,.xml\" required></label>
+           <button type=\"submit\">{}</button>
+         </form></details></div>",
+        if pt {
+            "Importar estoque por caminho"
+        } else {
+            "Import stock by path"
+        },
+        if pt {
+            "Arquivo CSV ou XML"
+        } else {
+            "CSV or XML file"
+        },
+        if pt { "Importar" } else { "Import" },
+        if pt {
+            "Importar estoque por upload"
+        } else {
+            "Import stock by upload"
+        },
+        if pt {
+            "Arquivo CSV ou XML"
+        } else {
+            "CSV or XML file"
+        },
+        if pt { "Importar" } else { "Import" },
+    );
     Ok(Html(page(
         &state,
         if pt { "Estoque" } else { "Stock" },
@@ -2068,19 +5345,29 @@ async fn stock(State(state): State<Arc<AppState>>, Query(query): Query<StockQuer
              <div class=\"toolbar\"><div>{}</div>
                <form class=\"inline\" method=\"get\" action=\"/stock/reconcile\"><button type=\"submit\">{}</button></form>
              </div>
+             {import_panels}
              <div class=\"grid\">
              <details class=\"panel\"><summary>{}</summary><form method=\"post\" action=\"/stock/in\">
                {}<label>{}<input name=\"quantity\" type=\"number\" step=\"any\" min=\"0\" required></label>
                {}<label>{}<input name=\"lot\"></label>
+               <label>{}<input name=\"unit_cost\" type=\"number\" step=\"any\" min=\"0\"></label>
                <button type=\"submit\">{}</button>
              </form></details>
              <details class=\"panel\"><summary>{}</summary><form method=\"post\" action=\"/stock/out\">
                {}<label>{}<input name=\"quantity\" type=\"number\" step=\"any\" min=\"0\" required></label>
-               {}<button type=\"submit\">{}</button>
+               {}<label>{}<input name=\"reason\"></label>
+               <button type=\"submit\">{}</button>
              </form></details>
              <details class=\"panel\"><summary>{}</summary><form method=\"post\" action=\"/stock/move\">
                {}<label>{}<input name=\"quantity\" type=\"number\" step=\"any\" min=\"0\" required></label>
                {}{}<button type=\"submit\">{}</button>
+             </form></details>
+             <details class=\"panel\"><summary>{}</summary><form method=\"post\" action=\"/stock/balance-delete\">
+               {}{}<button class=\"danger\" type=\"submit\">{}</button>
+             </form></details>
+             <details class=\"panel\"><summary>{}</summary><form method=\"post\" action=\"/stock/lot-delete\">
+               <label>{}<input name=\"lot_id\" type=\"number\" min=\"1\" required></label>
+               <button class=\"danger\" type=\"submit\">{}</button>
              </form></details></div>",
             if pt { "Movimentação e saldos" } else { "Stock movement and balances" },
             if pt { "Pesquisar componente..." } else { "Search component..." },
@@ -2093,11 +5380,17 @@ async fn stock(State(state): State<Arc<AppState>>, Query(query): Query<StockQuer
             if pt { "Quantidade" } else { "Quantity" },
             select_field("location", if pt { "Local" } else { "Location" }, &locations, true),
             if pt { "Lote (opcional)" } else { "Lot (optional)" },
+            if pt {
+                "Custo unitário (opcional)"
+            } else {
+                "Unit cost (optional)"
+            },
             if pt { "Receber" } else { "Receive" },
             if pt { "Saída de estoque" } else { "Stock issue" },
             select_field("part", if pt { "Componente" } else { "Component" }, &parts, true),
             if pt { "Quantidade" } else { "Quantity" },
             select_field("location", if pt { "Local" } else { "Location" }, &locations, true),
+            if pt { "Motivo (opcional)" } else { "Reason (optional)" },
             if pt { "Retirar" } else { "Issue" },
             if pt { "Transferência de estoque" } else { "Stock transfer" },
             select_field("part", if pt { "Componente" } else { "Component" }, &parts, true),
@@ -2115,6 +5408,13 @@ async fn stock(State(state): State<Arc<AppState>>, Query(query): Query<StockQuer
                 true,
             ),
             if pt { "Transferir" } else { "Transfer" },
+            if pt { "Excluir saldo zerado" } else { "Delete empty balance" },
+            select_field("part", if pt { "Componente" } else { "Component" }, &parts, true),
+            select_field("location", if pt { "Local" } else { "Location" }, &locations, true),
+            if pt { "Excluir saldo" } else { "Delete balance" },
+            if pt { "Excluir lote zerado" } else { "Delete empty lot" },
+            if pt { "ID do lote" } else { "Lot ID" },
+            if pt { "Excluir lote" } else { "Delete lot" },
         ),
     )))
 }
@@ -2139,17 +5439,42 @@ fn movement_type_label(event_type: &str, pt: bool) -> &str {
     }
 }
 
-fn movements_table(connection: &rusqlite::Connection, pt: bool) -> Result<String> {
-    let raw = inventory::movement_feed(connection)?;
-    if raw.starts_with("No movements") {
-        return Ok(format!(
+fn movement_type_options(selected: Option<&str>, pt: bool) -> String {
+    let mut html = String::from("<option value=\"\">");
+    html.push_str(if pt { "Todos os tipos" } else { "All types" });
+    html.push_str("</option>");
+    for value in [
+        "purchase",
+        "receipt",
+        "issue",
+        "transfer",
+        "build-consumption",
+    ] {
+        let selected_attribute = if selected == Some(value) {
+            " selected"
+        } else {
+            ""
+        };
+        let _ = write!(
+            html,
+            "<option value=\"{value}\"{selected_attribute}>{}</option>",
+            movement_type_label(value, pt)
+        );
+    }
+    html
+}
+
+#[allow(clippy::too_many_lines)]
+fn movements_table(pt: bool, records: &[inventory::MovementRecord]) -> String {
+    if records.is_empty() {
+        return format!(
             "<div class=\"empty\">{}</div>",
             if pt {
                 "Nenhuma movimentação encontrada."
             } else {
                 "No movements found."
             }
-        ));
+        );
     }
     let mut html = String::from(
         "<div class=\"table-wrap\"><table><thead><tr>\
@@ -2167,16 +5492,12 @@ fn movements_table(connection: &rusqlite::Connection, pt: bool) -> Result<String
             .replace("<th>Data</th>", "<th>Date</th>")
             .replace("<th>Ações</th>", "<th>Actions</th>");
     }
-    for line in raw.lines() {
-        let fields = line.split('\t').collect::<Vec<_>>();
-        if fields.len() != 9 {
-            continue;
-        }
-        let event_id = fields[0];
-        let event_type = fields[1];
-        let purchase_id = fields[8];
+    for record in records {
+        let purchase_id = record
+            .purchase_list_id
+            .map_or_else(|| "-".to_owned(), |id| id.to_string());
         let mut actions = String::new();
-        if event_type == "purchase" && purchase_id != "-" {
+        if record.event_type == "purchase" && purchase_id != "-" {
             let _ = write!(
                 actions,
                 "<a class=\"button secondary\" href=\"/bom/purchase-list?list_id={}\">{}</a>\
@@ -2186,69 +5507,136 @@ fn movements_table(connection: &rusqlite::Connection, pt: bool) -> Result<String
                  <option value=\"waiting\" {}>{}</option>\
                  <option value=\"executed\" {}>{}</option></select>\
                  <button type=\"submit\">Status</button></form>",
-                escape_html(purchase_id),
+                escape_html(&purchase_id),
                 if pt { "Visualizar" } else { "View" },
-                escape_html(purchase_id),
-                if fields[6] == "waiting" {
+                escape_html(&purchase_id),
+                if record.status == "waiting" {
                     "selected"
                 } else {
                     ""
                 },
                 if pt { "Pendente" } else { "Waiting" },
-                if fields[6] == "executed" {
+                if record.status == "executed" {
                     "selected"
                 } else {
                     ""
                 },
                 if pt { "Executada" } else { "Executed" }
             );
-            if fields[6] == "waiting" {
+            if record.status == "waiting" {
                 let _ = write!(
                     actions,
                     "<form class=\"inline-form\" method=\"post\" action=\"/bom/purchase-delete\">\
                      <input type=\"hidden\" name=\"list_id\" value=\"{}\">\
                      <button class=\"danger\" type=\"submit\">{}</button></form>",
-                    escape_html(purchase_id),
+                    escape_html(&purchase_id),
                     if pt { "Excluir" } else { "Delete" }
                 );
             }
+        } else if let Some(movement_id) = record.event_id.strip_prefix("movement:")
+            && (matches!(record.event_type.as_str(), "issue" | "transfer")
+                || (record.event_type == "receipt" && purchase_id == "-"))
+        {
+            let _ = write!(
+                actions,
+                "<form class=\"inline-form\" method=\"post\" action=\"/stock/movement-delete\">\
+                 <input type=\"hidden\" name=\"movement_id\" value=\"{}\">\
+                 <button class=\"danger\" type=\"submit\">{}</button></form>",
+                escape_html(movement_id),
+                if pt { "Excluir" } else { "Delete" }
+            );
         } else {
             actions.push_str("<span class=\"muted\">—</span>");
         }
+        let quantity = format!("{:.0}", record.quantity);
         let _ = write!(
             html,
             "<tr data-event-id=\"{}\"><td><span class=\"badge\">{}</span></td>\
              <td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
-            escape_html(event_id),
-            escape_html(movement_type_label(event_type, pt)),
-            escape_html(fields[2]),
-            escape_html(fields[3]),
-            escape_html(fields[4]),
-            escape_html(fields[5]),
-            escape_html(fields[6]),
-            escape_html(fields[7]),
+            escape_html(&record.event_id),
+            escape_html(movement_type_label(&record.event_type, pt)),
+            escape_html(&record.component),
+            escape_html(&quantity),
+            escape_html(&record.source),
+            escape_html(&record.destination),
+            escape_html(&record.status),
+            escape_html(&record.created_at),
             actions
         );
     }
     html.push_str("</tbody></table></div>");
-    Ok(html)
+    html
 }
 
-async fn movements(State(state): State<Arc<AppState>>) -> ResultHtml {
+async fn movements(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<MovementQuery>,
+) -> ResultHtml {
     let connection = connection(&state)?;
     let pt = matches!(state.language, Language::PortugueseBrazil);
-    let table = movements_table(&connection, pt)?;
+    let selected_type = query
+        .event_type
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_ascii_lowercase);
+    let pagination = Pagination::from_query(query.page, query.page_size);
+    let (_, total) = inventory::movement_records_page(
+        &connection,
+        query.search.as_deref(),
+        selected_type.as_deref(),
+        0,
+        0,
+    )?;
+    let page_info = PageInfo::new(pagination, total);
+    let records = if total == 0 {
+        Vec::new()
+    } else {
+        inventory::movement_records_page(
+            &connection,
+            query.search.as_deref(),
+            selected_type.as_deref(),
+            page_info.page_size,
+            page_info.offset(),
+        )?
+        .0
+    };
+    let table = format!(
+        "{}{}",
+        movements_table(pt, &records),
+        pagination_nav(
+            pt,
+            "/movements",
+            query.search.as_deref(),
+            selected_type.as_deref(),
+            page_info
+        )
+    );
+    let type_options = movement_type_options(selected_type.as_deref(), pt);
     Ok(Html(page(
         &state,
         if pt { "Movimentação" } else { "Movements" },
         &format!(
-            "<div class=\"toolbar\"><p>{}</p><a class=\"button\" href=\"/stock\">{}</a></div>{}
+            "<div class=\"toolbar\"><p>{}</p><form class=\"inline\" method=\"get\" action=\"/movements\">
+               <input name=\"search\" placeholder=\"{}\" value=\"{}\">
+               <select name=\"type\" aria-label=\"{}\">{}</select>
+               <button type=\"submit\">{}</button>
+             </form><a class=\"button\" href=\"/stock\">{}</a></div>{}
              <p class=\"muted\">{}</p>",
             if pt {
                 "Compras, chegadas e movimentações de estoque em uma única tabela."
             } else {
                 "Purchases, receipts, and stock movements in one table."
             },
+            if pt {
+                "Pesquisar componente, local, motivo..."
+            } else {
+                "Search component, location, reason..."
+            },
+            escape_html(query.search.as_deref().unwrap_or("")),
+            if pt { "Tipo" } else { "Type" },
+            type_options,
+            if pt { "Filtrar" } else { "Filter" },
             if pt {
                 "Adicionar movimento"
             } else {
@@ -2307,7 +5695,7 @@ async fn build_report(State(state): State<Arc<AppState>>) -> ResultHtml {
     let connection = connection(&state)?;
     let report = build::report(&connection)?;
     let pt = matches!(state.language, Language::PortugueseBrazil);
-    let table = report_table(
+    let table = text_table(
         &report,
         &[
             if pt { "Ordem" } else { "Order" },
@@ -2318,6 +5706,11 @@ async fn build_report(State(state): State<Arc<AppState>>) -> ResultHtml {
             if pt { "Consumido" } else { "Consumed" },
             if pt { "Instalado" } else { "Installed" },
             if pt { "Perdido" } else { "Lost" },
+            if pt {
+                "Lista de compras"
+            } else {
+                "Purchase list"
+            },
             if pt {
                 "Custo estimado"
             } else {
@@ -2348,22 +5741,19 @@ async fn build_report(State(state): State<Arc<AppState>>) -> ResultHtml {
 
 async fn stock_in(State(state): State<Arc<AppState>>, Form(form): Form<StockInForm>) -> ResultHtml {
     let connection = connection(&state)?;
-    inventory::stock_in(
+    let unit_cost = optional_number(form.unit_cost, "unit_cost")?;
+    let message = inventory::stock_in(
         &connection,
         &inventory::StockInInput {
             part_identifier: form.part,
             quantity: form.quantity,
             location: form.location,
-            lot: form.lot,
-            unit_cost: None,
+            lot: form.lot.filter(|value| !value.trim().is_empty()),
+            unit_cost,
             source: "web".to_owned(),
         },
     )?;
-    Ok(Html(page(
-        &state,
-        "PartNest",
-        "<p>Stock received.</p><p><a href=\"/stock\">Back to stock</a></p>",
-    )))
+    Ok(maintenance_page(&state, "/stock", &message))
 }
 
 async fn stock_out(
@@ -2371,20 +5761,21 @@ async fn stock_out(
     Form(form): Form<StockOutForm>,
 ) -> ResultHtml {
     let connection = connection(&state)?;
-    inventory::stock_out(
+    let reason = form
+        .reason
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "web".to_owned());
+    let message = inventory::stock_out(
         &connection,
         &inventory::StockOutInput {
             part_identifier: form.part,
             quantity: form.quantity,
             location: form.location,
-            reason: "web".to_owned(),
+            reason,
         },
     )?;
-    Ok(Html(page(
-        &state,
-        "PartNest",
-        "<p>Stock issued.</p><p><a href=\"/stock\">Back to stock</a></p>",
-    )))
+    Ok(maintenance_page(&state, "/stock", &message))
 }
 
 async fn stock_move(
@@ -2392,7 +5783,7 @@ async fn stock_move(
     Form(form): Form<StockMoveForm>,
 ) -> ResultHtml {
     let connection = connection(&state)?;
-    inventory::stock_move(
+    let message = inventory::stock_move(
         &connection,
         &inventory::StockMoveInput {
             part_identifier: form.part,
@@ -2401,11 +5792,7 @@ async fn stock_move(
             to: form.to,
         },
     )?;
-    Ok(Html(page(
-        &state,
-        "PartNest",
-        "<p>Stock moved.</p><p><a href=\"/stock\">Back to stock</a></p>",
-    )))
+    Ok(maintenance_page(&state, "/stock", &message))
 }
 
 async fn reconcile_stock(State(state): State<Arc<AppState>>) -> ResultHtml {
@@ -2431,20 +5818,116 @@ async fn reconcile_stock(State(state): State<Arc<AppState>>) -> ResultHtml {
     )))
 }
 
+#[allow(clippy::too_many_lines)]
+fn boards_table(connection: &rusqlite::Connection, pt: bool) -> Result<String> {
+    let mut statement = connection
+        .prepare(
+            "SELECT b.name, COALESCE(br.name, '-'),
+                    COALESCE(b.description, ''), COALESCE(br.source_file, '')
+             FROM boards b
+             LEFT JOIN board_revisions br ON br.board_id = b.id
+             WHERE b.name <> '__manual_purchasing__'
+             ORDER BY b.name, br.name",
+        )
+        .map_err(operation_error)?;
+    let mut rows_html = String::new();
+    for row in statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })
+        .map_err(operation_error)?
+    {
+        let (board, revision, description, source_file) = row.map_err(operation_error)?;
+        let has_revision = revision != "-";
+        let revision_fields = if has_revision {
+            format!(
+                "<input name=\"revision_name\" value=\"{}\" placeholder=\"{}\" required>
+                 <input name=\"source_file\" value=\"{}\" placeholder=\"{}\" aria-label=\"Source file\">",
+                escape_html(&revision),
+                if pt { "Revisão" } else { "Revision" },
+                escape_html(&source_file),
+                if pt { "Arquivo fonte" } else { "Source file" }
+            )
+        } else {
+            String::new()
+        };
+        let board_attr = escape_html(&board);
+        let revision_attr = escape_html(&revision);
+        let actions = format!(
+            "<form class=\"inline-form\" method=\"post\" action=\"/boards/update\">
+               <input type=\"hidden\" name=\"board\" value=\"{board_attr}\">
+               <input type=\"hidden\" name=\"revision\" value=\"{revision_attr}\">
+               <input name=\"name\" value=\"{}\" aria-label=\"{}\" required>
+               <input name=\"description\" value=\"{}\" placeholder=\"{}\" aria-label=\"{}\" >
+               {revision_fields}
+               <button type=\"submit\">{}</button>
+             </form>
+             <form class=\"inline-form\" method=\"post\" action=\"/boards/delete\">
+               <input type=\"hidden\" name=\"board\" value=\"{board_attr}\">
+               <input type=\"hidden\" name=\"revision\" value=\"{revision_attr}\">
+               <button class=\"danger\" type=\"submit\">{}</button>
+             </form>",
+            escape_html(&board),
+            if pt { "Nome da placa" } else { "Board name" },
+            escape_html(&description),
+            if pt { "Descrição" } else { "Description" },
+            if pt { "Descrição" } else { "Description" },
+            if pt { "Salvar" } else { "Save" },
+            if has_revision {
+                if pt {
+                    "Excluir revisão"
+                } else {
+                    "Delete revision"
+                }
+            } else if pt {
+                "Excluir placa"
+            } else {
+                "Delete board"
+            }
+        );
+        let _ = write!(
+            rows_html,
+            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+            escape_html(&board),
+            escape_html(&revision),
+            escape_html(&description),
+            escape_html(&source_file),
+            actions
+        );
+    }
+    if rows_html.is_empty() {
+        return Ok(format!(
+            "<div class=\"empty\">{}</div>",
+            if pt {
+                "Nenhuma placa cadastrada."
+            } else {
+                "No boards found."
+            }
+        ));
+    }
+    Ok(format!(
+        "<div class=\"table-wrap\"><table><thead><tr>
+         <th>{}</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th>
+         </tr></thead><tbody>{}</tbody></table></div>",
+        if pt { "Placa" } else { "Board" },
+        if pt { "Revisão" } else { "Revision" },
+        if pt { "Descrição" } else { "Description" },
+        if pt { "Arquivo fonte" } else { "Source file" },
+        if pt { "Ações" } else { "Actions" },
+        rows_html
+    ))
+}
+
 async fn boards(State(state): State<Arc<AppState>>) -> ResultHtml {
     let connection = connection(&state)?;
-    let rows = bom::list_boards(&connection)?;
-    let table = text_table(
-        &rows,
-        &["Board", "Revision"],
-        if matches!(state.language, Language::PortugueseBrazil) {
-            "Nenhuma placa cadastrada."
-        } else {
-            "No boards found."
-        },
-    );
-    let boards = board_options(&connection)?;
     let pt = matches!(state.language, Language::PortugueseBrazil);
+    let table = boards_table(&connection, pt)?;
+    let boards = board_options(&connection)?;
     let board_select = select_field("board", if pt { "Placa" } else { "Board" }, &boards, true);
     Ok(Html(page(
         &state,
@@ -2496,18 +5979,43 @@ async fn boards(State(state): State<Arc<AppState>>) -> ResultHtml {
 
 async fn add_board(State(state): State<Arc<AppState>>, Form(form): Form<BoardForm>) -> ResultHtml {
     let connection = connection(&state)?;
-    bom::create_board(
+    let message = bom::create_board(
         &connection,
         &bom::BoardInput {
             name: form.name,
             description: form.description,
         },
     )?;
-    Ok(Html(page(
-        &state,
-        "PartNest",
-        "<p>Board saved.</p><p><a href=\"/boards\">Back to boards</a></p>",
-    )))
+    Ok(maintenance_page(&state, "/boards", &message))
+}
+
+async fn update_board(
+    State(state): State<Arc<AppState>>,
+    Form(form): Form<BoardUpdateForm>,
+) -> ResultHtml {
+    let connection = connection(&state)?;
+    let message = bom::update_board(
+        &connection,
+        &bom::BoardUpdateInput {
+            board: form.board,
+            revision: form.revision,
+            name: form.name,
+            description: form.description,
+            revision_name: form.revision_name,
+            source_file: form.source_file,
+        },
+    )?;
+    Ok(maintenance_page(&state, "/boards", &message))
+}
+
+async fn delete_board(
+    State(state): State<Arc<AppState>>,
+    Form(form): Form<BoardDeleteForm>,
+) -> ResultHtml {
+    let connection = connection(&state)?;
+    let revision = form.revision.unwrap_or_default();
+    let message = bom::delete_board(&connection, &form.board, &revision)?;
+    Ok(maintenance_page(&state, "/boards", &message))
 }
 
 async fn import_bom(
@@ -2523,14 +6031,7 @@ async fn import_bom(
             file: form.file.into(),
         },
     )?;
-    Ok(Html(page(
-        &state,
-        "PartNest",
-        &format!(
-            "<p>{}</p><p><a href=\"/boards\">Back to boards</a></p>",
-            escape_html(&result)
-        ),
-    )))
+    Ok(maintenance_page(&state, "/boards", &result))
 }
 
 async fn import_bom_xml(
@@ -2546,19 +6047,7 @@ async fn import_bom_xml(
             file: form.file.into(),
         },
     )?;
-    Ok(Html(page(
-        &state,
-        "PartNest",
-        &format!(
-            "<p>{}</p><p><a href=\"/boards\">{}</a></p>",
-            escape_html(&result),
-            if matches!(state.language, Language::PortugueseBrazil) {
-                "Voltar para placas"
-            } else {
-                "Back to boards"
-            }
-        ),
-    )))
+    Ok(maintenance_page(&state, "/boards", &result))
 }
 
 async fn import_bom_upload(State(state): State<Arc<AppState>>, multipart: Multipart) -> ResultHtml {
@@ -2646,20 +6135,7 @@ async fn import_uploaded_bom(
         }
     };
     std::fs::remove_file(&path).map_err(operation_error)?;
-    let pt = matches!(state.language, Language::PortugueseBrazil);
-    Ok(Html(page(
-        &state,
-        "PartNest",
-        &format!(
-            "<p>{}</p><p><a href=\"/boards\">{}</a></p>",
-            escape_html(&message),
-            if pt {
-                "Voltar para placas"
-            } else {
-                "Back to boards"
-            }
-        ),
-    )))
+    Ok(maintenance_page(&state, "/boards", &message))
 }
 
 async fn check_bom(
@@ -2726,7 +6202,7 @@ async fn bom_report(
 async fn purchase_list(
     State(state): State<Arc<AppState>>,
     Form(form): Form<BomQuery>,
-) -> ResultResponse {
+) -> ResultHtml {
     let connection = connection(&state)?;
     let result = bom::create_purchase_list_for_quantity(
         &connection,
@@ -2734,8 +6210,7 @@ async fn purchase_list(
         &form.revision,
         form.quantity.unwrap_or(1.0),
     )?;
-    let _ = (state, result);
-    Ok(Redirect::to("/builds").into_response())
+    Ok(maintenance_page(&state, "/builds", &result))
 }
 
 #[allow(clippy::too_many_lines)]
@@ -2746,6 +6221,7 @@ async fn show_purchase_list(
     let connection = connection(&state)?;
     let pt = matches!(state.language, Language::PortugueseBrazil);
     let locations = location_options(&connection)?;
+    let parts = part_options(&connection)?;
     let status: String = connection
         .query_row(
             "SELECT status FROM purchase_lists WHERE id = ?1",
@@ -2774,7 +6250,8 @@ async fn show_purchase_list(
                           )
                     ), '-'),
                     pl.required_quantity, pl.available_quantity,
-                    pl.missing_quantity, pl.received_quantity
+                    pl.missing_quantity, pl.received_quantity,
+                    pl.part_id IS NOT NULL
              FROM purchase_lines pl
              LEFT JOIN parts p ON p.id = pl.part_id
              WHERE pl.purchase_list_id = ?1
@@ -2793,12 +6270,60 @@ async fn show_purchase_list(
                 row.get::<_, f64>(5)?,
                 row.get::<_, f64>(6)?,
                 row.get::<_, f64>(7)?,
+                row.get::<_, bool>(8)?,
             ))
         })
         .map_err(operation_error)?
     {
-        let (line_id, component, company_part, substitute, required, available, missing, received) =
-            row.map_err(operation_error)?;
+        let (
+            line_id,
+            component,
+            company_part,
+            substitute,
+            required,
+            available,
+            missing,
+            received,
+            linked,
+        ) = row.map_err(operation_error)?;
+        let receive_or_link = if linked {
+            format!(
+                "<form class=\"inline-form purchase-actions\" method=\"post\" action=\"/bom/receive\">
+                   <input type=\"hidden\" name=\"list_id\" value=\"{list_id}\">
+                   <input type=\"hidden\" name=\"part\" value=\"{component}\">
+                   <input name=\"quantity\" type=\"number\" step=\"any\" min=\"0\" max=\"{missing}\" value=\"{missing}\" required>
+                   <select name=\"location\" required><option value=\"\">—</option>{locations}</select>
+                   <input name=\"lot\" placeholder=\"{lot_placeholder}\">
+                   <input name=\"unit_cost\" type=\"number\" step=\"any\" min=\"0\" placeholder=\"{cost_placeholder}\">
+                   <button type=\"submit\" {disabled}>{receive}</button>
+                 </form>",
+                list_id = query.list_id,
+                component = escape_html(&component),
+                disabled = if status == "waiting" && missing > f64::EPSILON {
+                    ""
+                } else {
+                    "disabled"
+                },
+                lot_placeholder = if pt { "Lote" } else { "Lot" },
+                cost_placeholder = if pt { "Custo unitário" } else { "Unit cost" },
+                receive = if pt { "Receber" } else { "Receive" },
+            )
+        } else {
+            format!(
+                "<form class=\"inline-form\" method=\"post\" action=\"/bom/purchase-line-link\">
+                   <input type=\"hidden\" name=\"list_id\" value=\"{list_id}\">
+                   <input type=\"hidden\" name=\"line_id\" value=\"{line_id}\">
+                   <select name=\"part\" required><option value=\"\">—</option>{parts}</select>
+                   <button type=\"submit\">{link}</button>
+                 </form>",
+                list_id = query.list_id,
+                link = if pt {
+                    "Vincular componente"
+                } else {
+                    "Link component"
+                },
+            )
+        };
         let _ = write!(
             rows_html,
             "<tr><td>{}</td><td>{}</td><td>{}</td><td>{:.0}</td><td>{:.0}</td><td>{:.0}</td><td>{:.0}</td>
@@ -2807,16 +6332,7 @@ async fn show_purchase_list(
                <input type=\"hidden\" name=\"line_id\" value=\"{}\">
                <input name=\"required_quantity\" type=\"number\" step=\"any\" min=\"{}\" value=\"{}\" required {}>
                <button type=\"submit\" {}>{}</button>
-             </form>
-             <form class=\"inline-form purchase-actions\" method=\"post\" action=\"/bom/receive\">
-               <input type=\"hidden\" name=\"list_id\" value=\"{}\">
-               <input type=\"hidden\" name=\"part\" value=\"{}\">
-               <input name=\"quantity\" type=\"number\" step=\"any\" min=\"0\" max=\"{}\" value=\"{}\" required>
-               <select name=\"location\" required><option value=\"\">—</option>{}</select>
-               <input name=\"lot\" placeholder=\"{}\">
-               <input name=\"unit_cost\" type=\"number\" step=\"any\" min=\"0\" placeholder=\"{}\">
-               <button type=\"submit\" {}>{}</button>
-             </form></td></tr>",
+             </form>{}</td></tr>",
             escape_html(&component),
             escape_html(&company_part),
             escape_html(&substitute),
@@ -2831,15 +6347,7 @@ async fn show_purchase_list(
             if status == "waiting" { "" } else { "disabled" },
             if status == "waiting" { "" } else { "disabled" },
             if pt { "Salvar" } else { "Save" },
-            query.list_id,
-            escape_html(&component),
-            missing,
-            missing,
-            locations,
-            if pt { "Lote" } else { "Lot" },
-            if pt { "Custo unitário" } else { "Unit cost" },
-            if missing <= f64::EPSILON { "disabled" } else { "" },
-            if pt { "Receber" } else { "Receive" }
+            receive_or_link
         );
     }
     let table = if rows_html.is_empty() {
@@ -2871,6 +6379,42 @@ async fn show_purchase_list(
             rows_html
         )
     };
+    let status_options = format!(
+        "<option value=\"waiting\" {}>{}</option>
+         <option value=\"executed\" {}>{}</option>",
+        if status == "waiting" { "selected" } else { "" },
+        if pt { "Pendente" } else { "Waiting" },
+        if status == "executed" { "selected" } else { "" },
+        if pt { "Executada" } else { "Executed" },
+    );
+    let delete_control = if status == "waiting" {
+        format!(
+            "<form class=\"inline-form\" method=\"post\" action=\"/bom/purchase-delete\">
+               <input type=\"hidden\" name=\"list_id\" value=\"{}\">
+               <button class=\"danger\" type=\"submit\">{}</button>
+             </form>",
+            query.list_id,
+            if pt { "Excluir" } else { "Delete" }
+        )
+    } else {
+        String::new()
+    };
+    let controls = format!(
+        "<form class=\"inline-form\" method=\"post\" action=\"/bom/purchase-status\">
+           <input type=\"hidden\" name=\"list_id\" value=\"{}\">
+           <input type=\"hidden\" name=\"return_to\" value=\"list\">
+           <select name=\"status\" aria-label=\"Status\">{}</select>
+           <button type=\"submit\">{}</button>
+         </form>{}",
+        query.list_id,
+        status_options,
+        if pt {
+            "Atualizar status"
+        } else {
+            "Update status"
+        },
+        delete_control
+    );
     Ok(Html(page(
         &state,
         if pt {
@@ -2879,13 +6423,15 @@ async fn show_purchase_list(
             "Purchase list"
         },
         &format!(
-            "<div class=\"toolbar\"><p><a href=\"/movements\">{}</a></p><span class=\"badge\">{}</span></div>{}",
+            "<div class=\"toolbar\"><p><a href=\"/movements\">{}</a></p>
+             <span class=\"badge\">{}</span>{}</div>{}",
             if pt {
                 "Voltar para movimentação"
             } else {
                 "Back to movements"
             },
             escape_html(&status),
+            controls,
             table
         ),
     )))
@@ -2894,33 +6440,42 @@ async fn show_purchase_list(
 async fn update_purchase_line(
     State(state): State<Arc<AppState>>,
     Form(form): Form<PurchaseLineUpdateForm>,
-) -> ResultResponse {
+) -> ResultHtml {
     let connection = connection(&state)?;
-    bom::update_purchase_line(
+    let message = bom::update_purchase_line(
         &connection,
         form.list_id,
         form.line_id,
         form.required_quantity,
     )?;
-    Ok(Redirect::to(&format!("/bom/purchase-list?list_id={}", form.list_id)).into_response())
+    Ok(maintenance_page(
+        &state,
+        &format!("/bom/purchase-list?list_id={}", form.list_id),
+        &message,
+    ))
 }
 
 async fn update_purchase_status(
     State(state): State<Arc<AppState>>,
     Form(form): Form<PurchaseStatusForm>,
-) -> ResultResponse {
+) -> ResultHtml {
     let connection = connection(&state)?;
-    bom::update_purchase_status(&connection, form.list_id, &form.status)?;
-    Ok(Redirect::to("/movements").into_response())
+    let message = bom::update_purchase_status(&connection, form.list_id, &form.status)?;
+    let target = if form.return_to.as_deref() == Some("list") {
+        format!("/bom/purchase-list?list_id={}", form.list_id)
+    } else {
+        "/movements".to_owned()
+    };
+    Ok(maintenance_page(&state, &target, &message))
 }
 
 async fn delete_purchase_list(
     State(state): State<Arc<AppState>>,
     Form(form): Form<PurchaseDeleteForm>,
-) -> ResultResponse {
+) -> ResultHtml {
     let connection = connection(&state)?;
-    bom::delete_purchase_list(&connection, form.list_id)?;
-    Ok(Redirect::to("/movements").into_response())
+    let message = bom::delete_purchase_list(&connection, form.list_id)?;
+    Ok(maintenance_page(&state, "/movements", &message))
 }
 
 async fn add_substitute(
@@ -2936,25 +6491,13 @@ async fn add_substitute(
             note: form.note,
         },
     )?;
-    Ok(Html(page(
-        &state,
-        "PartNest",
-        &format!(
-            "<p>{}</p><p><a href=\"/boards\">{}</a></p>",
-            escape_html(&result),
-            if matches!(state.language, Language::PortugueseBrazil) {
-                "Voltar para placas"
-            } else {
-                "Back to boards"
-            }
-        ),
-    )))
+    Ok(maintenance_page(&state, "/boards", &result))
 }
 
 async fn receive_purchase(
     State(state): State<Arc<AppState>>,
     Form(form): Form<PurchaseReceiveForm>,
-) -> ResultResponse {
+) -> ResultHtml {
     let connection = connection(&state)?;
     let result = bom::receive_purchase(
         &connection,
@@ -2967,8 +6510,11 @@ async fn receive_purchase(
             unit_cost: form.unit_cost,
         },
     )?;
-    let _ = (state, result);
-    Ok(Redirect::to("/builds").into_response())
+    Ok(maintenance_page(
+        &state,
+        &format!("/bom/purchase-list?list_id={}", form.list_id),
+        &result,
+    ))
 }
 
 fn selected_select_field(
@@ -2986,6 +6532,7 @@ fn selected_select_field(
     field
 }
 
+#[allow(clippy::too_many_lines)]
 fn build_orders_table(connection: &rusqlite::Connection, pt: bool) -> Result<String> {
     let mut statement = connection
         .prepare(
@@ -3036,10 +6583,39 @@ fn build_orders_table(connection: &rusqlite::Connection, pt: bool) -> Result<Str
                 )
             },
         );
+        let mut status_options = String::new();
+        for (value, label) in [
+            ("planned", if pt { "Planejada" } else { "Planned" }),
+            ("reserved", if pt { "Reservada" } else { "Reserved" }),
+            (
+                "in_progress",
+                if pt { "Em andamento" } else { "In progress" },
+            ),
+            ("completed", if pt { "Concluída" } else { "Completed" }),
+            ("cancelled", if pt { "Cancelada" } else { "Cancelled" }),
+        ] {
+            let _ = write!(
+                status_options,
+                "<option value=\"{value}\" {}>{label}</option>",
+                if status == value { "selected" } else { "" }
+            );
+        }
+        let actions = format!(
+            "<form class=\"inline-form\" method=\"post\" action=\"/build/status\">
+               <input type=\"hidden\" name=\"order_id\" value=\"{id}\">
+               <select name=\"status\" aria-label=\"Status\">{status_options}</select>
+               <button type=\"submit\">Status</button>
+             </form>
+             <form class=\"inline-form\" method=\"post\" action=\"/build/delete\">
+               <input type=\"hidden\" name=\"order_id\" value=\"{id}\">
+               <button class=\"danger\" type=\"submit\">{}</button>
+             </form>",
+            if pt { "Excluir" } else { "Delete" }
+        );
         let _ = write!(
             rows_html,
             "<tr><td>{}</td><td>{}</td><td>{}</td><td><span class=\"badge\">{}</span></td>
-             <td>{:.0}</td>             <td>{:.0}</td><td>{}</td><td>{}</td></tr>",
+             <td>{:.0}</td><td>{:.0}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
             id,
             escape_html(&board),
             escape_html(&revision),
@@ -3047,7 +6623,8 @@ fn build_orders_table(connection: &rusqlite::Connection, pt: bool) -> Result<Str
             planned,
             consumed,
             escape_html(&created_at),
-            purchase_action
+            purchase_action,
+            actions
         );
     }
     if rows_html.is_empty() {
@@ -3062,7 +6639,7 @@ fn build_orders_table(connection: &rusqlite::Connection, pt: bool) -> Result<Str
     }
     Ok(format!(
         "<div class=\"table-wrap\"><table><thead><tr>
-         <th>ID</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th>
+         <th>ID</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th>
          </tr></thead><tbody>{}</tbody></table></div>",
         if pt { "Placa" } else { "Board" },
         if pt { "Revisão" } else { "Revision" },
@@ -3071,6 +6648,7 @@ fn build_orders_table(connection: &rusqlite::Connection, pt: bool) -> Result<Str
         if pt { "Executado" } else { "Executed" },
         if pt { "Criado em" } else { "Created" },
         if pt { "Compra" } else { "Purchase" },
+        if pt { "Ações" } else { "Actions" },
         rows_html
     ))
 }
@@ -3135,10 +6713,12 @@ fn purchase_lists_table(connection: &rusqlite::Connection, pt: bool) -> Result<S
     ))
 }
 
+#[allow(clippy::too_many_lines)]
 fn bom_contents_table(
     connection: &rusqlite::Connection,
     board: Option<&str>,
     revision: Option<&str>,
+    parts: &str,
     pt: bool,
 ) -> Result<String> {
     let (Some(board), Some(revision)) = (board, revision) else {
@@ -3153,7 +6733,7 @@ fn bom_contents_table(
     };
     let mut statement = connection
         .prepare(
-            "SELECT bl.reference, bl.identifier, COALESCE(p.part_number, ''),
+            "SELECT bl.id, bl.reference, bl.identifier, COALESCE(p.part_number, ''),
                     COALESCE(p.company_part_number, '-'),
                     COALESCE((
                         SELECT GROUP_CONCAT(DISTINCT COALESCE(sp.company_part_number, sp.part_number))
@@ -3175,20 +6755,22 @@ fn bom_contents_table(
     for row in statement
         .query_map(params![board, revision], |row| {
             Ok((
-                row.get::<_, String>(0)?,
+                row.get::<_, i64>(0)?,
                 row.get::<_, String>(1)?,
                 row.get::<_, String>(2)?,
                 row.get::<_, String>(3)?,
                 row.get::<_, String>(4)?,
                 row.get::<_, String>(5)?,
-                row.get::<_, f64>(6)?,
-                row.get::<_, bool>(7)?,
-                row.get::<_, f64>(8)?,
+                row.get::<_, String>(6)?,
+                row.get::<_, f64>(7)?,
+                row.get::<_, bool>(8)?,
+                row.get::<_, f64>(9)?,
             ))
         })
         .map_err(operation_error)?
     {
         let (
+            line_id,
             reference,
             identifier,
             part,
@@ -3199,9 +6781,43 @@ fn bom_contents_table(
             dnp,
             loss,
         ) = row.map_err(operation_error)?;
+        let actions = format!(
+            "<form class=\"inline-form\" method=\"post\" action=\"/bom/line-update\">
+               <input type=\"hidden\" name=\"line_id\" value=\"{line_id}\">
+               <input name=\"identifier\" value=\"{}\" placeholder=\"{}\" required>
+               <input name=\"description\" value=\"{}\" placeholder=\"{}\">
+               <input name=\"quantity\" type=\"number\" step=\"any\" min=\"0\" value=\"{quantity}\" required>
+               <select name=\"dnp\" aria-label=\"DNP\">
+                 <option value=\"false\" {}>{}</option>
+                 <option value=\"true\" {}>DNP</option>
+               </select>
+               <input name=\"expected_loss\" type=\"number\" step=\"any\" min=\"0\" value=\"{loss}\" placeholder=\"{}\">
+               <button type=\"submit\">{}</button>
+             </form>
+             <form class=\"inline-form\" method=\"post\" action=\"/bom/line-link\">
+               <input type=\"hidden\" name=\"line_id\" value=\"{line_id}\">
+               <select name=\"part\" required><option value=\"\">—</option>{parts}</select>
+               <button type=\"submit\">{}</button>
+             </form>
+             <form class=\"inline-form\" method=\"post\" action=\"/bom/line-delete\">
+               <input type=\"hidden\" name=\"line_id\" value=\"{line_id}\">
+               <button class=\"danger\" type=\"submit\">{}</button>
+             </form>",
+            escape_html(&identifier),
+            if pt { "Identificador" } else { "Identifier" },
+            escape_html(&description),
+            if pt { "Descrição" } else { "Description" },
+            if dnp { "" } else { "selected" },
+            if pt { "Não" } else { "No" },
+            if dnp { "selected" } else { "" },
+            if pt { "Perda" } else { "Loss" },
+            if pt { "Salvar" } else { "Save" },
+            if pt { "Vincular componente" } else { "Link component" },
+            if pt { "Excluir" } else { "Delete" }
+        );
         let _ = write!(
             rows_html,
-            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{:.0}</td><td>{}</td><td>{:.0}</td></tr>",
+            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{:.0}</td><td>{}</td><td>{:.0}</td><td>{}</td></tr>",
             escape_html(&reference),
             escape_html(&identifier),
             escape_html(&part),
@@ -3210,7 +6826,8 @@ fn bom_contents_table(
             escape_html(&description),
             quantity,
             if dnp { "DNP" } else { "—" },
-            loss
+            loss,
+            actions
         );
     }
     if rows_html.is_empty() {
@@ -3225,7 +6842,7 @@ fn bom_contents_table(
     }
     Ok(format!(
         "<div class=\"table-wrap\"><table><thead><tr>
-         <th>Ref</th><th>Identifier</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th><th>DNP</th><th>{}</th>
+         <th>Ref</th><th>Identifier</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th><th>DNP</th><th>{}</th><th>{}</th>
          </tr></thead><tbody>{}</tbody></table></div>",
         if pt { "Componente" } else { "Component" },
         if pt { "Código interno" } else { "Company part" },
@@ -3237,6 +6854,7 @@ fn bom_contents_table(
         } else {
             "Expected loss"
         },
+        if pt { "Ações" } else { "Actions" },
         rows_html
     ))
 }
@@ -3274,6 +6892,7 @@ async fn builds(
         &connection,
         query.board.as_deref(),
         query.revision.as_deref(),
+        &parts,
         pt,
     )?;
     let availability = match (query.board.as_deref(), query.revision.as_deref()) {
@@ -3457,43 +7076,16 @@ async fn builds(
 async fn build_prepare(
     State(state): State<Arc<AppState>>,
     Form(form): Form<BuildPrepareForm>,
-) -> ResultResponse {
-    inventory::validate_quantity(form.quantity)?;
+) -> ResultHtml {
     let connection = connection(&state)?;
-    let available = build::available_quantity(&connection, &form.board, &form.revision)?;
-    let message = if available + f64::EPSILON >= form.quantity {
-        build::reserve(
-            &connection,
-            &build::BuildReserveInput {
-                board: form.board,
-                revision: form.revision,
-                quantity: form.quantity,
-            },
-        )?
-    } else {
-        let order_id = build::create_planned_order_id(
-            &connection,
-            &form.board,
-            &form.revision,
-            form.quantity,
-        )?;
-        let purchase_message = bom::create_purchase_list_for_order(
-            &connection,
-            &form.board,
-            &form.revision,
-            form.quantity,
-            Some(order_id),
-        )?;
-        format!("planned order {order_id}; {purchase_message}")
-    };
-    let _ = (state, message);
-    Ok(Redirect::to("/builds").into_response())
+    let message = build::prepare(&connection, &form.board, &form.revision, form.quantity)?;
+    Ok(maintenance_page(&state, "/builds", &message))
 }
 
 async fn manual_purchase(
     State(state): State<Arc<AppState>>,
     Form(form): Form<ManualPurchaseForm>,
-) -> ResultResponse {
+) -> ResultHtml {
     let connection = connection(&state)?;
     let message = bom::create_manual_purchase_list(
         &connection,
@@ -3503,8 +7095,7 @@ async fn manual_purchase(
             .as_deref()
             .filter(|value| !value.trim().is_empty()),
     )?;
-    let _ = (state, message);
-    Ok(Redirect::to("/builds").into_response())
+    Ok(maintenance_page(&state, "/builds", &message))
 }
 
 async fn build_plan(
@@ -3537,20 +7128,13 @@ async fn build_reserve(
             quantity: form.quantity,
         },
     )?;
-    Ok(Html(page(
-        &state,
-        "PartNest",
-        &format!(
-            "<p>{}</p><p><a href=\"/boards\">Back to boards</a></p>",
-            escape_html(&result)
-        ),
-    )))
+    Ok(maintenance_page(&state, "/builds", &result))
 }
 
 async fn build_consume(
     State(state): State<Arc<AppState>>,
     Form(form): Form<BuildConsumeForm>,
-) -> ResultResponse {
+) -> ResultHtml {
     let connection = connection(&state)?;
     let result = build::consume(
         &connection,
@@ -3563,14 +7147,13 @@ async fn build_consume(
                 .filter(|value| !value.trim().is_empty()),
         },
     )?;
-    let _ = (state, result);
-    Ok(Redirect::to("/builds").into_response())
+    Ok(maintenance_page(&state, "/builds", &result))
 }
 
 async fn build_loss(
     State(state): State<Arc<AppState>>,
     Form(form): Form<BuildLossForm>,
-) -> ResultResponse {
+) -> ResultHtml {
     let connection = connection(&state)?;
     let result = build::loss(
         &connection,
@@ -3581,22 +7164,37 @@ async fn build_loss(
             reason: form.reason,
         },
     )?;
-    let _ = (state, result);
-    Ok(Redirect::to("/builds").into_response())
+    Ok(maintenance_page(&state, "/builds", &result))
 }
 
 async fn build_cancel(
     State(state): State<Arc<AppState>>,
     Form(form): Form<BuildCancelForm>,
-) -> ResultResponse {
+) -> ResultHtml {
     let connection = connection(&state)?;
     let result = build::cancel(&connection, form.order_id)?;
-    let _ = (state, result);
-    Ok(Redirect::to("/builds").into_response())
+    Ok(maintenance_page(&state, "/builds", &result))
+}
+
+async fn update_build_status(
+    State(state): State<Arc<AppState>>,
+    Form(form): Form<BuildStatusForm>,
+) -> ResultHtml {
+    let connection = connection(&state)?;
+    let message = build::update_status(&connection, form.order_id, &form.status)?;
+    Ok(maintenance_page(&state, "/builds", &message))
+}
+
+async fn delete_build(
+    State(state): State<Arc<AppState>>,
+    Form(form): Form<BuildDeleteForm>,
+) -> ResultHtml {
+    let connection = connection(&state)?;
+    let message = build::delete(&connection, form.order_id)?;
+    Ok(maintenance_page(&state, "/builds", &message))
 }
 
 type ResultHtml = Result<Html<String>>;
-type ResultResponse = Result<Response>;
 
 fn operation_error(error: impl std::fmt::Display) -> AppError {
     AppError::Operation(error.to_string())
@@ -4034,5 +7632,2040 @@ mod tests {
         let (_, _, purchases, _) =
             dashboard_metrics(&connection).expect("dashboard metrics should load");
         assert_eq!(purchases, 1);
+    }
+
+    use std::{
+        fs,
+        path::{Path, PathBuf},
+        process, thread,
+        time::{Duration, SystemTime, UNIX_EPOCH},
+    };
+
+    use reqwest::blocking::{Client, Response};
+    use serde_json::{Value, json};
+
+    use crate::{
+        Language,
+        distributors::{self, test_support::FakeDistributorServer},
+        farnell,
+    };
+
+    fn temporary_directory() -> PathBuf {
+        let suffix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock should be valid")
+            .as_nanos();
+        let directory =
+            std::env::temp_dir().join(format!("partnest-web-test-{}-{suffix}", process::id()));
+        fs::create_dir_all(&directory).expect("temporary directory should be created");
+        let database = crate::database_path(&directory);
+        let connection = crate::open_database(&database).expect("database should open");
+        crate::apply_migrations(&connection).expect("migrations should apply");
+        directory
+    }
+
+    fn spawn_web_server(data_dir: &Path) -> String {
+        spawn_web_server_with_distributors(
+            data_dir,
+            distributors::DistributorSettings::from_environment(),
+        )
+    }
+
+    fn spawn_web_server_with_distributors(
+        data_dir: &Path,
+        distributor_settings: distributors::DistributorSettings,
+    ) -> String {
+        let listener =
+            std::net::TcpListener::bind(("127.0.0.1", 0)).expect("temporary port should bind");
+        let port = listener
+            .local_addr()
+            .expect("listener should have an address")
+            .port();
+        drop(listener);
+        let directory = data_dir.to_path_buf();
+        thread::spawn(move || {
+            let _ = super::serve_with_distributors(
+                directory,
+                Language::English,
+                "127.0.0.1",
+                port,
+                distributor_settings,
+            );
+        });
+        let base = format!("http://127.0.0.1:{port}");
+        let client = Client::builder()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .expect("http client should build");
+        for _ in 0..200 {
+            if let Ok(response) = client.get(format!("{base}/health")).send()
+                && response.status().is_success()
+            {
+                return base;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        panic!("web server did not start at {base}");
+    }
+
+    fn client() -> Client {
+        Client::builder()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .expect("http client should build")
+    }
+
+    fn success_body(response: Response, expected: &str) -> String {
+        let status = response.status();
+        let body = response.text().expect("response body should be readable");
+        assert!(status.is_success(), "unexpected status {status}: {body}");
+        assert!(
+            body.contains(expected),
+            "expected {expected:?} in response body: {body}"
+        );
+        body
+    }
+
+    fn error_body(response: Response, expected: &str) -> String {
+        let status = response.status();
+        let body = response.text().expect("response body should be readable");
+        assert!(
+            !status.is_success(),
+            "expected an error, got {status}: {body}"
+        );
+        assert!(
+            body.contains(expected),
+            "expected {expected:?} in error body: {body}"
+        );
+        body
+    }
+
+    fn post_json(client: &Client, url: &str, body: &Value) -> Response {
+        client
+            .post(url)
+            .json(body)
+            .send()
+            .expect("request should complete")
+    }
+
+    fn post_form(client: &Client, url: &str, fields: &[(&str, &str)]) -> Response {
+        client
+            .post(url)
+            .form(fields)
+            .send()
+            .expect("request should complete")
+    }
+
+    fn post_upload(
+        client: &Client,
+        url: &str,
+        file_name: &str,
+        content_type: &str,
+        bytes: &[u8],
+    ) -> Response {
+        let boundary = "----partnest-test-boundary";
+        let mut body = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{file_name}\"\r\nContent-Type: {content_type}\r\n\r\n"
+        )
+        .into_bytes();
+        body.extend_from_slice(bytes);
+        body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+        client
+            .post(url)
+            .header(
+                "Content-Type",
+                format!("multipart/form-data; boundary={boundary}"),
+            )
+            .body(body)
+            .send()
+            .expect("upload request should complete")
+    }
+
+    fn write_fixture(directory: &Path, name: &str, content: &str) -> PathBuf {
+        let path = directory.join(name);
+        fs::write(&path, content).expect("fixture should be written");
+        path
+    }
+
+    fn query_i64(directory: &Path, sql: &str) -> i64 {
+        let connection =
+            crate::open_database(&crate::database_path(directory)).expect("database should open");
+        connection
+            .query_row(sql, [], |row| row.get(0))
+            .expect("query should return a row")
+    }
+
+    fn create_part_payload(part: &str, company: &str, mpn: &str) -> Value {
+        json!({
+            "part_number": part,
+            "company_part_number": company,
+            "manufacturer": "Acme",
+            "manufacturer_part_number": mpn,
+            "description": "Test component",
+            "category": "ic",
+            "value": "1.5",
+            "unit": "each",
+            "footprint": "SOT-23",
+            "currency": "USD",
+            "symbol": "U1"
+        })
+    }
+
+    #[allow(clippy::too_many_lines)]
+    #[test]
+    fn web_and_api_search_and_movement_filters_share_catalog_criteria() {
+        let data_dir = temporary_directory();
+        let base = spawn_web_server(&data_dir);
+        let client = client();
+
+        let response = post_json(
+            &client,
+            &format!("{base}/api/v1/parts"),
+            &create_part_payload("PART-SEARCH", "CMP-SEARCH", "MPN-SEARCH"),
+        );
+        success_body(response, "PART-SEARCH");
+        let mut other = create_part_payload("PART-OTHER", "CMP-OTHER", "MPN-OTHER");
+        other["manufacturer"] = json!("Othermaker");
+        other["description"] = json!("Unrelated sensor");
+        let response = post_json(&client, &format!("{base}/api/v1/parts"), &other);
+        success_body(response, "PART-OTHER");
+
+        for (route, payload, message) in [
+            (
+                "/api/v1/parts/aliases",
+                json!({
+                    "part": "PART-SEARCH",
+                    "value": "ALIAS-SEARCH",
+                    "kind": "legacy"
+                }),
+                "Added alias to PART-SEARCH",
+            ),
+            (
+                "/api/v1/parts/parameters",
+                json!({
+                    "part": "PART-SEARCH",
+                    "name": "Voltage",
+                    "value": "3V3",
+                    "unit": "V"
+                }),
+                "Added parameter to PART-SEARCH",
+            ),
+            (
+                "/api/v1/parts/tags",
+                json!({ "part": "PART-SEARCH", "tag": "rf-radio" }),
+                "Added tag to PART-SEARCH",
+            ),
+        ] {
+            let response = post_json(&client, &format!("{base}{route}"), &payload);
+            success_body(response, message);
+        }
+
+        for search in ["ALIAS-SEARCH", "rf-radio", "3V3", "Othermaker", "Acme"] {
+            let parts: Value = client
+                .get(format!("{base}/api/v1/parts?search={search}"))
+                .send()
+                .expect("parts API request should complete")
+                .json()
+                .expect("parts API response should be JSON");
+            let rows = parts["items"]
+                .as_array()
+                .expect("parts response should contain an items array");
+            let expected = if search == "Othermaker" {
+                "PART-OTHER"
+            } else {
+                "PART-SEARCH"
+            };
+            assert_eq!(rows.len(), 1, "search {search} should match one part");
+            assert_eq!(rows[0]["part_number"], expected);
+        }
+        let none: Value = client
+            .get(format!("{base}/api/v1/parts?search=missing-token"))
+            .send()
+            .expect("empty parts API request should complete")
+            .json()
+            .expect("empty parts API response should be JSON");
+        assert_eq!(none["items"].as_array().map(Vec::len), Some(0));
+        assert_eq!(none["page"], 1);
+        assert_eq!(none["page_size"], 25);
+        assert_eq!(none["total"], 0);
+        assert_eq!(none["total_pages"], 1);
+
+        let parts_html = client
+            .get(format!("{base}/parts?search=rf-radio"))
+            .send()
+            .expect("parts page should load")
+            .text()
+            .expect("parts page should be text");
+        assert!(parts_html.contains("PART-SEARCH"));
+        assert!(parts_html.contains("value=\"rf-radio\""));
+        assert!(!parts_html.contains("PART-OTHER"));
+        let parts_html = client
+            .get(format!("{base}/parts?search=missing-token"))
+            .send()
+            .expect("empty parts page should load")
+            .text()
+            .expect("empty parts page should be text");
+        assert!(parts_html.contains("No components found."));
+        assert!(!parts_html.contains("PART-SEARCH"));
+
+        for (part, quantity, location) in [
+            ("PART-SEARCH", 4.0, "Drawer S"),
+            ("PART-OTHER", 2.0, "Drawer O"),
+        ] {
+            let response = post_json(
+                &client,
+                &format!("{base}/api/v1/stock/in"),
+                &json!({ "part": part, "quantity": quantity, "location": location }),
+            );
+            success_body(response, "Added");
+        }
+
+        for (search, expected_part) in [("rf-radio", "PART-SEARCH"), ("Othermaker", "PART-OTHER")] {
+            let stock: Value = client
+                .get(format!("{base}/api/v1/stock?search={search}"))
+                .send()
+                .expect("stock API request should complete")
+                .json()
+                .expect("stock API response should be JSON");
+            let rows = stock["items"]
+                .as_array()
+                .expect("stock response should contain an items array");
+            assert_eq!(rows.len(), 1, "stock search {search} should match one row");
+            assert_eq!(rows[0]["part_number"], expected_part);
+        }
+        let stock_html = client
+            .get(format!("{base}/stock?search=rf-radio"))
+            .send()
+            .expect("stock page should load")
+            .text()
+            .expect("stock page should be text");
+        assert!(stock_html.contains("<td>PART-SEARCH</td><td>Drawer S</td>"));
+        assert!(!stock_html.contains("<td>PART-OTHER</td>"));
+        assert!(!stock_html.contains("<td>Drawer O</td>"));
+        let stock_html = client
+            .get(format!("{base}/stock?search=missing-token"))
+            .send()
+            .expect("empty stock page should load")
+            .text()
+            .expect("empty stock page should be text");
+        assert!(stock_html.contains("No stock found for this filter."));
+
+        let response = post_json(
+            &client,
+            &format!("{base}/api/v1/purchases/manual"),
+            &json!({ "part": "PART-SEARCH", "quantity": 2.0, "reason": "reorder" }),
+        );
+        success_body(response, "Created manual purchase list");
+        let response = post_json(
+            &client,
+            &format!("{base}/api/v1/stock/out"),
+            &json!({
+                "part": "PART-SEARCH",
+                "quantity": 1.0,
+                "location": "Drawer S",
+                "reason": "calibration"
+            }),
+        );
+        success_body(response, "Removed");
+
+        let issues: Value = client
+            .get(format!("{base}/api/v1/movements?search=calibration"))
+            .send()
+            .expect("movements API request should complete")
+            .json()
+            .expect("movements API response should be JSON");
+        let issue_rows = issues["items"]
+            .as_array()
+            .expect("movements should contain an items array");
+        assert_eq!(issue_rows.len(), 1);
+        assert_eq!(issue_rows[0]["event_type"], "issue");
+        assert_eq!(issue_rows[0]["component"], "PART-SEARCH");
+        assert_eq!(issue_rows[0]["source"], "Drawer S");
+
+        let purchases: Value = client
+            .get(format!("{base}/api/v1/movements?type=purchase"))
+            .send()
+            .expect("purchase movements request should complete")
+            .json()
+            .expect("purchase movements response should be JSON");
+        let purchase_rows = purchases["items"]
+            .as_array()
+            .expect("movements should contain an items array");
+        assert_eq!(purchase_rows.len(), 1);
+        assert_eq!(purchase_rows[0]["event_type"], "purchase");
+        assert_eq!(purchase_rows[0]["status"], "waiting");
+
+        let tag_movements: Value = client
+            .get(format!("{base}/api/v1/movements?search=rf-radio"))
+            .send()
+            .expect("tagged movements request should complete")
+            .json()
+            .expect("tagged movements response should be JSON");
+        let tagged_rows = tag_movements["items"]
+            .as_array()
+            .expect("movements should contain an items array");
+        assert_eq!(tagged_rows.len(), 2);
+        assert!(
+            tagged_rows
+                .iter()
+                .all(|row| row["component"] == "PART-SEARCH")
+        );
+
+        let unknown: Value = client
+            .get(format!("{base}/api/v1/movements?type=missing"))
+            .send()
+            .expect("unknown type request should complete")
+            .json()
+            .expect("unknown type response should be JSON");
+        assert_eq!(unknown["items"].as_array().map(Vec::len), Some(0));
+
+        let movements_html = client
+            .get(format!("{base}/movements?search=calibration&type=issue"))
+            .send()
+            .expect("movements page should load")
+            .text()
+            .expect("movements page should be text");
+        assert!(movements_html.contains("PART-SEARCH"));
+        assert!(movements_html.contains("Drawer S"));
+        assert!(movements_html.contains("value=\"issue\" selected"));
+        let movements_html = client
+            .get(format!("{base}/movements?type=purchase"))
+            .send()
+            .expect("purchase movements page should load")
+            .text()
+            .expect("purchase movements page should be text");
+        assert!(movements_html.contains("purchase:"));
+        assert!(!movements_html.contains("Drawer S"));
+        let movements_html = client
+            .get(format!("{base}/movements?search=missing-token"))
+            .send()
+            .expect("empty movements page should load")
+            .text()
+            .expect("empty movements page should be text");
+        assert!(movements_html.contains("No movements found."));
+
+        let openapi: Value = client
+            .get(format!("{base}/api/v1/openapi.json"))
+            .send()
+            .expect("openapi request should complete")
+            .json()
+            .expect("openapi response should be JSON");
+        let parameters = openapi["paths"]["/api/v1/movements"]["get"]["parameters"]
+            .as_array()
+            .expect("movement parameters should be listed");
+        assert!(parameters.iter().any(|param| param["name"] == "search"));
+        assert!(parameters.iter().any(|param| param["name"] == "type"));
+    }
+
+    #[allow(clippy::too_many_lines)]
+    #[test]
+    fn web_purchase_list_links_orphan_lines_and_manages_status() {
+        let data_dir = temporary_directory();
+        let base = spawn_web_server(&data_dir);
+        let client = client();
+
+        let response = post_json(
+            &client,
+            &format!("{base}/api/v1/parts"),
+            &create_part_payload("PART-LINK", "CMP-LINK", "MPN-LINK"),
+        );
+        success_body(response, "PART-LINK");
+
+        let response = post_form(
+            &client,
+            &format!("{base}/boards/add"),
+            &[
+                ("name", "purchase-ux"),
+                ("description", "Purchase UX board"),
+            ],
+        );
+        success_body(response, "Created board purchase-ux");
+
+        let bom = write_fixture(
+            &data_dir,
+            "purchase-ux-bom.csv",
+            "Reference,Quantity,MPN\nU1,1,UNKNOWN-LINK\n",
+        );
+        let bom_path = bom.to_string_lossy().into_owned();
+        let response = post_form(
+            &client,
+            &format!("{base}/bom/import"),
+            &[
+                ("board", "purchase-ux"),
+                ("revision", "A"),
+                ("file", bom_path.as_str()),
+            ],
+        );
+        success_body(response, "Imported");
+
+        let response = post_form(
+            &client,
+            &format!("{base}/bom/purchase-list"),
+            &[
+                ("board", "purchase-ux"),
+                ("revision", "A"),
+                ("quantity", "1"),
+            ],
+        );
+        success_body(response, "Created purchase list");
+
+        let list_id = query_i64(
+            &data_dir,
+            "SELECT id FROM purchase_lists ORDER BY id LIMIT 1",
+        );
+        let line_id = query_i64(
+            &data_dir,
+            "SELECT id FROM purchase_lines ORDER BY id LIMIT 1",
+        );
+        let list_id_text = list_id.to_string();
+        let line_id_text = line_id.to_string();
+
+        let list_page = client
+            .get(format!("{base}/bom/purchase-list?list_id={list_id}"))
+            .send()
+            .expect("purchase list page should load")
+            .text()
+            .expect("purchase list page should be text");
+        assert!(list_page.contains("action=\"/bom/purchase-status\""));
+        assert!(list_page.contains("name=\"return_to\" value=\"list\""));
+        assert!(list_page.contains("action=\"/bom/purchase-delete\""));
+        assert!(list_page.contains("action=\"/bom/purchase-line-link\""));
+        assert!(list_page.contains("UNKNOWN-LINK"));
+        assert!(!list_page.contains("action=\"/bom/receive\""));
+
+        let response = post_form(
+            &client,
+            &format!("{base}/bom/purchase-line-link"),
+            &[
+                ("list_id", "999"),
+                ("line_id", line_id_text.as_str()),
+                ("part", "PART-LINK"),
+            ],
+        );
+        error_body(response, "not found in purchase list");
+
+        let response = post_form(
+            &client,
+            &format!("{base}/bom/purchase-line-link"),
+            &[
+                ("list_id", list_id_text.as_str()),
+                ("line_id", line_id_text.as_str()),
+                ("part", "PART-LINK"),
+            ],
+        );
+        let body = success_body(response, "Linked purchase line");
+        assert!(body.contains(&format!("href=\"/bom/purchase-list?list_id={list_id}\"")));
+
+        {
+            let connection = crate::open_database(&crate::database_path(&data_dir))
+                .expect("database should open");
+            let bom_part: Option<i64> = connection
+                .query_row("SELECT part_id FROM bom_lines", [], |row| row.get(0))
+                .expect("BOM line part should load");
+            let purchase_part: Option<i64> = connection
+                .query_row("SELECT part_id FROM purchase_lines", [], |row| row.get(0))
+                .expect("purchase line part should load");
+            assert!(bom_part.is_some());
+            assert_eq!(bom_part, purchase_part);
+        }
+
+        let response = post_form(
+            &client,
+            &format!("{base}/bom/purchase-line-link"),
+            &[
+                ("list_id", list_id_text.as_str()),
+                ("line_id", line_id_text.as_str()),
+                ("part", "PART-LINK"),
+            ],
+        );
+        error_body(response, "already linked to a catalog component");
+
+        let linked_page = client
+            .get(format!("{base}/bom/purchase-list?list_id={list_id}"))
+            .send()
+            .expect("linked purchase list page should load")
+            .text()
+            .expect("linked purchase list page should be text");
+        assert!(linked_page.contains("action=\"/bom/receive\""));
+        assert!(!linked_page.contains("action=\"/bom/purchase-line-link\""));
+
+        let response = post_form(
+            &client,
+            &format!("{base}/bom/purchase-status"),
+            &[
+                ("list_id", list_id_text.as_str()),
+                ("status", "executed"),
+                ("return_to", "list"),
+            ],
+        );
+        let body = success_body(response, "Updated purchase list");
+        assert!(body.contains(&format!("href=\"/bom/purchase-list?list_id={list_id}\"")));
+
+        let executed_page = client
+            .get(format!("{base}/bom/purchase-list?list_id={list_id}"))
+            .send()
+            .expect("executed purchase list page should load")
+            .text()
+            .expect("executed purchase list page should be text");
+        assert!(executed_page.contains("value=\"executed\" selected"));
+        assert!(!executed_page.contains("action=\"/bom/purchase-delete\""));
+
+        let response = post_form(
+            &client,
+            &format!("{base}/bom/purchase-status"),
+            &[
+                ("list_id", list_id_text.as_str()),
+                ("status", "waiting"),
+                ("return_to", "list"),
+            ],
+        );
+        success_body(response, "Updated purchase list");
+
+        let waiting_page = client
+            .get(format!("{base}/bom/purchase-list?list_id={list_id}"))
+            .send()
+            .expect("waiting purchase list page should load")
+            .text()
+            .expect("waiting purchase list page should be text");
+        assert!(waiting_page.contains("action=\"/bom/purchase-delete\""));
+
+        let response = post_form(
+            &client,
+            &format!("{base}/bom/purchase-delete"),
+            &[("list_id", list_id_text.as_str())],
+        );
+        let body = success_body(response, "Deleted purchase list");
+        assert!(body.contains("href=\"/movements\""));
+        let lists = query_i64(&data_dir, "SELECT COUNT(*) FROM purchase_lists");
+        assert_eq!(lists, 0);
+    }
+
+    #[allow(clippy::too_many_lines)]
+    #[test]
+    fn api_supports_catalog_stock_board_export_and_maintenance_routes() {
+        let data_dir = temporary_directory();
+        let base = spawn_web_server(&data_dir);
+        let client = client();
+
+        let openapi: Value = client
+            .get(format!("{base}/api/v1/openapi.json"))
+            .send()
+            .expect("openapi request should complete")
+            .json()
+            .expect("openapi response should be JSON");
+        for path in [
+            "/api/v1/parts",
+            "/api/v1/parts/update",
+            "/api/v1/parts/enrich",
+            "/api/v1/parts/delete",
+            "/api/v1/parts/import",
+            "/api/v1/distributors/lookup",
+            "/api/v1/parts/tags",
+            "/api/v1/movements",
+            "/api/v1/stock/import",
+            "/api/v1/boards/update",
+            "/api/v1/boards/delete",
+            "/api/v1/boms/lines/update",
+            "/api/v1/purchases/receive",
+            "/api/v1/builds/status",
+            "/api/v1/builds/delete",
+            "/api/v1/export",
+            "/api/v1/backup",
+            "/api/v1/restore",
+        ] {
+            assert!(
+                openapi["paths"].get(path).is_some(),
+                "openapi should document {path}"
+            );
+        }
+
+        let response = post_json(
+            &client,
+            &format!("{base}/api/v1/parts"),
+            &create_part_payload("PART-100", "CMP-100", "LM100"),
+        );
+        success_body(response, "PART-100");
+
+        let response = post_json(
+            &client,
+            &format!("{base}/api/v1/parts/tags"),
+            &json!({ "part": "PART-100", "tag": "power" }),
+        );
+        success_body(response, "Added tag to PART-100");
+        let response = post_json(
+            &client,
+            &format!("{base}/api/v1/parts/tags/update"),
+            &json!({ "part": "PART-100", "old_tag": "power", "tag": "regulator" }),
+        );
+        success_body(response, "Updated tag for PART-100");
+        let response = post_json(
+            &client,
+            &format!("{base}/api/v1/parts/tags/delete"),
+            &json!({ "part": "PART-100", "tag": "regulator" }),
+        );
+        success_body(response, "Deleted tag regulator from PART-100");
+
+        let response = post_json(
+            &client,
+            &format!("{base}/api/v1/parts/update"),
+            &json!({
+                "part": "PART-100",
+                "company_part_number": "CMP-101",
+                "manufacturer": "Acme",
+                "manufacturer_part_number": "LM100",
+                "description": "Updated regulator",
+                "category": "ic",
+                "value": "2.0",
+                "unit": "each",
+                "footprint": "SOT-23",
+                "currency": "USD"
+            }),
+        );
+        success_body(response, "PART-100");
+        let parts = client
+            .get(format!("{base}/api/v1/parts?search=PART-100"))
+            .send()
+            .expect("parts request should complete")
+            .text()
+            .expect("parts response should be text");
+        assert!(parts.contains("CMP-101"));
+
+        let response = post_json(
+            &client,
+            &format!("{base}/api/v1/stock/in"),
+            &json!({
+                "part": "PART-100",
+                "quantity": 5.0,
+                "location": "Drawer A"
+            }),
+        );
+        success_body(response, "Added 5.000 units of PART-100 to Drawer A");
+        let stock_csv = write_fixture(
+            &data_dir,
+            "api-stock.csv",
+            "part_number,quantity,location\nPART-100,2,Drawer B\n",
+        );
+        let response = post_json(
+            &client,
+            &format!("{base}/api/v1/stock/import"),
+            &json!({ "file": stock_csv }),
+        );
+        success_body(response, "Imported 1 stock entry");
+        let stock = client
+            .get(format!("{base}/api/v1/stock?search=PART-100"))
+            .send()
+            .expect("stock request should complete")
+            .text()
+            .expect("stock response should be text");
+        assert!(stock.contains("Drawer A"));
+        assert!(stock.contains("Drawer B"));
+        client
+            .get(format!("{base}/api/v1/stock/reconcile"))
+            .send()
+            .expect("reconcile request should complete");
+        client
+            .get(format!("{base}/api/v1/stock/history?part=PART-100"))
+            .send()
+            .expect("history request should complete");
+
+        let response = post_json(
+            &client,
+            &format!("{base}/api/v1/boards"),
+            &json!({ "name": "api-board", "description": "API board" }),
+        );
+        success_body(response, "api-board");
+        let response = post_json(
+            &client,
+            &format!("{base}/api/v1/boards/update"),
+            &json!({
+                "board": "api-board",
+                "name": "api-board-v2",
+                "description": "Updated API board"
+            }),
+        );
+        success_body(response, "Updated board api-board-v2");
+        let response = post_json(
+            &client,
+            &format!("{base}/api/v1/boards/delete"),
+            &json!({ "board": "api-board-v2", "revision": "-" }),
+        );
+        success_body(response, "Deleted board api-board-v2");
+
+        for (format, expected) in [
+            ("csv", "Exported component table"),
+            ("stock-csv", "Exported stock table"),
+            ("json", "Exported PartNest data"),
+        ] {
+            let output = data_dir.join(format!("export.{format}"));
+            let response = post_json(
+                &client,
+                &format!("{base}/api/v1/export"),
+                &json!({ "format": format, "output": output }),
+            );
+            success_body(response, expected);
+            assert!(output.exists(), "exported file should exist: {format}");
+            let content = fs::read_to_string(&output).expect("export should be readable");
+            assert!(content.contains("PART-100"));
+        }
+        let output = data_dir.join("invalid.out");
+        let response = post_json(
+            &client,
+            &format!("{base}/api/v1/export"),
+            &json!({ "format": "xml", "output": output }),
+        );
+        error_body(response, "supported export formats");
+
+        let backup = data_dir.join("api-backup.db");
+        let response = post_json(
+            &client,
+            &format!("{base}/api/v1/backup"),
+            &json!({ "output": backup }),
+        );
+        success_body(response, "Created database backup");
+        assert!(backup.exists());
+        let response = post_json(
+            &client,
+            &format!("{base}/api/v1/restore"),
+            &json!({ "input": backup }),
+        );
+        success_body(response, "Restored database");
+
+        let response = post_json(
+            &client,
+            &format!("{base}/api/v1/parts/delete"),
+            &json!({ "part": "PART-100" }),
+        );
+        error_body(response, "is referenced by stock balances");
+    }
+
+    #[allow(clippy::too_many_lines)]
+    #[test]
+    fn api_supports_bom_build_and_purchase_routes() {
+        let data_dir = temporary_directory();
+        let base = spawn_web_server(&data_dir);
+        let client = client();
+
+        let response = post_json(
+            &client,
+            &format!("{base}/api/v1/parts"),
+            &create_part_payload("PART-BUILD", "CMP-BUILD", "MPN-BUILD"),
+        );
+        success_body(response, "PART-BUILD");
+        let response = post_json(
+            &client,
+            &format!("{base}/api/v1/stock/in"),
+            &json!({
+                "part": "PART-BUILD",
+                "quantity": 2.0,
+                "location": "Drawer A"
+            }),
+        );
+        success_body(response, "Added 2.000 units");
+
+        let response = post_json(
+            &client,
+            &format!("{base}/api/v1/boards"),
+            &json!({ "name": "build-board", "description": "Build board" }),
+        );
+        success_body(response, "build-board");
+        let bom = write_fixture(
+            &data_dir,
+            "api-bom.csv",
+            "Reference,Quantity,MPN,Description\nU1,1,MPN-BUILD,Regulator\n",
+        );
+        let response = post_json(
+            &client,
+            &format!("{base}/api/v1/boms/import"),
+            &json!({
+                "board": "build-board",
+                "revision": "A",
+                "file": bom
+            }),
+        );
+        success_body(response, "Imported");
+        let contents = client
+            .get(format!(
+                "{base}/api/v1/boms/contents?board=build-board&revision=A"
+            ))
+            .send()
+            .expect("contents request should complete")
+            .text()
+            .expect("contents response should be text");
+        assert!(contents.contains("U1"));
+        let line_id = query_i64(&data_dir, "SELECT id FROM bom_lines ORDER BY id LIMIT 1");
+        let response = post_json(
+            &client,
+            &format!("{base}/api/v1/boms/lines/update"),
+            &json!({ "line_id": line_id, "quantity": 2.0 }),
+        );
+        success_body(response, "Updated BOM line");
+        let response = post_json(
+            &client,
+            &format!("{base}/api/v1/boms/lines/link"),
+            &json!({ "line_id": line_id, "part": "CMP-BUILD" }),
+        );
+        success_body(response, "Linked BOM line");
+
+        let plan = client
+            .get(format!(
+                "{base}/api/v1/builds/plan?board=build-board&revision=A"
+            ))
+            .send()
+            .expect("plan request should complete")
+            .text()
+            .expect("plan response should be text");
+        assert!(plan.contains("buildable=1"));
+        let response = post_json(
+            &client,
+            &format!("{base}/api/v1/builds/prepare"),
+            &json!({
+                "board": "build-board",
+                "revision": "A",
+                "quantity": 1.0
+            }),
+        );
+        success_body(response, "reserved build order");
+        let order_id = query_i64(
+            &data_dir,
+            "SELECT id FROM build_orders ORDER BY id DESC LIMIT 1",
+        );
+        let response = post_json(
+            &client,
+            &format!("{base}/api/v1/builds/status"),
+            &json!({ "order_id": order_id, "status": "cancelled" }),
+        );
+        success_body(response, "Cancelled build order");
+        let response = post_json(
+            &client,
+            &format!("{base}/api/v1/builds/delete"),
+            &json!({ "order_id": order_id }),
+        );
+        success_body(response, "Deleted build order");
+
+        let response = post_json(
+            &client,
+            &format!("{base}/api/v1/purchases/manual"),
+            &json!({
+                "part": "PART-BUILD",
+                "quantity": 2.0,
+                "reason": "api test"
+            }),
+        );
+        success_body(response, "Created manual purchase list");
+        let list_id = query_i64(
+            &data_dir,
+            "SELECT id FROM purchase_lists ORDER BY id DESC LIMIT 1",
+        );
+        let response = post_json(
+            &client,
+            &format!("{base}/api/v1/purchases/receive"),
+            &json!({
+                "list_id": list_id,
+                "part": "PART-BUILD",
+                "quantity": 1.0,
+                "location": "Drawer C",
+                "lot": "API-LOT",
+                "unit_cost": 0.5
+            }),
+        );
+        success_body(response, "Received");
+        let response = post_json(
+            &client,
+            &format!("{base}/api/v1/purchases/status"),
+            &json!({ "list_id": list_id, "status": "executed" }),
+        );
+        success_body(response, "Updated purchase list");
+        let response = post_json(
+            &client,
+            &format!("{base}/api/v1/purchases/delete"),
+            &json!({ "list_id": list_id }),
+        );
+        error_body(
+            response,
+            "executed or received purchase lists cannot be deleted",
+        );
+    }
+
+    #[allow(clippy::too_many_lines)]
+    #[test]
+    fn web_supports_board_build_upload_export_and_detailed_feedback() {
+        let data_dir = temporary_directory();
+        let base = spawn_web_server(&data_dir);
+        let client = client();
+
+        let response = post_json(
+            &client,
+            &format!("{base}/api/v1/parts"),
+            &create_part_payload("PART-WEB", "CMP-WEB", "MPN-WEB"),
+        );
+        success_body(response, "PART-WEB");
+
+        let parts_csv = b"part_number,company_part_number,manufacturer,manufacturer_part_number,description\nPART-UPLOAD,CMP-UP,Acme,MPN-UP,Uploaded component\n";
+        let response = post_upload(
+            &client,
+            &format!("{base}/parts/import-upload"),
+            "components.csv",
+            "text/csv",
+            parts_csv,
+        );
+        success_body(response, "Imported 1 component(s)");
+        let parts = client
+            .get(format!("{base}/api/v1/parts?search=PART-UPLOAD"))
+            .send()
+            .expect("parts request should complete")
+            .text()
+            .expect("parts response should be text");
+        assert!(parts.contains("CMP-UP"));
+
+        let stock_csv =
+            b"part_number,quantity,location,lot,unit_cost\nPART-UPLOAD,4,Drawer U,LOT-U,0.5\n";
+        let response = post_upload(
+            &client,
+            &format!("{base}/stock/import-upload"),
+            "stock.csv",
+            "text/csv",
+            stock_csv,
+        );
+        success_body(response, "Imported 1 stock entry");
+        let stock_xml = br#"<stock><item manufacturer_part_number="MPN-UP" quantity="2" location="Drawer X" /></stock>"#;
+        let response = post_upload(
+            &client,
+            &format!("{base}/stock/import-upload"),
+            "stock.xml",
+            "application/xml",
+            stock_xml,
+        );
+        success_body(response, "Imported 1 stock entry");
+        let stock = client
+            .get(format!("{base}/api/v1/stock?search=PART-UPLOAD"))
+            .send()
+            .expect("stock request should complete")
+            .text()
+            .expect("stock response should be text");
+        assert!(stock.contains("Drawer U"));
+        assert!(stock.contains("Drawer X"));
+
+        let stock_page = client
+            .get(format!("{base}/stock"))
+            .send()
+            .expect("stock page should load")
+            .text()
+            .expect("stock page should be text");
+        assert!(stock_page.contains("name=\"unit_cost\""));
+        assert!(stock_page.contains("name=\"reason\""));
+        let response = post_form(
+            &client,
+            &format!("{base}/stock/in"),
+            &[
+                ("part", "PART-UPLOAD"),
+                ("quantity", "3"),
+                ("location", "Drawer U"),
+            ],
+        );
+        success_body(response, "Added 3.000 units of PART-UPLOAD to Drawer U");
+        let response = post_form(
+            &client,
+            &format!("{base}/stock/in"),
+            &[
+                ("part", "PART-UPLOAD"),
+                ("quantity", "2"),
+                ("location", "Drawer U"),
+                ("lot", "WEB-LOT"),
+                ("unit_cost", "1.25"),
+            ],
+        );
+        success_body(response, "Added 2.000 units of PART-UPLOAD to Drawer U");
+        {
+            let connection = crate::open_database(&crate::database_path(&data_dir))
+                .expect("database should open");
+            let unit_cost: f64 = connection
+                .query_row(
+                    "SELECT unit_cost FROM stock_movements
+                     WHERE source = 'web' ORDER BY id DESC LIMIT 1",
+                    [],
+                    |row| row.get(0),
+                )
+                .expect("unit cost should be recorded");
+            assert_eq!(unit_cost, 1.25);
+        }
+        let response = post_form(
+            &client,
+            &format!("{base}/stock/in"),
+            &[
+                ("part", "PART-UPLOAD"),
+                ("quantity", "1"),
+                ("location", "Drawer U"),
+                ("unit_cost", "not-a-number"),
+            ],
+        );
+        error_body(response, "unit_cost must be a number");
+        let response = post_form(
+            &client,
+            &format!("{base}/stock/out"),
+            &[
+                ("part", "PART-UPLOAD"),
+                ("quantity", "1"),
+                ("location", "Drawer U"),
+                ("reason", "assembly test"),
+            ],
+        );
+        success_body(response, "Removed 1.000 units of PART-UPLOAD from Drawer U");
+        {
+            let connection = crate::open_database(&crate::database_path(&data_dir))
+                .expect("database should open");
+            let reason: String = connection
+                .query_row(
+                    "SELECT reason FROM stock_movements
+                     WHERE movement_type = 'issue' ORDER BY id DESC LIMIT 1",
+                    [],
+                    |row| row.get(0),
+                )
+                .expect("issue reason should be recorded");
+            assert_eq!(reason, "assembly test");
+        }
+
+        let response = post_form(
+            &client,
+            &format!("{base}/boards/add"),
+            &[("name", "webboard"), ("description", "Web board")],
+        );
+        success_body(response, "Created board webboard");
+        let bom = write_fixture(
+            &data_dir,
+            "web-bom.csv",
+            "Reference,Quantity,MPN,Description\nU1,1,MPN-UP,Uploaded component\n",
+        );
+        let bom_path = bom.to_string_lossy().into_owned();
+        let response = post_form(
+            &client,
+            &format!("{base}/bom/import"),
+            &[
+                ("board", "webboard"),
+                ("revision", "A"),
+                ("file", bom_path.as_str()),
+            ],
+        );
+        success_body(response, "Imported");
+        let boards = client
+            .get(format!("{base}/boards"))
+            .send()
+            .expect("boards page should load")
+            .text()
+            .expect("boards page should be text");
+        assert!(boards.contains("action=\"/boards/update\""));
+        assert!(boards.contains("action=\"/boards/delete\""));
+        let response = post_form(
+            &client,
+            &format!("{base}/boards/update"),
+            &[
+                ("board", "webboard"),
+                ("revision", "A"),
+                ("name", "webboard"),
+                ("description", "Updated web board"),
+                ("revision_name", "B"),
+                ("source_file", "webboard.kicad_sch"),
+            ],
+        );
+        success_body(response, "Updated board webboard revision B");
+        let response = post_form(
+            &client,
+            &format!("{base}/boards/delete"),
+            &[("board", "webboard"), ("revision", "B")],
+        );
+        success_body(response, "Deleted board webboard revision B");
+        let response = post_form(
+            &client,
+            &format!("{base}/boards/add"),
+            &[("name", "emptyboard"), ("description", "No revisions")],
+        );
+        success_body(response, "Created board emptyboard");
+        let response = post_form(
+            &client,
+            &format!("{base}/boards/delete"),
+            &[("board", "emptyboard"), ("revision", "-")],
+        );
+        success_body(response, "Deleted board emptyboard");
+
+        let response = post_form(
+            &client,
+            &format!("{base}/boards/add"),
+            &[("name", "webbuild"), ("description", "Build board")],
+        );
+        success_body(response, "Created board webbuild");
+        let response = post_form(
+            &client,
+            &format!("{base}/bom/import"),
+            &[
+                ("board", "webbuild"),
+                ("revision", "A"),
+                ("file", bom_path.as_str()),
+            ],
+        );
+        success_body(response, "Imported");
+        let response = post_form(
+            &client,
+            &format!("{base}/build/prepare"),
+            &[("board", "webbuild"), ("revision", "A"), ("quantity", "1")],
+        );
+        success_body(response, "reserved build order");
+        let order_id = query_i64(
+            &data_dir,
+            "SELECT bo.id FROM build_orders bo
+             JOIN board_revisions br ON br.id = bo.revision_id
+             JOIN boards b ON b.id = br.board_id
+             WHERE b.name = 'webbuild' ORDER BY bo.id DESC LIMIT 1",
+        );
+        let builds = client
+            .get(format!("{base}/builds"))
+            .send()
+            .expect("builds page should load")
+            .text()
+            .expect("builds page should be text");
+        assert!(builds.contains("action=\"/build/status\""));
+        assert!(builds.contains("action=\"/build/delete\""));
+        let report = client
+            .get(format!("{base}/reports/build"))
+            .send()
+            .expect("build report should load")
+            .text()
+            .expect("build report should be text");
+        assert!(report.contains("<th>Purchase list</th>"), "{report}");
+        assert!(report.contains("<td>webbuild</td>"), "{report}");
+        assert!(report.contains("<td>purchase_list=0</td>"), "{report}");
+        let response = post_form(
+            &client,
+            &format!("{base}/build/status"),
+            &[
+                ("order_id", order_id.to_string().as_str()),
+                ("status", "cancelled"),
+            ],
+        );
+        success_body(response, "Cancelled build order");
+        let response = post_form(
+            &client,
+            &format!("{base}/build/delete"),
+            &[("order_id", order_id.to_string().as_str())],
+        );
+        success_body(response, "Deleted build order");
+        let response = post_form(
+            &client,
+            &format!("{base}/bom/purchase-status"),
+            &[("list_id", "999"), ("status", "waiting")],
+        );
+        error_body(response, "purchase list not found: 999");
+
+        for (format, expected) in [
+            ("json", "Exported PartNest data"),
+            ("csv", "Exported component table"),
+            ("stock-csv", "Exported stock table"),
+        ] {
+            let output = data_dir.join(format!("web-export.{format}"));
+            let output = output.to_string_lossy().into_owned();
+            let response = post_form(
+                &client,
+                &format!("{base}/export"),
+                &[("format", format), ("output", output.as_str())],
+            );
+            success_body(response, expected);
+            let content = fs::read_to_string(&output).expect("export should exist");
+            assert!(content.contains("PART-UPLOAD") || content.contains("PART-WEB"));
+        }
+        let output = data_dir.join("web-export.invalid");
+        let output = output.to_string_lossy().into_owned();
+        let response = post_form(
+            &client,
+            &format!("{base}/export"),
+            &[("format", "xml"), ("output", output.as_str())],
+        );
+        error_body(
+            response,
+            "supported export formats are json, csv and stock-csv",
+        );
+    }
+
+    const WEB_FARNELL_RESPONSE: &str = r#"{
+        "manufacturerPartNumberSearchReturn": {
+            "products": [{
+                "manufacturerPartNumber": "LM7805",
+                "displayName": "Linear regulator",
+                "brandName": "Texas Instruments",
+                "datasheets": [{
+                    "description": "LM7805 datasheet",
+                    "url": "https://example.com/lm7805.pdf"
+                }],
+                "attributes": [
+                    {"attributeLabel": "Package / Case", "attributeValue": "TO-220-3"},
+                    {"attributeLabel": "Output Voltage", "attributeValue": "5 V"}
+                ]
+            }]
+        }
+    }"#;
+
+    const WEB_FARNELL_OTHER_RESPONSE: &str = r#"{
+        "manufacturerPartNumberSearchReturn": {
+            "products": [{
+                "manufacturerPartNumber": "OTHER-PART",
+                "displayName": "Other regulator",
+                "brandName": "Acme"
+            }]
+        }
+    }"#;
+
+    #[allow(clippy::too_many_lines)]
+    #[test]
+    fn web_and_api_support_distributor_lookup_review_enrichment_and_errors() {
+        let data_dir = temporary_directory();
+        let distributor_server = FakeDistributorServer::start(|path, _| {
+            if path.contains("ERROR") {
+                (500, r#"{"error":"upstream unavailable"}"#.to_owned())
+            } else if path.contains("LM7805") {
+                (200, WEB_FARNELL_RESPONSE.to_owned())
+            } else {
+                (200, WEB_FARNELL_OTHER_RESPONSE.to_owned())
+            }
+        });
+        let settings = distributors::DistributorSettings {
+            digikey: None,
+            farnell: Some(farnell::Config {
+                api_key: "test-key".to_owned(),
+                store_id: "pt.farnell.com".to_owned(),
+                api_url: format!("{}/farnell", distributor_server.base_url),
+            }),
+            mouser: None,
+        };
+        let base = spawn_web_server_with_distributors(&data_dir, settings);
+        let client = client();
+
+        let response = post_json(
+            &client,
+            &format!("{base}/api/v1/parts"),
+            &create_part_payload("PART-DIST", "CMP-DIST", "LM7805"),
+        );
+        success_body(response, "PART-DIST");
+
+        let lookup: Value = client
+            .get(format!("{base}/api/v1/distributors/lookup?mpn=LM7805"))
+            .send()
+            .expect("lookup request should complete")
+            .json()
+            .expect("lookup response should be JSON");
+        assert_eq!(lookup["mpn"], "LM7805");
+        assert_eq!(lookup["matched"], true);
+        assert_eq!(lookup["proposal"]["distributor"], "Farnell");
+        assert_eq!(lookup["proposal"]["mpn"], "LM7805");
+        assert_eq!(lookup["proposal"]["manufacturer"], "Texas Instruments");
+        assert_eq!(lookup["proposal"]["description"], "Linear regulator");
+        assert_eq!(lookup["proposal"]["footprint"], "TO-220-3");
+        assert_eq!(
+            lookup["proposal"]["datasheet_url"],
+            "https://example.com/lm7805.pdf"
+        );
+        assert_eq!(
+            lookup["proposal"]["parameters"].as_array().map(Vec::len),
+            Some(2)
+        );
+        let untouched: String = {
+            let connection =
+                crate::open_database(&crate::database_path(&data_dir)).expect("database opens");
+            connection
+                .query_row(
+                    "SELECT description FROM parts WHERE part_number = 'PART-DIST'",
+                    [],
+                    |row| row.get(0),
+                )
+                .expect("part should exist")
+        };
+        assert_eq!(untouched, "Test component");
+
+        let response = post_json(
+            &client,
+            &format!("{base}/api/v1/parts/enrich"),
+            &json!({
+                "part": "PART-DIST",
+                "mpn": "LM7805",
+                "distributor": "Farnell",
+                "manufacturer": "Texas Instruments",
+                "description": "API reviewed regulator",
+                "category": "PMIC",
+                "footprint": "TO-220-3",
+                "datasheet_url": "https://example.com/reviewed.pdf",
+                "product_url": "",
+                "reference_description": "Reviewed datasheet",
+                "parameters": [
+                    {"name": "Package / Case", "value": "TO-220-3"},
+                    {"name": "Output Voltage", "value": "5 V"}
+                ]
+            }),
+        );
+        success_body(response, "Enriched part PART-DIST from Farnell (LM7805)");
+
+        let connection =
+            crate::open_database(&crate::database_path(&data_dir)).expect("database opens");
+        let (manufacturer, description, category, footprint): (String, String, String, String) =
+            connection
+                .query_row(
+                    "SELECT m.name, p.description, p.category, p.footprint
+                     FROM parts p JOIN manufacturers m ON m.id = p.manufacturer_id
+                     WHERE p.part_number = 'PART-DIST'",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )
+                .expect("part should be readable");
+        assert_eq!(manufacturer, "Texas Instruments");
+        assert_eq!(description, "API reviewed regulator");
+        assert_eq!(category, "PMIC");
+        assert_eq!(footprint, "TO-220-3");
+        let parameter_rows: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM part_parameters pp
+                 JOIN parts p ON p.id = pp.part_id
+                 WHERE p.part_number = 'PART-DIST'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("parameters should be counted");
+        assert_eq!(parameter_rows, 2);
+        let (reference_type, url, reference_description): (String, String, String) = connection
+            .query_row(
+                "SELECT cr.reference_type, cr.url, cr.description
+                 FROM catalog_references cr
+                 JOIN part_references pr ON pr.reference_id = cr.id
+                 JOIN parts p ON p.id = pr.part_id
+                 WHERE p.part_number = 'PART-DIST'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .expect("reference should exist");
+        assert_eq!(reference_type, "datasheet");
+        assert_eq!(url, "https://example.com/reviewed.pdf");
+        assert_eq!(reference_description, "Reviewed datasheet");
+
+        let no_match: Value = client
+            .get(format!("{base}/api/v1/distributors/lookup?mpn=NOTFOUND"))
+            .send()
+            .expect("no-match lookup request should complete")
+            .json()
+            .expect("no-match response should be JSON");
+        assert_eq!(no_match["mpn"], "NOTFOUND");
+        assert_eq!(no_match["matched"], false);
+        assert!(no_match["proposal"].is_null());
+        assert_eq!(no_match["attempts"][0]["status"], "no_match");
+        assert_eq!(no_match["attempts"][0]["returned"][0], "OTHER-PART");
+
+        let response = client
+            .get(format!("{base}/api/v1/distributors/lookup?mpn=ERROR"))
+            .send()
+            .expect("error lookup request should complete");
+        error_body(response, "Farnell product search failed (500");
+
+        let html = client
+            .get(format!("{base}/parts/view?part=PART-DIST"))
+            .send()
+            .expect("part view should load")
+            .text()
+            .expect("part view should be text");
+        assert!(html.contains("action=\"/parts/lookup\""), "{html}");
+        assert!(html.contains("Look up distributors"), "{html}");
+
+        let response = post_form(
+            &client,
+            &format!("{base}/parts/lookup"),
+            &[("part", "PART-DIST"), ("mpn", "LM7805")],
+        );
+        let review_html = success_body(response, "Review distributor data");
+        assert!(
+            review_html.contains("action=\"/parts/enrich\""),
+            "{review_html}"
+        );
+        assert!(
+            review_html.contains("value=\"Linear regulator\""),
+            "{review_html}"
+        );
+        assert!(review_html.contains("Apply reviewed data"), "{review_html}");
+
+        let parameters = json!([
+            {"name": "Package / Case", "value": "TO-220-3"},
+            {"name": "Output Voltage", "value": "5 V"}
+        ])
+        .to_string();
+        let response = post_form(
+            &client,
+            &format!("{base}/parts/enrich"),
+            &[
+                ("part", "PART-DIST"),
+                ("mpn", "LM7805"),
+                ("distributor", "Farnell"),
+                ("manufacturer", "Texas Instruments"),
+                ("description", "UI reviewed regulator"),
+                ("category", "PMIC"),
+                ("footprint", "TO-220-3"),
+                ("datasheet_url", "https://example.com/ui-review.pdf"),
+                ("product_url", ""),
+                ("reference_description", "UI reviewed datasheet"),
+                ("parameters", parameters.as_str()),
+            ],
+        );
+        success_body(response, "Enriched part PART-DIST from Farnell (LM7805)");
+        let connection =
+            crate::open_database(&crate::database_path(&data_dir)).expect("database opens");
+        let (description, url): (String, String) = connection
+            .query_row(
+                "SELECT p.description, cr.url
+                 FROM parts p
+                 JOIN part_references pr ON pr.part_id = p.id
+                 JOIN catalog_references cr ON cr.id = pr.reference_id
+                 WHERE p.part_number = 'PART-DIST'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("updated part should be readable");
+        assert_eq!(description, "UI reviewed regulator");
+        assert_eq!(url, "https://example.com/ui-review.pdf");
+
+        let response = post_form(
+            &client,
+            &format!("{base}/parts/lookup"),
+            &[("part", "PART-DIST"), ("mpn", "NOTFOUND")],
+        );
+        let no_match_html = success_body(response, "no exact match for NOTFOUND");
+        assert!(no_match_html.contains("nothing applied"), "{no_match_html}");
+        assert!(
+            !no_match_html.contains("Apply reviewed data"),
+            "{no_match_html}"
+        );
+        assert_eq!(
+            connection
+                .query_row(
+                    "SELECT description FROM parts WHERE part_number = 'PART-DIST'",
+                    [],
+                    |row| row.get::<_, String>(0),
+                )
+                .expect("part should be readable"),
+            "UI reviewed regulator"
+        );
+
+        let response = post_form(
+            &client,
+            &format!("{base}/parts/lookup"),
+            &[("part", "PART-DIST"), ("mpn", "ERROR")],
+        );
+        error_body(response, "Farnell product search failed (500");
+    }
+
+    #[allow(clippy::too_many_lines)]
+    #[test]
+    fn pagination_and_symbol_are_consistent_in_web_and_api() {
+        let data_dir = temporary_directory();
+        let base = spawn_web_server(&data_dir);
+        let client = client();
+
+        for (part, company, mpn, symbol) in [
+            ("PART-PAGE-1", "CMP-PAGE-1", "MPN-PAGE-1", "SYM-ALPHA"),
+            ("PART-PAGE-2", "CMP-PAGE-2", "MPN-PAGE-2", "SYM-GAMMA"),
+            ("PART-PAGE-3", "CMP-PAGE-3", "MPN-PAGE-3", "SYM-GAMMA"),
+        ] {
+            let mut payload = create_part_payload(part, company, mpn);
+            payload["symbol"] = json!(symbol);
+            let response = post_json(&client, &format!("{base}/api/v1/parts"), &payload);
+            success_body(response, part);
+        }
+
+        let by_symbol: Value = client
+            .get(format!("{base}/api/v1/parts?search=SYM-ALPHA"))
+            .send()
+            .expect("symbol search should complete")
+            .json()
+            .expect("symbol search should be JSON");
+        assert_eq!(by_symbol["total"], 1);
+        assert_eq!(by_symbol["page"], 1);
+        assert_eq!(by_symbol["page_size"], 25);
+        assert_eq!(by_symbol["total_pages"], 1);
+        assert_eq!(by_symbol["items"][0]["part_number"], "PART-PAGE-1");
+        assert_eq!(by_symbol["items"][0]["symbol"], "SYM-ALPHA");
+
+        let first_page: Value = client
+            .get(format!("{base}/api/v1/parts?page_size=2"))
+            .send()
+            .expect("first page should complete")
+            .json()
+            .expect("first page should be JSON");
+        assert_eq!(first_page["page"], 1);
+        assert_eq!(first_page["page_size"], 2);
+        assert_eq!(first_page["total"], 3);
+        assert_eq!(first_page["total_pages"], 2);
+        let first_items = first_page["items"]
+            .as_array()
+            .expect("items should be an array");
+        assert_eq!(first_items.len(), 2);
+        assert_eq!(first_items[0]["part_number"], "PART-PAGE-1");
+        assert_eq!(first_items[1]["part_number"], "PART-PAGE-2");
+
+        let clamped_page: Value = client
+            .get(format!("{base}/api/v1/parts?page=99&page_size=2"))
+            .send()
+            .expect("clamped page should complete")
+            .json()
+            .expect("clamped page should be JSON");
+        assert_eq!(clamped_page["page"], 2);
+        assert_eq!(clamped_page["total_pages"], 2);
+        let clamped_items = clamped_page["items"]
+            .as_array()
+            .expect("clamped items should be an array");
+        assert_eq!(clamped_items.len(), 1);
+        assert_eq!(clamped_items[0]["part_number"], "PART-PAGE-3");
+
+        let clamped_sizes: Value = client
+            .get(format!("{base}/api/v1/parts?page=0&page_size=0"))
+            .send()
+            .expect("size clamp should complete")
+            .json()
+            .expect("size clamp should be JSON");
+        assert_eq!(clamped_sizes["page"], 1);
+        assert_eq!(clamped_sizes["page_size"], 1);
+        assert_eq!(clamped_sizes["total"], 3);
+        assert_eq!(clamped_sizes["total_pages"], 3);
+        assert_eq!(clamped_sizes["items"].as_array().map(Vec::len), Some(1));
+        let max_sized: Value = client
+            .get(format!("{base}/api/v1/parts?page_size=500"))
+            .send()
+            .expect("maximum page size should complete")
+            .json()
+            .expect("maximum page size should be JSON");
+        assert_eq!(max_sized["page_size"], 100);
+        assert_eq!(max_sized["items"].as_array().map(Vec::len), Some(3));
+
+        let parts_html = client
+            .get(format!("{base}/parts?search=SYM-&page_size=2"))
+            .send()
+            .expect("parts page should load")
+            .text()
+            .expect("parts page should be text");
+        assert!(parts_html.contains("Page 1 of 2 (3 items)"));
+        assert!(parts_html.contains("href=\"/parts?search=SYM-&amp;page=2&amp;page_size=2\""));
+        assert!(parts_html.contains("PART-PAGE-1"));
+        assert!(parts_html.contains("PART-PAGE-2"));
+        assert!(!parts_html.contains("PART-PAGE-3"));
+
+        let parts_last_html = client
+            .get(format!("{base}/parts?search=SYM-&page=99&page_size=2"))
+            .send()
+            .expect("clamped parts page should load")
+            .text()
+            .expect("clamped parts page should be text");
+        assert!(parts_last_html.contains("Page 2 of 2 (3 items)"));
+        assert!(parts_last_html.contains("href=\"/parts?search=SYM-&amp;page=1&amp;page_size=2\""));
+        assert!(parts_last_html.contains("PART-PAGE-3"));
+        assert!(!parts_last_html.contains("PART-PAGE-1"));
+
+        let part_view = client
+            .get(format!("{base}/parts/view?part=PART-PAGE-1"))
+            .send()
+            .expect("part view should load")
+            .text()
+            .expect("part view should be text");
+        assert!(part_view.contains("value=\"SYM-ALPHA\""));
+
+        let response = post_json(
+            &client,
+            &format!("{base}/api/v1/parts/update"),
+            &json!({
+                "part": "PART-PAGE-1",
+                "company_part_number": "CMP-PAGE-1",
+                "manufacturer": "Acme",
+                "manufacturer_part_number": "MPN-PAGE-1",
+                "description": "Test component",
+                "category": "ic",
+                "value": "1.5",
+                "unit": "each",
+                "footprint": "SOT-23",
+                "symbol": "SYM-DELTA",
+                "currency": "USD"
+            }),
+        );
+        success_body(response, "Updated part PART-PAGE-1");
+        let updated: Value = client
+            .get(format!("{base}/api/v1/parts?search=SYM-DELTA"))
+            .send()
+            .expect("updated symbol search should complete")
+            .json()
+            .expect("updated symbol search should be JSON");
+        assert_eq!(updated["total"], 1);
+        assert_eq!(updated["items"][0]["part_number"], "PART-PAGE-1");
+        assert_eq!(updated["items"][0]["symbol"], "SYM-DELTA");
+        let old_symbol: Value = client
+            .get(format!("{base}/api/v1/parts?search=SYM-ALPHA"))
+            .send()
+            .expect("old symbol search should complete")
+            .json()
+            .expect("old symbol search should be JSON");
+        assert_eq!(old_symbol["total"], 0);
+
+        let response = post_form(
+            &client,
+            &format!("{base}/parts/update"),
+            &[
+                ("part", "PART-PAGE-2"),
+                ("company_part_number", "CMP-PAGE-2"),
+                ("manufacturer", "Acme"),
+                ("manufacturer_part_number", "MPN-PAGE-2"),
+                ("description", "Test component"),
+                ("category", "ic"),
+                ("value", "1.5"),
+                ("unit", "each"),
+                ("footprint", "SOT-23"),
+                ("symbol", "SYM-OMEGA"),
+                ("currency", "USD"),
+            ],
+        );
+        success_body(response, "Updated part PART-PAGE-2");
+        let web_updated: Value = client
+            .get(format!("{base}/api/v1/parts?search=SYM-OMEGA"))
+            .send()
+            .expect("web updated symbol search should complete")
+            .json()
+            .expect("web updated symbol search should be JSON");
+        assert_eq!(web_updated["total"], 1);
+        assert_eq!(web_updated["items"][0]["part_number"], "PART-PAGE-2");
+
+        for (part, location) in [
+            ("PART-PAGE-1", "Drawer 1"),
+            ("PART-PAGE-2", "Drawer 2"),
+            ("PART-PAGE-3", "Drawer 3"),
+        ] {
+            let response = post_json(
+                &client,
+                &format!("{base}/api/v1/stock/in"),
+                &json!({ "part": part, "quantity": 1.0, "location": location }),
+            );
+            success_body(response, "Added");
+        }
+
+        let stock_symbol: Value = client
+            .get(format!("{base}/api/v1/stock?search=SYM-GAMMA"))
+            .send()
+            .expect("stock symbol search should complete")
+            .json()
+            .expect("stock symbol search should be JSON");
+        assert_eq!(stock_symbol["total"], 1);
+        assert_eq!(stock_symbol["items"][0]["part_number"], "PART-PAGE-3");
+
+        let stock_clamped: Value = client
+            .get(format!("{base}/api/v1/stock?page=99&page_size=2"))
+            .send()
+            .expect("stock clamped page should complete")
+            .json()
+            .expect("stock clamped page should be JSON");
+        assert_eq!(stock_clamped["page"], 2);
+        assert_eq!(stock_clamped["total"], 3);
+        assert_eq!(stock_clamped["total_pages"], 2);
+        let stock_items = stock_clamped["items"]
+            .as_array()
+            .expect("stock items should be an array");
+        assert_eq!(stock_items.len(), 1);
+        assert_eq!(stock_items[0]["part_number"], "PART-PAGE-3");
+        assert_eq!(stock_items[0]["location"], "Drawer 3");
+
+        let stock_html = client
+            .get(format!("{base}/stock?search=PART-PAGE&page_size=2"))
+            .send()
+            .expect("stock page should load")
+            .text()
+            .expect("stock page should be text");
+        assert!(stock_html.contains("Page 1 of 2 (3 items)"));
+        assert!(stock_html.contains("href=\"/stock?search=PART-PAGE&amp;page=2&amp;page_size=2\""));
+        assert!(stock_html.contains("<td>PART-PAGE-1</td><td>Drawer 1</td>"));
+        assert!(!stock_html.contains("<td>PART-PAGE-3</td>"));
+        let stock_last_html = client
+            .get(format!("{base}/stock?search=PART-PAGE&page=99&page_size=2"))
+            .send()
+            .expect("clamped stock page should load")
+            .text()
+            .expect("clamped stock page should be text");
+        assert!(stock_last_html.contains("Page 2 of 2 (3 items)"));
+        assert!(stock_last_html.contains("<td>PART-PAGE-3</td><td>Drawer 3</td>"));
+
+        let movements: Value = client
+            .get(format!("{base}/api/v1/movements?type=receipt&page_size=2"))
+            .send()
+            .expect("movements page should complete")
+            .json()
+            .expect("movements page should be JSON");
+        assert_eq!(movements["page"], 1);
+        assert_eq!(movements["page_size"], 2);
+        assert_eq!(movements["total"], 3);
+        assert_eq!(movements["total_pages"], 2);
+        assert_eq!(movements["items"].as_array().map(Vec::len), Some(2));
+
+        let movements_clamped: Value = client
+            .get(format!(
+                "{base}/api/v1/movements?type=receipt&page=99&page_size=2"
+            ))
+            .send()
+            .expect("clamped movements page should complete")
+            .json()
+            .expect("clamped movements page should be JSON");
+        assert_eq!(movements_clamped["page"], 2);
+        assert_eq!(movements_clamped["total_pages"], 2);
+        let movement_items = movements_clamped["items"]
+            .as_array()
+            .expect("movement items should be an array");
+        assert_eq!(movement_items.len(), 1);
+        assert_eq!(movement_items[0]["component"], "PART-PAGE-1");
+
+        let movements_symbol: Value = client
+            .get(format!(
+                "{base}/api/v1/movements?search=SYM-OMEGA&type=receipt"
+            ))
+            .send()
+            .expect("movements symbol search should complete")
+            .json()
+            .expect("movements symbol search should be JSON");
+        assert_eq!(movements_symbol["total"], 1);
+        assert_eq!(movements_symbol["items"][0]["component"], "PART-PAGE-2");
+
+        let movements_html = client
+            .get(format!(
+                "{base}/movements?search=PART-PAGE&type=receipt&page_size=2"
+            ))
+            .send()
+            .expect("movements page should load")
+            .text()
+            .expect("movements page should be text");
+        assert!(movements_html.contains("Page 1 of 2 (3 items)"));
+        assert!(movements_html.contains(
+            "href=\"/movements?search=PART-PAGE&amp;type=receipt&amp;page=2&amp;page_size=2\""
+        ));
+        let movements_last_html = client
+            .get(format!(
+                "{base}/movements?search=PART-PAGE&type=receipt&page=99&page_size=2"
+            ))
+            .send()
+            .expect("clamped movements page should load")
+            .text()
+            .expect("clamped movements page should be text");
+        assert!(movements_last_html.contains("Page 2 of 2 (3 items)"));
+        assert!(movements_last_html.contains(
+            "href=\"/movements?search=PART-PAGE&amp;type=receipt&amp;page=1&amp;page_size=2\""
+        ));
+    }
+
+    #[allow(clippy::too_many_lines)]
+    #[test]
+    fn openapi_documents_all_api_routes_with_schemas_and_pagination_parameters() {
+        let data_dir = temporary_directory();
+        let base = spawn_web_server(&data_dir);
+        let client = client();
+        let openapi: Value = client
+            .get(format!("{base}/api/v1/openapi.json"))
+            .send()
+            .expect("openapi request should complete")
+            .json()
+            .expect("openapi response should be JSON");
+        assert_eq!(openapi["openapi"], "3.0.3");
+        assert_eq!(openapi["info"]["title"], "PartNest API");
+
+        let expected_paths = [
+            "/api/v1/backup",
+            "/api/v1/boards",
+            "/api/v1/boards/delete",
+            "/api/v1/boards/update",
+            "/api/v1/boms/check",
+            "/api/v1/boms/contents",
+            "/api/v1/boms/import",
+            "/api/v1/boms/import-xml",
+            "/api/v1/boms/lines/delete",
+            "/api/v1/boms/lines/link",
+            "/api/v1/boms/lines/update",
+            "/api/v1/boms/purchase-lists",
+            "/api/v1/boms/report",
+            "/api/v1/boms/substitutes",
+            "/api/v1/builds/cancel",
+            "/api/v1/builds/consume",
+            "/api/v1/builds/delete",
+            "/api/v1/builds/loss",
+            "/api/v1/builds/plan",
+            "/api/v1/builds/prepare",
+            "/api/v1/builds/report",
+            "/api/v1/builds/reserve",
+            "/api/v1/builds/status",
+            "/api/v1/distributors/lookup",
+            "/api/v1/export",
+            "/api/v1/health",
+            "/api/v1/movements",
+            "/api/v1/openapi.json",
+            "/api/v1/parts",
+            "/api/v1/parts/aliases",
+            "/api/v1/parts/aliases/delete",
+            "/api/v1/parts/aliases/update",
+            "/api/v1/parts/delete",
+            "/api/v1/parts/enrich",
+            "/api/v1/parts/import",
+            "/api/v1/parts/parameters",
+            "/api/v1/parts/parameters/delete",
+            "/api/v1/parts/parameters/update",
+            "/api/v1/parts/references",
+            "/api/v1/parts/references/delete",
+            "/api/v1/parts/references/update",
+            "/api/v1/parts/tags",
+            "/api/v1/parts/tags/delete",
+            "/api/v1/parts/tags/update",
+            "/api/v1/parts/update",
+            "/api/v1/purchases/delete",
+            "/api/v1/purchases/lines/update",
+            "/api/v1/purchases/manual",
+            "/api/v1/purchases/receive",
+            "/api/v1/purchases/show",
+            "/api/v1/purchases/status",
+            "/api/v1/reports/stock",
+            "/api/v1/restore",
+            "/api/v1/stock",
+            "/api/v1/stock/balance-delete",
+            "/api/v1/stock/history",
+            "/api/v1/stock/import",
+            "/api/v1/stock/in",
+            "/api/v1/stock/lot-delete",
+            "/api/v1/stock/move",
+            "/api/v1/stock/movement-delete",
+            "/api/v1/stock/out",
+            "/api/v1/stock/reconcile",
+        ];
+        let documented_paths = openapi["paths"]
+            .as_object()
+            .expect("paths should be an object");
+        assert_eq!(documented_paths.len(), expected_paths.len());
+        let schemas = openapi["components"]["schemas"]
+            .as_object()
+            .expect("component schemas should be an object");
+        for path in expected_paths {
+            let operations = documented_paths
+                .get(path)
+                .unwrap_or_else(|| panic!("missing OpenAPI path {path}"));
+            let operations = operations
+                .as_object()
+                .unwrap_or_else(|| panic!("operations for {path} should be an object"));
+            assert!(!operations.is_empty(), "no operation documented for {path}");
+            for (method, operation) in operations {
+                assert!(
+                    operation["summary"].is_string(),
+                    "{method} {path} should have a summary"
+                );
+                assert!(
+                    operation["description"].is_string(),
+                    "{method} {path} should have a description"
+                );
+                for status in ["200", "400", "500"] {
+                    let response = &operation["responses"][status];
+                    assert!(
+                        response["description"].is_string(),
+                        "{method} {path} {status} should have a description"
+                    );
+                    let schema = &response["content"]["application/json"]["schema"];
+                    let reference = schema["$ref"].as_str().unwrap_or_else(|| {
+                        panic!("{method} {path} {status} should reference a schema")
+                    });
+                    let name = reference
+                        .strip_prefix("#/components/schemas/")
+                        .unwrap_or_else(|| panic!("unexpected schema reference {reference}"));
+                    assert!(
+                        schemas.contains_key(name),
+                        "{method} {path} {status} references missing schema {name}"
+                    );
+                }
+                if method == "post" {
+                    let schema = &operation["requestBody"]["content"]["application/json"]["schema"];
+                    let reference = schema["$ref"]
+                        .as_str()
+                        .unwrap_or_else(|| panic!("post {path} should reference a request schema"));
+                    let name = reference
+                        .strip_prefix("#/components/schemas/")
+                        .unwrap_or_else(|| panic!("unexpected schema reference {reference}"));
+                    assert!(
+                        schemas.contains_key(name),
+                        "post {path} references missing request schema {name}"
+                    );
+                    assert_eq!(operation["requestBody"]["required"], true);
+                }
+                if let Some(parameters) = operation.get("parameters") {
+                    for parameter in parameters
+                        .as_array()
+                        .expect("parameters should be an array")
+                    {
+                        assert!(parameter["name"].is_string());
+                        assert_eq!(parameter["in"], "query");
+                        assert!(parameter["required"].is_boolean());
+                        assert!(parameter["description"].is_string());
+                        assert!(parameter["schema"].is_object());
+                    }
+                }
+            }
+        }
+
+        for (path, names) in [
+            ("/api/v1/parts", vec!["search", "page", "page_size"]),
+            ("/api/v1/stock", vec!["search", "page", "page_size"]),
+            (
+                "/api/v1/movements",
+                vec!["search", "type", "page", "page_size"],
+            ),
+        ] {
+            let parameters = openapi["paths"][path]["get"]["parameters"]
+                .as_array()
+                .expect("list endpoint should have parameters");
+            for name in names {
+                let parameter = parameters
+                    .iter()
+                    .find(|parameter| parameter["name"] == name)
+                    .unwrap_or_else(|| panic!("{path} should document parameter {name}"));
+                if name == "page" {
+                    assert_eq!(parameter["schema"]["minimum"], 1);
+                    assert_eq!(parameter["schema"]["default"], 1);
+                } else if name == "page_size" {
+                    assert_eq!(parameter["schema"]["minimum"], 1);
+                    assert_eq!(parameter["schema"]["maximum"], 100);
+                    assert_eq!(parameter["schema"]["default"], 25);
+                }
+            }
+        }
+        let history_parameters = openapi["paths"]["/api/v1/stock/history"]["get"]["parameters"]
+            .as_array()
+            .expect("history should have parameters");
+        assert_eq!(history_parameters[0]["name"], "part");
+        assert_eq!(history_parameters[0]["required"], true);
+
+        assert!(schemas["Part"]["properties"].get("symbol").is_some());
+        assert!(
+            schemas["PartCreateRequest"]["properties"]
+                .get("symbol")
+                .is_some()
+        );
+        assert!(
+            schemas["PartUpdateRequest"]["properties"]
+                .get("symbol")
+                .is_some()
+        );
+        assert!(
+            schemas["PartEnrichRequest"]["properties"]
+                .get("parameters")
+                .is_some()
+        );
+        let paginated_required = schemas["PaginatedParts"]["required"]
+            .as_array()
+            .expect("paginated schema should declare required fields");
+        for field in ["items", "page", "page_size", "total", "total_pages"] {
+            assert!(
+                paginated_required.iter().any(|value| value == field),
+                "PaginatedParts should require {field}"
+            );
+        }
+        assert!(
+            schemas["DistributorLookup"]["properties"]
+                .get("attempts")
+                .is_some()
+        );
+        assert!(
+            schemas["DistributorAttempt"]["properties"]
+                .get("status")
+                .is_some()
+        );
     }
 }

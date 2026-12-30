@@ -78,6 +78,19 @@ pub(crate) struct StockMoveInput {
     pub(crate) to: String,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct MovementRecord {
+    pub(crate) event_id: String,
+    pub(crate) event_type: String,
+    pub(crate) component: String,
+    pub(crate) quantity: f64,
+    pub(crate) source: String,
+    pub(crate) destination: String,
+    pub(crate) status: String,
+    pub(crate) created_at: String,
+    pub(crate) purchase_list_id: Option<i64>,
+}
+
 pub(crate) fn apply_migration(connection: &Connection) -> Result<()> {
     connection
         .execute_batch(
@@ -147,6 +160,7 @@ pub(crate) fn stock_in_transaction(
     input: &StockInInput,
 ) -> Result<String> {
     validate_quantity(input.quantity)?;
+    validate_unit_cost(input.unit_cost)?;
     let part_id = catalog::find_part_id(transaction, &input.part_identifier)?;
     let location_id = find_or_create_location(transaction, &input.location)?;
 
@@ -510,23 +524,197 @@ pub(crate) fn stock_move(connection: &Connection, input: &StockMoveInput) -> Res
     ))
 }
 
-pub(crate) fn stock(connection: &Connection, search: Option<&str>) -> Result<String> {
-    let pattern = search.map(|value| format!("%{value}%"));
-    let mut statement = connection
-        .prepare(
-            "SELECT p.part_number, l.name, b.quantity_on_hand,
-                    b.quantity_reserved, b.quantity_available,
-                    p.company_part_number, p.manufacturer_part_number,
-                    COALESCE(p.value, ''), COALESCE(p.unit, '')
-             FROM stock_balances b
-             JOIN parts p ON p.id = b.part_id
-             JOIN locations l ON l.id = b.location_id
-             WHERE (?1 IS NULL OR p.part_number LIKE ?1
-                    OR p.company_part_number LIKE ?1
-                    OR p.manufacturer_part_number LIKE ?1)
-             ORDER BY p.part_number, l.name",
+pub(crate) fn delete_stock_balance(
+    connection: &Connection,
+    part_identifier: &str,
+    location: &str,
+) -> Result<String> {
+    let transaction = connection
+        .unchecked_transaction()
+        .map_err(operation_error)?;
+    let part_id = catalog::find_part_id(&transaction, part_identifier)?;
+    let location_id = find_location(&transaction, location)?;
+    let balance = transaction
+        .query_row(
+            "SELECT quantity_on_hand, quantity_reserved
+             FROM stock_balances
+             WHERE part_id = ?1 AND location_id = ?2",
+            params![part_id, location_id],
+            |row| Ok((row.get::<_, f64>(0)?, row.get::<_, f64>(1)?)),
+        )
+        .optional()
+        .map_err(operation_error)?
+        .ok_or_else(|| {
+            AppError::Operation(format!(
+                "stock balance not found: {part_identifier} at {location}"
+            ))
+        })?;
+    if balance.0 > f64::EPSILON || balance.1 > f64::EPSILON {
+        return Err(AppError::Operation(
+            "stock balance has remaining quantity or reservations; issue or move stock first"
+                .to_owned(),
+        ));
+    }
+    let lot_total: f64 = transaction
+        .query_row(
+            "SELECT COALESCE(SUM(quantity_on_hand), 0)
+             FROM stock_lots
+             WHERE part_id = ?1 AND location_id = ?2",
+            params![part_id, location_id],
+            |row| row.get(0),
         )
         .map_err(operation_error)?;
+    if lot_total > f64::EPSILON {
+        return Err(AppError::Operation(
+            "stock balance does not match stock lots; reconcile before deleting".to_owned(),
+        ));
+    }
+    transaction
+        .execute(
+            "DELETE FROM stock_lots
+             WHERE part_id = ?1 AND location_id = ?2 AND quantity_on_hand <= ?3",
+            params![part_id, location_id, f64::EPSILON],
+        )
+        .map_err(operation_error)?;
+    transaction
+        .execute(
+            "DELETE FROM stock_balances WHERE part_id = ?1 AND location_id = ?2",
+            params![part_id, location_id],
+        )
+        .map_err(operation_error)?;
+    transaction.commit().map_err(operation_error)?;
+    Ok(format!(
+        "Deleted stock balance for {part_identifier} at {location}"
+    ))
+}
+
+pub(crate) fn delete_stock_lot(connection: &Connection, lot_id: i64) -> Result<String> {
+    let quantity: f64 = connection
+        .query_row(
+            "SELECT quantity_on_hand FROM stock_lots WHERE id = ?1",
+            params![lot_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(operation_error)?
+        .ok_or_else(|| AppError::Operation(format!("stock lot not found: {lot_id}")))?;
+    if quantity > f64::EPSILON {
+        return Err(AppError::Operation(format!(
+            "stock lot {lot_id} still has {quantity:.3} units; issue or reverse stock first"
+        )));
+    }
+    connection
+        .execute("DELETE FROM stock_lots WHERE id = ?1", params![lot_id])
+        .map_err(operation_error)?;
+    Ok(format!("Deleted stock lot {lot_id}"))
+}
+
+#[allow(clippy::too_many_lines)]
+pub(crate) fn delete_stock_movement(connection: &Connection, movement_id: i64) -> Result<String> {
+    let transaction = connection
+        .unchecked_transaction()
+        .map_err(operation_error)?;
+    let movement = transaction
+        .query_row(
+            "SELECT part_id, source_location_id, destination_location_id, quantity,
+                    movement_type, source, unit_cost
+             FROM stock_movements
+             WHERE id = ?1",
+            params![movement_id],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, Option<i64>>(1)?,
+                    row.get::<_, Option<i64>>(2)?,
+                    row.get::<_, f64>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, Option<String>>(5)?,
+                    row.get::<_, Option<f64>>(6)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(operation_error)?
+        .ok_or_else(|| AppError::Operation(format!("stock movement not found: {movement_id}")))?;
+    let (part_id, source_id, destination_id, quantity, movement_type, source, unit_cost) = movement;
+    if source
+        .as_deref()
+        .is_some_and(|value| value.starts_with("purchase-list:"))
+    {
+        return Err(AppError::Operation(
+            "stock movements created by purchase receipts cannot be deleted; reverse the stock issue instead"
+                .to_owned(),
+        ));
+    }
+    match movement_type.as_str() {
+        "receipt" => {
+            let location_id = destination_id.ok_or_else(|| {
+                AppError::Operation("receipt movement has no destination location".to_owned())
+            })?;
+            ensure_available(&transaction, part_id, location_id, quantity)?;
+            consume_lots(&transaction, part_id, location_id, quantity)?;
+            upsert_balance(&transaction, part_id, location_id, -quantity)?;
+        }
+        "issue" => {
+            let location_id = source_id.ok_or_else(|| {
+                AppError::Operation("issue movement has no source location".to_owned())
+            })?;
+            upsert_balance(&transaction, part_id, location_id, quantity)?;
+            transaction
+                .execute(
+                    "INSERT INTO stock_lots
+                        (part_id, location_id, lot_code, quantity_on_hand, unit_cost)
+                     VALUES (?1, ?2, NULL, ?3, ?4)",
+                    params![part_id, location_id, quantity, unit_cost],
+                )
+                .map_err(operation_error)?;
+        }
+        "transfer" => {
+            let (from_id, to_id) = source_id.zip(destination_id).ok_or_else(|| {
+                AppError::Operation(
+                    "transfer movement must have source and destination locations".to_owned(),
+                )
+            })?;
+            ensure_available(&transaction, part_id, to_id, quantity)?;
+            transfer_lots(&transaction, part_id, to_id, from_id, quantity)?;
+            upsert_balance(&transaction, part_id, to_id, -quantity)?;
+            upsert_balance(&transaction, part_id, from_id, quantity)?;
+        }
+        other => {
+            return Err(AppError::Operation(format!(
+                "unsupported stock movement type: {other}"
+            )));
+        }
+    }
+    transaction
+        .execute(
+            "DELETE FROM stock_movements WHERE id = ?1",
+            params![movement_id],
+        )
+        .map_err(operation_error)?;
+    transaction.commit().map_err(operation_error)?;
+    Ok(format!("Deleted stock movement {movement_id}"))
+}
+
+pub(crate) fn stock(connection: &Connection, search: Option<&str>) -> Result<String> {
+    let pattern = search
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|value| format!("%{value}%"));
+    let sql = format!(
+        "SELECT p.part_number, l.name, b.quantity_on_hand,
+                b.quantity_reserved, b.quantity_available,
+                p.company_part_number, p.manufacturer_part_number,
+                COALESCE(p.value, ''), COALESCE(p.unit, '')
+         FROM stock_balances b
+         JOIN parts p ON p.id = b.part_id
+         JOIN manufacturers m ON m.id = p.manufacturer_id
+         JOIN locations l ON l.id = b.location_id
+         WHERE ?1 IS NULL OR {}
+         ORDER BY p.part_number, l.name",
+        catalog::PART_SEARCH_PREDICATE
+    );
+    let mut statement = connection.prepare(&sql).map_err(operation_error)?;
     let rows = statement
         .query_map(params![pattern], |row| {
             Ok(format!(
@@ -659,79 +847,165 @@ pub(crate) fn history(connection: &Connection, part_identifier: &str) -> Result<
     }
 }
 
-pub(crate) fn movement_feed(connection: &Connection) -> Result<String> {
-    let mut statement = connection
-        .prepare(
-            "SELECT event_id, event_type, component, quantity, source, destination,
-                    status, created_at, purchase_list_id
-             FROM (
-                 SELECT 'movement:' || sm.id AS event_id,
-                        CASE
-                            WHEN sm.source LIKE 'purchase-list:%' THEN 'receipt'
-                            ELSE sm.movement_type
-                        END AS event_type,
-                        p.part_number AS component,
-                        sm.quantity,
-                        COALESCE(source.name, '-') AS source,
-                        COALESCE(destination.name, '-') AS destination,
-                        '-' AS status,
-                        sm.created_at,
-                        CASE
-                            WHEN sm.source LIKE 'purchase-list:%'
-                            THEN CAST(substr(sm.source, 15) AS INTEGER)
-                            ELSE NULL
-                        END AS purchase_list_id
-                 FROM stock_movements sm
-                 JOIN parts p ON p.id = sm.part_id
-                 LEFT JOIN locations source ON source.id = sm.source_location_id
-                 LEFT JOIN locations destination ON destination.id = sm.destination_location_id
-                 UNION ALL
-                 SELECT 'purchase:' || pl.id AS event_id,
-                        'purchase' AS event_type,
-                        b.name || '/' || br.name AS component,
-                        COALESCE(SUM(pu.missing_quantity), 0) AS quantity,
-                        '-' AS source,
-                        '-' AS destination,
-                        CASE pl.status
-                            WHEN 'executed' THEN 'executed'
-                            ELSE 'waiting'
-                        END AS status,
-                        pl.created_at,
-                        pl.id AS purchase_list_id
-                 FROM purchase_lists pl
-                 JOIN board_revisions br ON br.id = pl.revision_id
-                 JOIN boards b ON b.id = br.board_id
-                 LEFT JOIN purchase_lines pu ON pu.purchase_list_id = pl.id
-                 GROUP BY pl.id, b.name, br.name, pl.status, pl.created_at
-             )
-             ORDER BY created_at DESC, event_id DESC",
+#[allow(clippy::too_many_lines)]
+fn movement_records_query(
+    connection: &Connection,
+    search: Option<&str>,
+    event_type: Option<&str>,
+    window: Option<(i64, i64)>,
+) -> Result<(Vec<MovementRecord>, usize)> {
+    let pattern = search
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|value| format!("%{value}%"));
+    let event_type = event_type
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_ascii_lowercase);
+    let base_sql = format!(
+        "SELECT event_id, event_type, component, quantity, source, destination,
+                status, created_at, purchase_list_id
+         FROM (
+             SELECT 'movement:' || sm.id AS event_id,
+                    CASE
+                        WHEN sm.source LIKE 'purchase-list:%' THEN 'receipt'
+                        ELSE sm.movement_type
+                    END AS event_type,
+                    p.part_number AS component,
+                    sm.quantity,
+                    COALESCE(source.name, '-') AS source,
+                    COALESCE(destination.name, '-') AS destination,
+                    '-' AS status,
+                    sm.created_at,
+                    CASE
+                        WHEN sm.source LIKE 'purchase-list:%'
+                        THEN CAST(substr(sm.source, 15) AS INTEGER)
+                        ELSE NULL
+                    END AS purchase_list_id
+             FROM stock_movements sm
+             JOIN parts p ON p.id = sm.part_id
+             JOIN manufacturers m ON m.id = p.manufacturer_id
+             LEFT JOIN locations source ON source.id = sm.source_location_id
+             LEFT JOIN locations destination ON destination.id = sm.destination_location_id
+             WHERE ?1 IS NULL
+                OR {}
+                OR source.name LIKE ?1
+                OR destination.name LIKE ?1
+                OR sm.reason LIKE ?1
+                OR sm.source LIKE ?1
+                OR sm.movement_type LIKE ?1
+             UNION ALL
+             SELECT 'purchase:' || pl.id AS event_id,
+                    'purchase' AS event_type,
+                    b.name || '/' || br.name AS component,
+                    COALESCE(SUM(pu.missing_quantity), 0) AS quantity,
+                    '-' AS source,
+                    '-' AS destination,
+                    CASE pl.status
+                        WHEN 'executed' THEN 'executed'
+                        ELSE 'waiting'
+                    END AS status,
+                    pl.created_at,
+                    pl.id AS purchase_list_id
+             FROM purchase_lists pl
+             JOIN board_revisions br ON br.id = pl.revision_id
+             JOIN boards b ON b.id = br.board_id
+             LEFT JOIN purchase_lines pu ON pu.purchase_list_id = pl.id
+             WHERE ?1 IS NULL
+                OR b.name LIKE ?1
+                OR br.name LIKE ?1
+                OR pl.status LIKE ?1
+                OR CAST(pl.id AS TEXT) LIKE ?1
+             GROUP BY pl.id, b.name, br.name, pl.status, pl.created_at
+         ) events
+         WHERE ?2 IS NULL OR event_type = ?2",
+        catalog::PART_SEARCH_PREDICATE
+    );
+    let total: i64 = connection
+        .query_row(
+            &format!("SELECT COUNT(*) FROM ({base_sql})"),
+            params![pattern.as_deref(), event_type.as_deref()],
+            |row| row.get(0),
         )
         .map_err(operation_error)?;
+    let (limit, offset) = window.unwrap_or((-1, 0));
+    let sql = format!(
+        "{base_sql}
+         ORDER BY created_at DESC, event_id DESC
+         LIMIT ?3 OFFSET ?4"
+    );
+    let mut statement = connection.prepare(&sql).map_err(operation_error)?;
     let rows = statement
-        .query_map([], |row| {
-            Ok(format!(
-                "{}\t{}\t{}\t{:.0}\t{}\t{}\t{}\t{}\t{}",
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, f64>(3)?,
-                row.get::<_, String>(4)?,
-                row.get::<_, String>(5)?,
-                row.get::<_, String>(6)?,
-                row.get::<_, String>(7)?,
-                row.get::<_, Option<i64>>(8)?
-                    .map_or_else(|| "-".to_owned(), |id| id.to_string()),
-            ))
-        })
+        .query_map(
+            params![pattern.as_deref(), event_type.as_deref(), limit, offset],
+            |row| {
+                Ok(MovementRecord {
+                    event_id: row.get(0)?,
+                    event_type: row.get(1)?,
+                    component: row.get(2)?,
+                    quantity: row.get(3)?,
+                    source: row.get(4)?,
+                    destination: row.get(5)?,
+                    status: row.get(6)?,
+                    created_at: row.get(7)?,
+                    purchase_list_id: row.get(8)?,
+                })
+            },
+        )
         .map_err(operation_error)?;
-    let output = rows
+    let records = rows
         .map(|row| row.map_err(operation_error))
         .collect::<Result<Vec<_>>>()?;
-    if output.is_empty() {
-        Ok("No movements found".to_owned())
-    } else {
-        Ok(output.join("\n"))
+    Ok((records, usize::try_from(total).unwrap_or(0)))
+}
+
+#[allow(clippy::too_many_lines)]
+pub(crate) fn movement_records(
+    connection: &Connection,
+    search: Option<&str>,
+    event_type: Option<&str>,
+) -> Result<Vec<MovementRecord>> {
+    movement_records_query(connection, search, event_type, None).map(|(records, _)| records)
+}
+
+pub(crate) fn movement_records_page(
+    connection: &Connection,
+    search: Option<&str>,
+    event_type: Option<&str>,
+    limit: usize,
+    offset: usize,
+) -> Result<(Vec<MovementRecord>, usize)> {
+    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+    let offset = i64::try_from(offset).unwrap_or(i64::MAX);
+    movement_records_query(connection, search, event_type, Some((limit, offset)))
+}
+
+pub(crate) fn movement_feed(connection: &Connection) -> Result<String> {
+    let records = movement_records(connection, None, None)?;
+    if records.is_empty() {
+        return Ok("No movements found".to_owned());
     }
+    Ok(records
+        .iter()
+        .map(|record| {
+            let purchase_list = record
+                .purchase_list_id
+                .map_or_else(|| "-".to_owned(), |id| id.to_string());
+            format!(
+                "{}\t{}\t{}\t{:.0}\t{}\t{}\t{}\t{}\t{}",
+                record.event_id,
+                record.event_type,
+                record.component,
+                record.quantity,
+                record.source,
+                record.destination,
+                record.status,
+                record.created_at,
+                purchase_list
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n"))
 }
 
 pub(crate) fn reconcile(connection: &Connection) -> Result<String> {
@@ -792,6 +1066,16 @@ pub(crate) fn validate_quantity(quantity: f64) -> Result<()> {
         Err(AppError::Operation(
             "quantity must be a finite number greater than zero".to_owned(),
         ))
+    }
+}
+
+fn validate_unit_cost(unit_cost: Option<f64>) -> Result<()> {
+    if unit_cost.is_some_and(|cost| !cost.is_finite() || cost < 0.0) {
+        Err(AppError::Operation(
+            "unit cost must be a finite non-negative number".to_owned(),
+        ))
+    } else {
+        Ok(())
     }
 }
 
@@ -997,10 +1281,13 @@ mod tests {
     use rusqlite::Connection;
 
     use super::{
-        StockImportInput, StockInInput, StockMoveInput, StockOutInput, apply_migration, history,
-        import_stock, reconcile, report, stock, stock_in, stock_move, stock_out,
+        StockImportInput, StockInInput, StockMoveInput, StockOutInput, apply_migration,
+        delete_stock_balance, delete_stock_lot, delete_stock_movement, history, import_stock,
+        reconcile, report, stock, stock_in, stock_move, stock_out,
     };
-    use crate::catalog::{PartInput, add_part, apply_migration as apply_catalog_migration};
+    use crate::catalog::{
+        PartInput, add_part, apply_migration as apply_catalog_migration, delete_part,
+    };
 
     fn connection() -> Connection {
         let connection = Connection::open_in_memory().expect("database should open");
@@ -1282,5 +1569,85 @@ mod tests {
                 .expect("reconciliation should work")
                 .contains("discrepancy")
         );
+    }
+
+    #[test]
+    fn deletes_empty_lots_and_balances_after_issuing_stock() {
+        let connection = connection();
+        stock_in(
+            &connection,
+            &StockInInput {
+                part_identifier: "PART-0001".to_owned(),
+                quantity: 3.0,
+                location: "Drawer A1".to_owned(),
+                lot: Some("LOT-1".to_owned()),
+                unit_cost: Some(0.5),
+                source: "manual".to_owned(),
+            },
+        )
+        .expect("stock should be received");
+        let error = delete_stock_lot(&connection, 1).expect_err("positive lot should not delete");
+        assert!(error.to_string().contains("still has"));
+
+        let error = delete_stock_balance(&connection, "PART-0001", "Drawer A1")
+            .expect_err("positive balance should not delete");
+        assert!(error.to_string().contains("remaining quantity"));
+
+        stock_out(
+            &connection,
+            &StockOutInput {
+                part_identifier: "PART-0001".to_owned(),
+                quantity: 3.0,
+                location: "Drawer A1".to_owned(),
+                reason: "assembly".to_owned(),
+            },
+        )
+        .expect("stock should be issued");
+        delete_stock_lot(&connection, 1).expect("empty lot should be deleted");
+        delete_stock_balance(&connection, "PART-0001", "Drawer A1")
+            .expect("empty balance should be deleted");
+        assert_eq!(
+            stock(&connection, None).expect("stock should be listed"),
+            "No stock found"
+        );
+    }
+
+    #[test]
+    fn reverses_and_deletes_stock_movements() {
+        let connection = connection();
+        stock_in(
+            &connection,
+            &StockInInput {
+                part_identifier: "PART-0001".to_owned(),
+                quantity: 5.0,
+                location: "Drawer A1".to_owned(),
+                lot: Some("LOT-1".to_owned()),
+                unit_cost: Some(0.5),
+                source: "manual".to_owned(),
+            },
+        )
+        .expect("stock should be received");
+        stock_out(
+            &connection,
+            &StockOutInput {
+                part_identifier: "PART-0001".to_owned(),
+                quantity: 2.0,
+                location: "Drawer A1".to_owned(),
+                reason: "assembly".to_owned(),
+            },
+        )
+        .expect("stock should be issued");
+
+        delete_stock_movement(&connection, 2).expect("issue movement should be reversed");
+        let result = stock(&connection, Some("PART-0001")).expect("stock should be listed");
+        assert!(result.contains("Drawer A1\t5\t0\t5"), "{result}");
+
+        let error = delete_part(&connection, "PART-0001")
+            .expect_err("part with stock history should not delete");
+        assert!(error.to_string().contains("stock"), "{error}");
+
+        delete_stock_movement(&connection, 1).expect("receipt movement should be reversed");
+        let result = stock(&connection, Some("PART-0001")).expect("stock should be listed");
+        assert!(result.contains("Drawer A1\t0\t0\t0"), "{result}");
     }
 }

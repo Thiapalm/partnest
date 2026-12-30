@@ -91,7 +91,7 @@ cargo run -- --data-dir ./data part-import --file ./components.csv
 
 As colunas obrigatórias são `part_number`, `company_part_number`,
 `manufacturer`, `manufacturer_part_number` e `description`. `category`,
-`value`, `unit`, `footprint` e `datasheet` são opcionais.
+`value`, `unit`, `footprint`, `symbol` e `datasheet` são opcionais.
 
 ### TUI
 
@@ -114,7 +114,22 @@ cargo run -- --data-dir ./data daemon --bind 127.0.0.1 --port 8080
 ```
 
 Depois acesse <http://127.0.0.1:8080>. O serviço permanece local por padrão e
-usa o mesmo banco da TUI.
+usa o mesmo banco da TUI. A busca em `/parts`, `/stock` e `/movements` (e nas
+APIs `GET /api/v1/parts?search=`, `/api/v1/stock?search=` e
+`/api/v1/movements?search=&type=`) usa os mesmos critérios do catálogo:
+identificadores, fabricante, descrição, categoria, valor/unidade/footprint,
+symbol, aliases, tags e parâmetros; em `/movements` a busca também cobre local,
+motivo, origem e dados de compra, e `type` filtra por `purchase`, `receipt`,
+`issue`, `transfer` ou `build-consumption`.
+
+As listagens Web `/parts`, `/stock` e `/movements` são paginadas com navegação
+Anterior/Próxima preservando os filtros, e as APIs `GET /api/v1/parts`,
+`/api/v1/stock` e `/api/v1/movements` retornam o envelope
+`{"items": [...], "page": 1, "page_size": 25, "total": 0, "total_pages": 1}`.
+`page` é baseado em 1 e é limitado à última página quando ultrapassa o fim;
+`page_size` usa padrão 25 e é limitado à faixa 1..=100. O OpenAPI em
+`/api/v1/openapi.json` documenta todas as rotas, esquemas de requisição/
+resposta, parâmetros de filtro e paginação e respostas de sucesso/erro.
 
 ## BOMs e montagens
 
@@ -135,7 +150,17 @@ revisões anteriores; uma revisão já usada não pode ser alterada.
 
 O fluxo de montagens permite planejar, reservar, consumir estoque, registrar
 perdas e cancelar ordens. Quando houver falta de componentes, o PartNest pode
-gerar uma lista de compras.
+gerar uma lista de compras. A alteração manual de status segue
+`planned` → `reserved` → `in_progress`/`completed` (com `reserved` podendo ir
+direto para `completed`); reservar valida o estoque disponível e concluir exige
+e consome as reservas remanescentes, rejeitando saltos/regressões e estados
+terminais.
+
+Na Web, a entrada de estoque aceita custo unitário opcional e a saída aceita
+motivo opcional; quando omitidos, são gravados `web` como origem/motivo. Na
+página da lista de compras (`/bom/purchase-list`), é possível alterar o status,
+excluir listas `waiting` e vincular linhas órfãs a um componente do catálogo
+diretamente, com propagação para a BOM e demais linhas órfãs da revisão.
 
 ## Busca em distribuidores
 
@@ -171,10 +196,29 @@ Configure:
 export MOUSER_API_KEY='...'
 ```
 
-Durante o cadastro ou edição de um MPN, a ordem de consulta é Digi-Key,
-Farnell e Mouser. Resultados só são aplicados quando o MPN retornado coincide
+A ordem de consulta é Digi-Key, Farnell e Mouser; provedores não configurados
+são ignorados. Resultados só são considerados quando o MPN retornado coincide
 com o pesquisado. Os dados importados podem incluir fabricante, descrição,
 categoria, footprint, parâmetros e referências URL.
+
+A consulta está disponível em todas as interfaces:
+
+- **TUI:** ao cadastrar/editar um componente, preenche os campos do formulário
+  para revisão antes de salvar.
+- **CLI:** `part-lookup --mpn MPN` exibe a proposta sem alterar o catálogo;
+  `part-enrich --part IDENTIFICADOR` consulta os distribuidores configurados e
+  aplica a proposta exata, ou recebe campos revisados explícitos (`--mpn`,
+  `--distributor`, `--manufacturer`, `--description`, `--category`,
+  `--footprint`, `--datasheet-url`, `--product-url`, `--reference-description`
+  e `--parameter NOME=VALOR` repetível) para aplicar sem nova consulta.
+- **Web:** o detalhe do componente (`/parts/view`) permite consultar via
+  `/parts/lookup`, revisar/editar os campos e aplicar em `/parts/enrich`.
+- **API:** `GET /api/v1/distributors/lookup?mpn=MPN` retorna a proposta em JSON
+  sem alterar o catálogo; `POST /api/v1/parts/enrich` aplica os campos
+  revisados.
+
+Sem correspondência exata nada é alterado; se todos os provedores configurados
+falharem, a consulta retorna erro com os motivos.
 
 Nunca versionar chaves de API, tokens OAuth ou arquivos de credenciais.
 
