@@ -304,6 +304,8 @@ struct ApiMovement {
     status: String,
     created_at: String,
     purchase_list_id: Option<i64>,
+    reversal_of: Option<i64>,
+    reversed_by: Option<i64>,
 }
 
 const DEFAULT_PAGE_SIZE: usize = 25;
@@ -701,6 +703,7 @@ fn serve_with_distributors(
     let socket_address: SocketAddr = address
         .parse()
         .map_err(|error| AppError::Operation(format!("invalid bind address: {error}")))?;
+    crate::transfer::ensure_daily_backup(&data_dir)?;
     let runtime = Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -1278,7 +1281,9 @@ fn openapi_schemas() -> Value {
                 "destination": string,
                 "status": string,
                 "created_at": string,
-                "purchase_list_id": { "type": "integer", "nullable": true }
+                "purchase_list_id": { "type": "integer", "nullable": true },
+                "reversal_of": { "type": "integer", "nullable": true },
+                "reversed_by": { "type": "integer", "nullable": true }
             }
         }),
     );
@@ -2571,11 +2576,11 @@ async fn openapi() -> Json<Value> {
         "/api/v1/stock/movement-delete".to_owned(),
         json!({
             "post": openapi_post(
-                "Delete stock movement",
-                "Reverses and deletes a stock movement.",
+                "Reverse stock movement",
+                "Reverses a stock movement by adding a linked compensating movement; the original entry is preserved.",
                 "StockMovementDeleteRequest",
                 "MessageResponse",
-                "Stock movement reversed and deleted"
+                "Stock movement reversed with a compensating entry"
             )
         }),
     );
@@ -3335,7 +3340,7 @@ async fn api_delete_stock_movement(
     Json(form): Json<StockMovementDeleteForm>,
 ) -> Result<Json<Value>> {
     let connection = connection(&state)?;
-    let message = inventory::delete_stock_movement(&connection, form.movement_id)?;
+    let message = inventory::reverse_stock_movement(&connection, form.movement_id)?;
     Ok(message_json(&message))
 }
 
@@ -3392,6 +3397,8 @@ async fn api_movements(
             status: record.status,
             created_at: record.created_at,
             purchase_list_id: record.purchase_list_id,
+            reversal_of: record.reversal_of,
+            reversed_by: record.reversed_by,
         })
         .collect();
     Ok(Json(Paginated::new(items, info)))
@@ -3848,6 +3855,45 @@ async fn index(State(state): State<Arc<AppState>>) -> ResultHtml {
         metrics.3,
         if pt { "Abrir" } else { "Open" },
     );
+    let daily_backups = crate::transfer::daily_backups(&state.data_dir);
+    let mut daily_backup_options = String::new();
+    for backup in &daily_backups {
+        let label = backup
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default();
+        let _ = write!(
+            daily_backup_options,
+            "<option value=\"{}\">{}</option>",
+            escape_html(&backup.to_string_lossy()),
+            escape_html(label)
+        );
+    }
+    let daily_restore = if daily_backups.is_empty() {
+        format!(
+            "<p class=\"empty\">{}</p>",
+            if pt {
+                "Nenhum backup diário disponível."
+            } else {
+                "No daily backups available."
+            }
+        )
+    } else {
+        format!(
+            "<label>{}<select name=\"input\" required>{daily_backup_options}</select></label>
+             <button type=\"submit\">{}</button>",
+            if pt {
+                "Backup diário para restaurar"
+            } else {
+                "Daily backup to restore"
+            },
+            if pt {
+                "Restaurar backup diário"
+            } else {
+                "Restore daily backup"
+            }
+        )
+    };
     Ok(Html(page(
         &state,
         if pt { "Painel" } else { "Dashboard" },
@@ -3874,6 +3920,9 @@ async fn index(State(state): State<Arc<AppState>>) -> ResultHtml {
                <button class=\"confirm-button\" type=\"submit\">{}</button>
              </form></section>
              <section class=\"card\"><h2>{}</h2><form method=\"post\" action=\"/restore\">
+               {daily_restore}
+             </form>
+             <form method=\"post\" action=\"/restore\">
                <label>{}<input name=\"input\" required></label>
                <button type=\"submit\">{}</button>
              </form></section></div>",
@@ -5061,7 +5110,7 @@ async fn delete_stock_movement(
     Form(form): Form<StockMovementDeleteForm>,
 ) -> ResultHtml {
     let connection = connection(&state)?;
-    let message = inventory::delete_stock_movement(&connection, form.movement_id)?;
+    let message = inventory::reverse_stock_movement(&connection, form.movement_id)?;
     Ok(maintenance_page(&state, "/movements", &message))
 }
 
@@ -5479,7 +5528,7 @@ fn movements_table(pt: bool, records: &[inventory::MovementRecord]) -> String {
     let mut html = String::from(
         "<div class=\"table-wrap\"><table><thead><tr>\
          <th>Tipo</th><th>Componente</th><th>Quantidade</th><th>Origem</th>\
-         <th>Destino</th><th>Status</th><th>Data</th><th>Ações</th>\
+         <th>Destino</th><th>Status</th><th>Relação</th><th>Data</th><th>Ações</th>\
          </tr></thead><tbody>",
     );
     if !pt {
@@ -5489,6 +5538,7 @@ fn movements_table(pt: bool, records: &[inventory::MovementRecord]) -> String {
             .replace("<th>Quantidade</th>", "<th>Quantity</th>")
             .replace("<th>Origem</th>", "<th>Source</th>")
             .replace("<th>Destino</th>", "<th>Destination</th>")
+            .replace("<th>Relação</th>", "<th>Link</th>")
             .replace("<th>Data</th>", "<th>Date</th>")
             .replace("<th>Ações</th>", "<th>Actions</th>");
     }
@@ -5534,6 +5584,8 @@ fn movements_table(pt: bool, records: &[inventory::MovementRecord]) -> String {
                 );
             }
         } else if let Some(movement_id) = record.event_id.strip_prefix("movement:")
+            && record.reversal_of.is_none()
+            && record.reversed_by.is_none()
             && (matches!(record.event_type.as_str(), "issue" | "transfer")
                 || (record.event_type == "receipt" && purchase_id == "-"))
         {
@@ -5543,16 +5595,29 @@ fn movements_table(pt: bool, records: &[inventory::MovementRecord]) -> String {
                  <input type=\"hidden\" name=\"movement_id\" value=\"{}\">\
                  <button class=\"danger\" type=\"submit\">{}</button></form>",
                 escape_html(movement_id),
-                if pt { "Excluir" } else { "Delete" }
+                if pt { "Estornar" } else { "Reverse" }
             );
         } else {
             actions.push_str("<span class=\"muted\">—</span>");
         }
+        let relation = if let Some(original_id) = record.reversal_of {
+            format!(
+                "{} #{original_id}",
+                if pt { "Estorno de" } else { "Reversal of" }
+            )
+        } else if let Some(compensation_id) = record.reversed_by {
+            format!(
+                "{} #{compensation_id}",
+                if pt { "Estornado por" } else { "Reversed by" }
+            )
+        } else {
+            "—".to_owned()
+        };
         let quantity = format!("{:.0}", record.quantity);
         let _ = write!(
             html,
             "<tr data-event-id=\"{}\"><td><span class=\"badge\">{}</span></td>\
-             <td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+             <td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
             escape_html(&record.event_id),
             escape_html(movement_type_label(&record.event_type, pt)),
             escape_html(&record.component),
@@ -5560,6 +5625,7 @@ fn movements_table(pt: bool, records: &[inventory::MovementRecord]) -> String {
             escape_html(&record.source),
             escape_html(&record.destination),
             escape_html(&record.status),
+            escape_html(&relation),
             escape_html(&record.created_at),
             actions
         );
@@ -7811,6 +7877,113 @@ mod tests {
         })
     }
 
+    #[test]
+    fn movement_reversal_keeps_original_and_exposes_pair_in_api_and_web() {
+        let data_dir = temporary_directory();
+        let base = spawn_web_server(&data_dir);
+        let client = client();
+
+        let response = post_json(
+            &client,
+            &format!("{base}/api/v1/parts"),
+            &create_part_payload("PART-REVERSE", "CMP-REVERSE", "MPN-REVERSE"),
+        );
+        success_body(response, "PART-REVERSE");
+        let response = post_json(
+            &client,
+            &format!("{base}/api/v1/stock/in"),
+            &json!({
+                "part": "PART-REVERSE",
+                "quantity": 3.0,
+                "location": "Drawer R",
+                "lot": "LOT-R",
+                "unit_cost": 0.25
+            }),
+        );
+        success_body(response, "Added");
+        let response = post_json(
+            &client,
+            &format!("{base}/api/v1/stock/out"),
+            &json!({
+                "part": "PART-REVERSE",
+                "quantity": 1.0,
+                "location": "Drawer R",
+                "reason": "calibration"
+            }),
+        );
+        success_body(response, "Removed");
+
+        let response = post_json(
+            &client,
+            &format!("{base}/api/v1/stock/movement-delete"),
+            &json!({ "movement_id": 2 }),
+        );
+        success_body(
+            response,
+            "Reversed stock movement 2 with compensating movement 3",
+        );
+        let stock: Value = client
+            .get(format!("{base}/api/v1/stock?search=PART-REVERSE"))
+            .send()
+            .expect("stock request should complete")
+            .json()
+            .expect("stock response should be JSON");
+        assert_eq!(stock["items"][0]["quantity_on_hand"], 3.0);
+        assert_eq!(stock["items"][0]["quantity_reserved"], 0.0);
+        assert_eq!(stock["items"][0]["quantity_available"], 3.0);
+
+        let movements: Value = client
+            .get(format!("{base}/api/v1/movements?search=PART-REVERSE"))
+            .send()
+            .expect("movements request should complete")
+            .json()
+            .expect("movements response should be JSON");
+        let rows = movements["items"]
+            .as_array()
+            .expect("movements should contain an items array");
+        assert_eq!(rows.len(), 3);
+        let original = rows
+            .iter()
+            .find(|row| row["event_id"] == "movement:2")
+            .expect("original movement should remain");
+        assert_eq!(original["event_type"], "issue");
+        assert_eq!(original["reversed_by"], 3);
+        assert!(original["reversal_of"].is_null());
+        let compensation = rows
+            .iter()
+            .find(|row| row["event_id"] == "movement:3")
+            .expect("compensating movement should be listed");
+        assert_eq!(compensation["event_type"], "receipt");
+        assert_eq!(compensation["reversal_of"], 2);
+        assert!(compensation["reversed_by"].is_null());
+
+        let response = post_json(
+            &client,
+            &format!("{base}/api/v1/stock/movement-delete"),
+            &json!({ "movement_id": 2 }),
+        );
+        error_body(response, "already reversed by movement 3");
+        let response = post_json(
+            &client,
+            &format!("{base}/api/v1/stock/movement-delete"),
+            &json!({ "movement_id": 3 }),
+        );
+        error_body(response, "compensating entry");
+
+        let html = client
+            .get(format!("{base}/movements?search=PART-REVERSE"))
+            .send()
+            .expect("movements page should load")
+            .text()
+            .expect("movements page should be text");
+        assert!(html.contains("Reversal of #2"), "{html}");
+        assert!(html.contains("Reversed by #3"), "{html}");
+        assert!(!html.contains("name=\"movement_id\" value=\"2\""));
+        assert!(!html.contains("name=\"movement_id\" value=\"3\""));
+        assert!(html.contains("name=\"movement_id\" value=\"1\""));
+        std::fs::remove_dir_all(data_dir).expect("temporary directory should be removed");
+    }
+
     #[allow(clippy::too_many_lines)]
     #[test]
     fn web_and_api_search_and_movement_filters_share_catalog_criteria() {
@@ -8414,6 +8587,15 @@ mod tests {
             &json!({ "format": "xml", "output": output }),
         );
         error_body(response, "supported export formats");
+
+        let dashboard = client
+            .get(format!("{base}/"))
+            .send()
+            .expect("dashboard should load")
+            .text()
+            .expect("dashboard should be text");
+        assert!(dashboard.contains("Restore daily backup"));
+        assert!(dashboard.contains("partnest-"));
 
         let backup = data_dir.join("api-backup.db");
         let response = post_json(

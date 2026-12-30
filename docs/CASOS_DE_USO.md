@@ -145,13 +145,21 @@ lista de pontos de atenção e lacunas observados.
   - Antes de substituir o banco, `restore` faz checkpoint WAL, copia o banco
     atual para o backup automático e remove os sidecars `-wal`/`-shm`; depois
     copia o backup escolhido e reaplica migrações.
+  - Ao abrir inicializar/usar o banco, o sistema cria automaticamente um
+    backup diário em `backups/partnest-YYYY-MM-DD.db` (uma vez por dia, em
+    horário local, com checkpoint WAL antes da cópia); backups diários já
+    existentes não são sobrescritos.
   - A mensagem de `restore` informa o caminho do backup automático gerado; não
-    há política automática de retenção/limpeza desses arquivos.
-  - Na Web, backup/restauração ficam no painel inicial e retornam a mensagem
-    do domínio; a API expõe `POST /api/v1/backup` e `POST /api/v1/restore` com
-    as mesmas regras. Na TUI, o menu `a` expõe Backup e Restaurar backup
-    (wizards); a paleta `:` também aceita os comandos equivalentes
-    (`backup`/`restore`).
+    há política automática de retenção/limpeza dos backups diários ou
+    pré-restauração.
+  - Na Web, backup/restauração ficam no painel inicial: é possível restaurar
+    escolhendo um backup diário da lista ou informar outro caminho, e a
+    resposta retorna a mensagem do domínio; a API expõe `POST /api/v1/backup`
+    e `POST /api/v1/restore` com as mesmas regras. Na TUI, o menu `a` expõe
+    Backup e Restaurar backup; quando há backups diários, Restaurar backup
+    lista-os para seleção, confirma a substituição do banco e oferece
+    "Informar outro caminho..." para o wizard manual. A paleta `:` também
+    aceita os comandos equivalentes (`backup`/`restore`).
 - **Resultado esperado:** Backup criado ou banco restaurado com a mensagem de
   confirmação e, quando aplicável, o caminho do backup automático anterior.
 - **Interfaces:** CLI (`backup`, `restore`), TUI (`a` → Backup/Restaurar
@@ -655,7 +663,7 @@ lista de pontos de atenção e lacunas observados.
   `/stock/reconcile`), API (`GET /api/v1/reports/stock`,
   `GET /api/v1/stock/reconcile`).
 
-### UC-EST-07 — Excluir entrada ou saldo de estoque
+### UC-EST-07 — Excluir saldo, excluir lote ou estornar movimentação
 
 - **Ator:** Operador.
 - **Pré-condições:** Saldo ou lote existente e zerado (saldo também sem
@@ -667,7 +675,7 @@ lista de pontos de atenção e lacunas observados.
      `/stock/balance-delete` na Web.
   2. Excluir lote zerado com `stock-lot-delete --lot ID`, `L` na tela Estoque
      da TUI (`Delete lot`) ou `/stock/lot-delete` na Web.
-  3. Excluir/estornar movimentação com `stock-movement-delete --movement ID`,
+  3. Estornar movimentação com `stock-movement-delete --movement ID`,
      `D` na tela Movimentação da TUI (com confirmação) ou
      `/stock/movement-delete` na Web.
 - **Regras e limitações:**
@@ -675,19 +683,35 @@ lista de pontos de atenção e lacunas observados.
     do componente/local igual a zero; remove os lotes zerados e o saldo.
   - `delete_stock_lot` só remove lote com `quantity_on_hand` zero; lote com
     saldo positivo é recusado.
-  - `delete_stock_movement` estorna e remove a movimentação em transação:
-    `receipt` consome lotes/baixa saldo no destino (exige disponibilidade),
-    `issue` devolve quantidade/saldo e cria lote com o custo original, e
-    `transfer` move a quantidade de volta do destino para a origem (exige
-    disponibilidade no destino).
+  - `reverse_stock_movement` (exposto pelo comando/rota
+    `stock-movement-delete`) estorna em transação sem apagar o lançamento
+    original: `receipt` consome lotes/baixa saldo no destino e cria uma saída
+    compensatória; `issue` devolve quantidade/saldo, recria lote com o custo
+    original e cria uma entrada compensatória; `transfer` move a quantidade de
+    volta do destino para a origem e cria uma transferência compensatória na
+    direção oposta. As compensações guardam quantidade, custo e motivo
+    originais, `source` `reversal:ID` e vínculo `reversal_of` com o lançamento
+    original. No estorno de `issue`, o lote recriado não preserva o
+    `lot_code` original porque `stock_movements` não registra os lotes
+    consumidos.
+  - Cada movimentação pode ser estornada no máximo uma vez; a movimentação
+    compensatória não pode ser estornada novamente (`already reversed`/
+    `compensating entry`).
+  - O lançamento original permanece no histórico, na exportação JSON e na API
+    (`reversal_of`/`reversed_by`); Web e TUI exibem a relação do par
+    (`Estorno de #ID`/`Estornado por #ID` e equivalentes em inglês) e ocultam a
+    ação de estorno para itens já estornados ou compensatórios.
   - Movimentos cujo `source` começa com `purchase-list:` (recebimentos de
-    compras) não podem ser excluídos; a mensagem orienta usar o fluxo de
-    estoque em vez da exclusão direta.
+    compras) não podem ser estornados individualmente; a mensagem orienta
+    usar o fluxo de estoque em vez do estorno direto.
+  - Como o histórico é preservado, componentes com qualquer movimentação
+    registrada continuam bloqueados para exclusão no catálogo.
   - A API expõe as mesmas regras e mensagens em
     `POST /api/v1/stock/balance-delete`, `/stock/lot-delete` e
     `/stock/movement-delete`.
-- **Resultado esperado:** Saldo/lote zerado removido ou movimentação estornada
-  e removida, com mensagem de confirmação do domínio.
+- **Resultado esperado:** Saldo/lote zerado removido ou movimentação original
+  preservada com movimentação compensatória vinculada e mensagem de
+  confirmação do domínio.
 - **Interfaces:** CLI (`stock-balance-delete`, `stock-lot-delete`,
   `stock-movement-delete`), TUI (`D` saldo e `L` lote na tela Estoque; `D`
   movimento na tela Movimentação + confirmação), Web
@@ -836,10 +860,12 @@ lista de pontos de atenção e lacunas observados.
   - `check` considera quantidade + perda esperada das linhas não-DNP e calcula
     `missing` e `buildable` (arredondado para baixo); a disponibilidade soma o
     saldo dos componentes substitutos aprovados vinculados à linha.
-  - A geração de lista de compras (`purchase-list`/`prepare`) usa a mesma visão
-    de disponibilidade com substitutos, mas a reserva/consumo de montagem
-    (`build reserve`/`prepare` quando reserva) considera apenas o componente
-    original da linha da BOM.
+  - A geração de lista de compras (`purchase-list`/`prepare`), o planejamento
+    (`build plan`), a reserva (`build reserve`/`prepare`) e o consumo da
+    montagem usam a mesma visão de disponibilidade com substitutos aprovados.
+    A alocação tenta primeiro o componente original e depois os substitutos
+    aprovados (em ordem de `part_id`), sem contar duas vezes a mesma partícula
+    de estoque entre linhas.
   - Linhas sem componente vinculado no catálogo aparecem como faltantes.
   - `report` calcula custo estimado por identificador usando custo médio dos
     lotes em estoque; BOM vazia gera erro.
@@ -966,9 +992,9 @@ lista de pontos de atenção e lacunas observados.
      Movimentação → Editar) ou na Web (`/bom/purchase-status`).
 - **Regras e limitações:**
   - A quantidade requerida não pode ser menor que a quantidade já recebida.
-  - Após editar a linha, a `missing_quantity` é recalculada e o estado da lista
-    é reavaliado automaticamente: `executed` se não houver mais linhas com
-    faltante; caso contrário, `waiting`.
+  - Após editar a linha, a `missing_quantity` é recalculada, mas o estado da
+    lista não é alterado automaticamente: `waiting` e `executed` continuam
+    sendo uma decisão manual independente dos recebimentos.
   - Lista `executed` não pode ter linhas editadas.
   - A exclusão de listas `waiting` é tratada em UC-COM-06.
   - Na TUI, a alteração de status da lista de compras fica na tela
@@ -991,17 +1017,18 @@ lista de pontos de atenção e lacunas observados.
      unitário.
   2. Executar `bom receive --list ID --part COMPONENTE --quantity QTD
      --location LOCAL` (ou pela TUI/Web).
-  3. O sistema registra o recebimento, adiciona a entrada no estoque, soma a
-     quantidade recebida na linha e reavalia o estado da lista.
+  3. O sistema registra o recebimento, adiciona a entrada no estoque e soma a
+     quantidade recebida na linha, sem alterar o estado manual da lista.
 - **Regras e limitações:**
   - A quantidade não pode exceder o faltante da linha (`missing - received`).
   - A linha precisa ter componente vinculado no catálogo.
   - Cada recebimento gera lote e movimentação de estoque com origem
     `purchase-list:ID` e registro em `purchase_receipts`.
-  - A lista muda para `executed` quando todas as linhas atingem o faltante.
+  - O status da lista (`waiting`/`executed`) só muda pela ação manual de
+    status; receber todos os itens não marca a lista como `executed`.
   - A Web retorna à página `/builds` exibindo a mensagem detalhada do domínio.
-- **Resultado esperado:** Estoque incrementado, linha atualizada e lista
-  executada quando completamente recebida.
+- **Resultado esperado:** Estoque incrementado, linha atualizada e estado
+  manual da lista preservado.
 - **Interfaces:** CLI (`bom receive`), TUI (`A` → Chegada de compra em
   Movimentação ou `n` em Montagens para a lista vinculada), Web
   (`/bom/receive`), API (`POST /api/v1/purchases/receive`).
@@ -1040,7 +1067,11 @@ lista de pontos de atenção e lacunas observados.
 - **Regras e limitações:**
   - Calcula, por componente não-DNP, a necessidade `(installed + expected_loss)
     × quantidade` e retorna o maior número inteiro de placas montáveis com o
-    estoque disponível.
+    estoque disponível, considerando também os substitutos aprovados vinculados
+    às linhas da BOM.
+  - A disponibilidade é alocada de forma gulosa (original primeiro, depois
+    substitutos aprovados em ordem de `part_id`), evitando contabilizar o mesmo
+    saldo para requisitos diferentes.
   - BOM sem componentes ou sem estoque resulta em `buildable=0`.
 - **Resultado esperado:** Quantidade montável informada para placa/revisão.
 - **Interfaces:** CLI (`build plan`), TUI (`B` Planejar na tela Montagens;
@@ -1060,8 +1091,10 @@ lista de pontos de atenção e lacunas observados.
      vinculada (`build_order_id`) para as faltas.
 - **Regras e limitações:**
   - A necessidade inclui perda esperada e ignora linhas DNP.
-  - A reserva distribui o estoque entre locais por ordem de `location_id` e
-    reduz `available`, aumentando `reserved`.
+  - A reserva considera o componente original e os substitutos aprovados da
+    linha (original primeiro, depois substitutos em ordem de `part_id`) e
+    distribui o estoque entre locais por ordem de `location_id`, reduzindo
+    `available` e aumentando `reserved`.
   - Lista de compras só é criada quando existe falta real; não é criada apenas
     por iniciar a montagem.
   - A versão Web de preparação exibe a mensagem detalhada do domínio na
@@ -1084,7 +1117,8 @@ lista de pontos de atenção e lacunas observados.
   - Diferencia-se de `prepare`: se faltar estoque, falha com mensagem indicando
     componente, quantidade solicitada e disponível; não cria ordem `planned`
     nem lista de compras.
-  - Cria ordem `reserved` e reservas por componente/local.
+  - Cria ordem `reserved` e reservas por componente/local, podendo reservar
+    substitutos aprovados quando o componente original não cobre a necessidade.
 - **Resultado esperado:** Reserva confirmada e ordem criada.
 - **Interfaces:** CLI (`build reserve`), TUI (`R` Reservar na tela
   Montagens), Web (`/build/reserve`), API (`POST /api/v1/builds/reserve`).
@@ -1099,8 +1133,9 @@ lista de pontos de atenção e lacunas observados.
   2. Opcionalmente informar componente e localização da placa montada para
      dar entrada no estoque ao consumir.
   3. O sistema consome reservas de cada componente (incluindo perda esperada),
-     baixa lotes/saldos, registra movimentações e consumos e atualiza o estado
-     da ordem.
+     usando o componente original e, se necessário, substitutos aprovados, baixa
+     lotes/saldos, registra movimentações e consumos por componente efetivamente
+     consumido e atualiza o estado da ordem.
 - **Regras e limitações:**
   - A quantidade consumida não pode exceder a planejada.
   - Consumos parciais deixam a ordem `in_progress`; ao atingir o planejado, a
@@ -1130,9 +1165,14 @@ lista de pontos de atenção e lacunas observados.
   2. O sistema valida que o componente está na BOM, consome a reserva
      correspondente e registra o consumo como perda com motivo.
 - **Regras e limitações:**
-  - Componente fora da BOM da ordem é rejeitado.
-  - A perda consome reservas existentes; se não houver reserva suficiente,
-    falha.
+  - Componente fora da BOM da ordem (nem como original nem como substituto
+    aprovado com demanda) é rejeitado.
+  - A perda consome reservas existentes do componente; se não houver reserva
+    suficiente, falha.
+  - A perda registrada reduz a demanda remanescente da ordem para fins de
+    conclusão manual: perdas já registradas são consideradas consumo do
+    componente, então uma perda sem reposição de reserva não impede a conclusão
+    manual se a demais reserva cobrir a necessidade restante.
   - Na TUI, a lista de componentes permitidos é obtida da BOM da ordem; o
     motivo é obrigatório.
 - **Resultado esperado:** Perda registrada no histórico de consumos da montagem.
@@ -1162,11 +1202,14 @@ lista de pontos de atenção e lacunas observados.
   - Ao escolher `cancelled`, o sistema delega para o fluxo de cancelamento
     (planejada apenas muda status; reservadas/em andamento liberam reservas;
     concluída é rejeitada).
-  - Ao mudar para `completed`, o sistema exige que as reservas pendentes
-    correspondam à quantidade planejada remanescente e que os saldos/lotes
-    reservados estejam disponíveis; as reservas são consumidas uma única vez e
-    `quantity_consumed` passa a igualar `quantity_planned`. Ordens `planned`
-    precisam passar por `reserved` antes de consumir/concluir.
+  - Ao mudar para `completed`, o sistema calcula a demanda remanescente de
+    cada componente não-DNP (original ou substituto aprovado), descontando as
+    perdas manuais já registradas contra a ordem, e exige que as reservas
+    pendentes cubram exatamente essa demanda, sem reservas extras; os
+    saldos/lotes reservados devem estar disponíveis. As reservas são consumidas
+    uma única vez, os consumos restantes são registrados e `quantity_consumed`
+    passa a igualar `quantity_planned`. Ordens `planned` precisam passar por
+    `reserved` antes de consumir/concluir.
   - Disponível em CLI, TUI, Web e API com as mesmas validações de domínio.
 - **Resultado esperado:** Status da ordem atualizado e reservas/consumo
   ajustados quando `completed`/`cancelled`.
@@ -1318,7 +1361,7 @@ de operações que têm comando CLI.
 | Consultar saldos/histórico/movimentos | ✅ | ✅ | ✅ busca em `/stock` e filtros/paginação em `/movements` | ✅ `stock?search=` e `movements?search=&type=` paginados, `stock/history` |
 | Relatório de estoque | ✅ | ✅ | ✅ | ✅ |
 | Conciliação de estoque | ✅ | ✅ | ✅ | ✅ |
-| Excluir estoque/movimento | ✅ `stock-balance-delete`, `stock-lot-delete`, `stock-movement-delete` | ✅ `D` saldo/`L` lote em Estoque e `D` em Movimentação | ✅ `/stock/balance-delete`, `/stock/lot-delete`, `/stock/movement-delete` | ✅ |
+| Excluir estoque/estornar movimentação | ✅ `stock-balance-delete`, `stock-lot-delete`, `stock-movement-delete` | ✅ `D` saldo/`L` lote em Estoque e `D` em Movimentação | ✅ `/stock/balance-delete`, `/stock/lot-delete`, `/stock/movement-delete` | ✅ |
 | Criar placa/revisão | ✅ | ✅ | ✅ | ✅ |
 | Editar placa/revisão | ✅ `board update` | ✅ via `bom::update_board` | ✅ `/boards/update` | ✅ `/api/v1/boards/update` |
 | Importar BOM CSV/XML | ✅ | ✅ | ✅ | ✅ |
@@ -1410,24 +1453,26 @@ importação/exportação CSV e JSON, busca, listagens e detalhes.
    (CLI/TUI/Web/API) permite apenas `planned` → `reserved`, `reserved` →
    `in_progress`/`completed`, `in_progress` → `completed` e repetição do estado
    atual; `completed`/`cancelled` são terminais. Reservar exige e cria reservas
-   reais; concluir exige que as reservas pendentes cubram a quantidade
-   remanescente e que saldos/lotes reservados estejam disponíveis. Validar se
-   a máquina de estados e a exigência de reservas exatas para conclusão manual
-   são adequadas (por exemplo, após registrar perda sem reposição de reserva).
-4. **Status de lista de compras:** o status pode ser alterado manualmente entre
-   `waiting` e `executed` (CLI/TUI/Web/API) independentemente de recebimentos.
-   Uma lista marcada manualmente como `executed` fica bloqueada para
-   edição/exclusão; uma lista recebida pode voltar a `waiting` pela ação manual,
-   embora novo recebimento recalcule o estado. Validar se a alteração manual
-   deve ser restrita.
+   reais. Para concluir manualmente, as perdas já registradas são descontadas
+   da demanda remanescente, de modo que uma perda sem reposição não bloqueia a
+   conclusão se as reservas restantes cobrirem a necessidade; reservas
+   ausentes, extras ou com saldo indisponível ainda bloqueiam. Decisão
+   implementada; validar em uso se esse tratamento de perdas atende ao fluxo.
+4. **Status de lista de compras:** o status é uma decisão manual entre
+   `waiting` e `executed` (CLI/TUI/Web/API), independente de recebimentos e de
+   edições em linhas. Receber itens não altera o estado; uma lista marcada
+   manualmente como `executed` fica bloqueada para edição/exclusão. Decisão
+   implementada com teste de regressão para recebimento e edição de linha.
 5. **`purchase-show`** mostra apenas linhas com falta; após recebimento total,
-   a lista aparece sem linhas e com `No missing components`. Confirmar se o
-   usuário espera ver também linhas já atendidas para conferência.
-6. **Custo e motivo de estoque na Web:** `/stock/in` coleta custo unitário
-   opcional e `/stock/out` coleta motivo opcional (com `web` como padrão);
-   CLI, TUI e API aceitam os mesmos campos, e custo informado deve ser finito e
-   não negativo. Validar se o motivo deveria ser obrigatório também na Web/API/
-   CLI e se a omissão de custo precisa de política contábil específica.
+   a lista aparece sem linhas e com `No missing components`. Decisão
+   implementada.
+6. **Custo e motivo de estoque:** `/stock/in` e os demais canais coletam custo
+   unitário opcional e `/stock/out` coleta motivo opcional (padrões `web`,
+   `manual`/`api`); CLI, TUI e API aceitam os mesmos campos, e custo
+   informado deve ser finito e não negativo. O motivo de saída não é
+   obrigatório em nenhuma interface; decisão implementada (na TUI, o wizard de
+   saída omite `--reason` quando o campo fica vazio). A omissão de custo segue
+   permitida sem política contábil adicional.
 7. **BOMs com componentes não cadastrados:** a linha é preservada com
    `identifier` textual e `part_id` nulo; `check` a trata como faltante e o
    recebimento em lista de compras exige `part_id`. O fluxo de resolução pode
@@ -1435,38 +1480,44 @@ importação/exportação CSV e JSON, busca, listagens e detalhes.
    `POST /api/v1/boms/lines/link`, que vincula o componente do catálogo e
    propaga o `part_id` para `purchase_lines` órfãs da mesma revisão/
    identificador; o vínculo é permitido mesmo em revisão imutável (diferente
-   de editar/excluir a linha). Validar se essa exceção à imutabilidade é
-   desejada.
-8. **Disponibilidade de substitutos:** `bom check` e a geração de listas de
-   compras somam o estoque dos substitutos aprovados da linha; porém
-   `build plan`/`build reserve`/`build prepare` calculam a quantidade montável
-   apenas pelo componente original, sem considerar os substitutos. Validar se
-   a montagem deve ou não consumir/reservar substitutos aprovados.
+   de editar/excluir a linha). Decisão implementada.
+8. **Disponibilidade de substitutos:** `bom check`, a geração de listas de
+   compras, `build plan`, `build reserve`/`prepare` e `build consume` consideram
+   os substitutos aprovados da linha; a alocação tenta o componente original
+   primeiro e depois os substitutos em ordem de `part_id`, consumindo de fato o
+   estoque reservado de cada componente. Decisão implementada; validar se a
+   ordem de preferência original-antes-de-substituto é a desejada.
 9. **Consultas online:** resultados só são aplicados quando o MPN retornado
    corresponde ao pesquisado (`matches_mpn`); sem correspondência ou credencial,
    o cadastro não é alterado. TUI, Web e API permitem revisar/editar os campos
    antes de aplicar; na CLI, `part-lookup` apenas consulta, `part-enrich --part`
    refaz a consulta para aplicar a proposta correspondente e `part-enrich` com
    campos revisados explícitos aplica esses dados diretamente, sem nova
-   consulta. Validar se a experiência em duas etapas continua adequada para o
-   uso interativo da CLI.
-10. **Exclusões de manutenção restritas:** componente só pode ser excluído se
-    não houver qualquer linha em estoque/BOM/compras/montagens (inclusive
-    saldos zerados ou lotes consumidos ainda registrados); saldo/lote só são
-    excluídos quando zerados e sem reservas; movimentação é estornada
-    transacionalmente (entrada baixa estoque, saída devolve, transferência
-    desfaz) e recebimentos de compras (`source` `purchase-list:*`) são
-    bloqueados. As mesmas regras estão expostas em Web e API; validar se o
-    estorno de movimentações históricas é aceitável para auditoria ou se deve
-    haver trilha própria.
-11. **Backups automáticos de `restore`:** o `restore` (CLI/Web/API) salva
-    `partnest.pre-restore-<nanos>.db` no diretório de dados antes de substituir
-    o banco, mas não há retenção/limpeza automática desses arquivos. Definir
-    política de rotação/limpeza para evitar acúmulo no disco.
+   consulta. Fluxo em duas etapas mantido por enquanto.
+10. **Exclusões de manutenção restritas e estorno com auditoria:**
+    componente só pode ser excluído se não houver qualquer linha em
+    estoque/BOM/compras/montagens (inclusive saldos zerados ou lotes
+    consumidos ainda registrados); saldo/lote só são excluídos quando zerados
+    e sem reservas. O estorno de movimentação preserva o lançamento original e
+    registra uma movimentação compensatória inversa vinculada por
+    `reversal_of` (com `reversed_by` derivado na consulta), mantendo ambos no
+    histórico/API/exportação e com soma líquida zero; cada movimentação só pode
+    ser estornada uma vez e compensações não podem ser estornadas. Recebimentos
+    de compras (`source` `purchase-list:*`) continuam bloqueados para estorno
+    individual. O estorno de saída recria o lote com quantidade e custo, mas
+    sem o `lot_code` original. As mesmas regras estão expostas em
+    CLI/TUI/Web/API. Decisão de auditoria implementada (opção de movimento
+    compensatório).
+11. **Backups:** além do backup automático pré-restauração
+    (`partnest.pre-restore-<nanos>.db`), cada uso do banco cria no máximo um
+    backup diário em `backups/partnest-YYYY-MM-DD.db`, com checkpoint WAL
+    antes da cópia; a Web e a TUI listam esses backups para restauração. Ainda
+    não há política de retenção/limpeza automática para backups diários ou
+    pré-restauração.
 
 ### 9.4 Cobertura de testes existente
 
-A suíte atual possui 160 testes automatizados cobrindo regras de catálogo,
+A suíte atual possui 169 testes automatizados cobrindo regras de catálogo,
 estoque, BOM, compras, montagens, exportação/backup/restauração, TUI e rotas
 Web/API. Entre eles estão testes do registro de ações/atalhos da TUI, menu `a`
 e ajuda, lista vinculada em Montagens, confirmação de exclusão, metadados de
@@ -1475,7 +1526,12 @@ componentes e metadados, exclusão/estorno de estoque, edição/exclusão/víncu
 de linhas de BOM, atualização de placa/revisão com imutabilidade (incluindo a
 edição pela TUI), máquina de estados de montagem com reservas reais,
 conclusão parcial/manual e rejeição de reservas ausentes ou saldo insuficiente,
-backup automático do `restore`, saída de placa montada via `build consume` na
+status manual de compras independente de recebimentos/edições, estorno de
+movimentações com lançamento compensatório preservando o original (incluindo
+transferências, bloqueio de estorno duplicado/compensação, migração de esquema
+e par exibido em TUI/Web/API), backup diário único por dia e listagem/seleção
+de backups na TUI, backup automático do `restore`, saída de placa montada via
+`build consume` na
 CLI, fluxos TUI de manutenção e testes de integração Web/API que sobem o
 servidor local e cobrem OpenAPI, catálogo/estoque (incluindo custo unitário
 opcional e motivo na Web), placas/BOM, compras, montagens, relatório de
@@ -1492,7 +1548,9 @@ em `/movements` e `/api/v1/movements`, além do vínculo de linhas de compra
 exclusão na página Web da lista de compras, de paginação Web/API (metadados,
 limites, página além do fim, preservação de filtros e envelope), do campo
 `symbol` em CLI/TUI/Web/API/CSV/JSON/busca, de `part-enrich` CLI com campos
-revisados explícitos sem rede e da completude do OpenAPI (todas as rotas,
-esquemas, referências, parâmetros e paginação). Para revisão
+revisados explícitos sem rede, da completude do OpenAPI (todas as rotas,
+esquemas, referências, parâmetros e paginação), do uso de substitutos aprovados
+em planejamento/reserva/consumo de montagem e da conclusão manual após perda
+sem reposição de reserva. Para revisão
 funcional, os cenários deste documento podem ser usados como roteiro manual
 complementar, especialmente nos fluxos TUI/Web e nas lacunas listadas acima.

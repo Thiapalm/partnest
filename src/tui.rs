@@ -411,6 +411,7 @@ enum WizardKind {
     ExportStockCsv,
     Backup,
     Restore,
+    RestoreSelect,
     CancelBuild,
     ReconcileStock,
     StockReport,
@@ -660,9 +661,9 @@ impl Wizard {
             }
             Some(WizardKind::IssueStock) => {
                 if pt {
-                    ["Componente", "Quantidade", "Local", "Motivo"][self.step]
+                    ["Componente", "Quantidade", "Local", "Motivo (opcional)"][self.step]
                 } else {
-                    ["Part", "Quantity", "Location", "Reason"][self.step]
+                    ["Part", "Quantity", "Location", "Reason (optional)"][self.step]
                 }
             }
             Some(WizardKind::MoveStock) => {
@@ -998,6 +999,7 @@ impl Wizard {
                 | WizardKind::BoardAddMenu
                 | WizardKind::DeleteBoard
                 | WizardKind::ConfirmAction
+                | WizardKind::RestoreSelect
                 | WizardKind::UpdateBuildStatus,
             )
             | None => "",
@@ -1065,6 +1067,7 @@ impl Wizard {
                 | WizardKind::BoardAddMenu
                 | WizardKind::DeleteBoard
                 | WizardKind::ConfirmAction
+                | WizardKind::RestoreSelect
                 | WizardKind::UpdateBuildStatus,
             )
             | None => 0,
@@ -1159,12 +1162,14 @@ impl App {
             )));
         }
         let connection = open_database(&path)?;
+        crate::transfer::ensure_daily_backup(&self.data_dir)?;
         self.parts = catalog::list_parts(&connection)?;
         self.stock = inventory::stock(&connection, None)?;
         self.boards = bom::list_boards(&connection)?;
         let build_report = build::report(&connection)?;
         self.build_orders = build_report;
-        self.purchase_lists = inventory::movement_feed(&connection)?;
+        let portuguese = matches!(self.language, Language::PortugueseBrazil);
+        self.purchase_lists = inventory::movement_feed(&connection, portuguese)?;
         self.selected_row = self
             .selected_row
             .min(self.current_row_count().saturating_sub(1));
@@ -1702,7 +1707,7 @@ impl App {
             ActionId::MovementShowById => self.start_wizard(WizardKind::PurchaseShow),
             ActionId::ExportJson => self.start_wizard(WizardKind::Export),
             ActionId::Backup => self.start_wizard(WizardKind::Backup),
-            ActionId::Restore => self.start_wizard(WizardKind::Restore),
+            ActionId::Restore => self.start_restore(),
         }
     }
 
@@ -1781,6 +1786,84 @@ impl App {
             wizard.values = vec![String::new(); build_field_count(kind)];
         }
         self.wizard = Some(wizard);
+    }
+
+    fn start_restore(&mut self) {
+        let backups = crate::transfer::daily_backups(&self.data_dir);
+        if backups.is_empty() {
+            self.start_wizard(WizardKind::Restore);
+            return;
+        }
+        let pt = matches!(self.language, Language::PortugueseBrazil);
+        let mut wizard = Wizard::menu();
+        wizard.start(WizardKind::RestoreSelect);
+        for backup in backups {
+            let label = backup
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map_or_else(|| backup.display().to_string(), str::to_owned);
+            wizard.options.push(label);
+            wizard
+                .option_values
+                .push(backup.to_string_lossy().into_owned());
+        }
+        wizard.options.push(
+            if pt {
+                "Informar outro caminho..."
+            } else {
+                "Enter another path..."
+            }
+            .to_owned(),
+        );
+        wizard.option_values.push(String::new());
+        self.wizard = Some(wizard);
+    }
+
+    fn handle_restore_select_key(&mut self, key: KeyEvent) -> bool {
+        let Some(wizard) = &mut self.wizard else {
+            return false;
+        };
+        match key.code {
+            KeyCode::Up => {
+                wizard.selected_option = wizard.selected_option.saturating_sub(1);
+            }
+            KeyCode::Down => {
+                wizard.selected_option =
+                    (wizard.selected_option + 1).min(wizard.options.len().saturating_sub(1));
+            }
+            KeyCode::Enter => {
+                let selected = wizard
+                    .option_values
+                    .get(wizard.selected_option)
+                    .cloned()
+                    .unwrap_or_default();
+                let label = wizard
+                    .options
+                    .get(wizard.selected_option)
+                    .cloned()
+                    .unwrap_or_default();
+                self.wizard = None;
+                if selected.is_empty() {
+                    self.start_wizard(WizardKind::Restore);
+                } else {
+                    let description = if matches!(self.language, Language::PortugueseBrazil) {
+                        format!("Restaurar o backup {label}? O banco atual será substituído.")
+                    } else {
+                        format!("Restore backup {label}? The current database will be replaced.")
+                    };
+                    self.request_confirmation(
+                        PendingAction::Tokens(vec![
+                            "restore".to_owned(),
+                            "--input".to_owned(),
+                            selected,
+                        ]),
+                        description,
+                    );
+                }
+            }
+            _ => {}
+        }
+        false
     }
 
     fn start_board_add_menu(&mut self) {
@@ -2816,7 +2899,7 @@ impl App {
     }
 
     fn edit_selected_movement_status(&mut self) {
-        let Some((event_id, event_type, status, _)) =
+        let Some((event_id, event_type, status, ..)) =
             selected_movement(&self.purchase_lists, self.selected_row, &self.filter)
         else {
             return;
@@ -2845,7 +2928,7 @@ impl App {
     }
 
     fn delete_selected_movement(&mut self) {
-        let Some((event_id, event_type, _, purchase_list_id)) =
+        let Some((event_id, event_type, _, purchase_list_id, relation)) =
             selected_movement(&self.purchase_lists, self.selected_row, &self.filter)
         else {
             return;
@@ -2868,20 +2951,30 @@ impl App {
         let Some(movement_id) = event_id.strip_prefix("movement:") else {
             return;
         };
+        if relation != "-" {
+            if matches!(self.language, Language::PortugueseBrazil) {
+                "Esta movimentação já faz parte de um estorno.".clone_into(&mut self.status);
+            } else {
+                "This movement is already part of a reversal pair.".clone_into(&mut self.status);
+            }
+            return;
+        }
         if event_type == "receipt" && purchase_list_id != "-" {
             if matches!(self.language, Language::PortugueseBrazil) {
-                "Recebimentos vinculados a uma lista de compras não podem ser excluídos individualmente."
+                "Recebimentos vinculados a uma lista de compras não podem ser estornados individualmente."
                     .clone_into(&mut self.status);
             } else {
-                "Receipts linked to a purchase list cannot be deleted individually."
+                "Receipts linked to a purchase list cannot be reversed individually."
                     .clone_into(&mut self.status);
             }
             return;
         }
         let description = if matches!(self.language, Language::PortugueseBrazil) {
-            format!("Reverter e excluir a movimentação de estoque {movement_id}?")
+            format!(
+                "Estornar a movimentação de estoque {movement_id} com lançamento compensatório?"
+            )
         } else {
-            format!("Reverse and delete stock movement {movement_id}?")
+            format!("Reverse stock movement {movement_id} with a compensating entry?")
         };
         self.request_confirmation(
             PendingAction::Tokens(vec![
@@ -3206,6 +3299,13 @@ impl App {
             .is_some_and(|wizard| wizard.kind.is_none())
         {
             return self.handle_action_menu_key(key);
+        }
+        if self
+            .wizard
+            .as_ref()
+            .is_some_and(|wizard| matches!(wizard.kind, Some(WizardKind::RestoreSelect)))
+        {
+            return self.handle_restore_select_key(key);
         }
         if self
             .wizard
@@ -5201,6 +5301,7 @@ fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
                     if pt { "Destino" } else { "Destination" },
                     if pt { "Estado" } else { "Status" },
                     if pt { "Data" } else { "Date" },
+                    if pt { "Relação" } else { "Link" },
                 ],
                 &app.filter,
                 app.column_offset,
@@ -6035,16 +6136,28 @@ fn selected_movement(
     raw: &str,
     row_index: usize,
     filter: &str,
-) -> Option<(String, String, String, String)> {
+) -> Option<(String, String, String, String, String)> {
     let columns = selected_line(raw, row_index, filter)?
         .split('\t')
         .map(str::to_owned)
         .collect::<Vec<_>>();
+    let (relation, purchase_list) = if columns.len() >= 10 {
+        (
+            columns.get(8).cloned().unwrap_or_else(|| "-".to_owned()),
+            columns.get(9).cloned().unwrap_or_else(|| "-".to_owned()),
+        )
+    } else {
+        (
+            "-".to_owned(),
+            columns.get(8).cloned().unwrap_or_else(|| "-".to_owned()),
+        )
+    };
     Some((
         columns.first()?.clone(),
         columns.get(1)?.clone(),
         columns.get(6)?.clone(),
-        columns.get(8).cloned().unwrap_or_else(|| "-".to_owned()),
+        purchase_list,
+        relation,
     ))
 }
 
@@ -6442,6 +6555,36 @@ fn wizard_display(wizard: &Wizard, language: Language, screen: Screen) -> String
                 "↑↓ selecionar  Enter executar  Esc fechar"
             } else {
                 "↑↓ select  Enter run  Esc close"
+            }
+        );
+    }
+    if matches!(wizard.kind, Some(WizardKind::RestoreSelect)) {
+        let rows = wizard
+            .options
+            .iter()
+            .enumerate()
+            .map(|(index, option)| {
+                let marker = if index == wizard.selected_option {
+                    ">"
+                } else {
+                    " "
+                };
+                format!("{marker} {option}")
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        return format!(
+            "{}\n\n{}\n\n{}",
+            if pt {
+                "Restaurar backup diário"
+            } else {
+                "Restore daily backup"
+            },
+            rows,
+            if pt {
+                "↑↓ selecionar  Enter confirmar  Esc cancelar"
+            } else {
+                "↑↓ select  Enter confirm  Esc cancel"
             }
         );
     }
@@ -7392,9 +7535,9 @@ fn stock_field_labels(kind: WizardKind, language: Language) -> Vec<&'static str>
         }
         WizardKind::IssueStock => {
             if pt {
-                vec!["Componente", "Quantidade", "Local", "Motivo"]
+                vec!["Componente", "Quantidade", "Local", "Motivo (opcional)"]
             } else {
-                vec!["Part", "Quantity", "Location", "Reason"]
+                vec!["Part", "Quantity", "Location", "Reason (optional)"]
             }
         }
         WizardKind::MoveStock => {
@@ -8041,7 +8184,7 @@ fn wizard_title(kind: WizardKind, language: Language) -> &'static str {
                 "Create backup"
             }
         }
-        WizardKind::Restore => {
+        WizardKind::Restore | WizardKind::RestoreSelect => {
             if pt {
                 "Restaurar backup"
             } else {
@@ -8129,17 +8272,21 @@ fn wizard_tokens(kind: WizardKind, values: &[String]) -> Vec<String> {
             "--file".to_owned(),
             values[0].clone(),
         ],
-        WizardKind::IssueStock => vec![
-            "stock-out".to_owned(),
-            "--part".to_owned(),
-            values[0].clone(),
-            "--quantity".to_owned(),
-            values[1].clone(),
-            "--location".to_owned(),
-            values[2].clone(),
-            "--reason".to_owned(),
-            values[3].clone(),
-        ],
+        WizardKind::IssueStock => {
+            let mut tokens = vec![
+                "stock-out".to_owned(),
+                "--part".to_owned(),
+                values[0].clone(),
+                "--quantity".to_owned(),
+                values[1].clone(),
+                "--location".to_owned(),
+                values[2].clone(),
+            ];
+            if values.len() > 3 && !values[3].trim().is_empty() {
+                tokens.extend(["--reason".to_owned(), values[3].clone()]);
+            }
+            tokens
+        }
         WizardKind::BomReport => vec![
             "bom".to_owned(),
             "report".to_owned(),
@@ -8267,9 +8414,12 @@ fn wizard_tokens(kind: WizardKind, values: &[String]) -> Vec<String> {
             }
             tokens
         }
-        WizardKind::UpdateBuildStatus | WizardKind::EditBoard | WizardKind::BoardAddMenu => {
-            Vec::new()
-        }
+        WizardKind::UpdateBuildStatus
+        | WizardKind::EditBoard
+        | WizardKind::BoardAddMenu
+        | WizardKind::RestoreSelect
+        | WizardKind::DeleteBoard
+        | WizardKind::ConfirmAction => Vec::new(),
         WizardKind::ImportBom => vec![
             "bom".to_owned(),
             "import".to_owned(),
@@ -8630,7 +8780,6 @@ fn wizard_tokens(kind: WizardKind, values: &[String]) -> Vec<String> {
             "--part".to_owned(),
             values[1].clone(),
         ],
-        WizardKind::DeleteBoard | WizardKind::ConfirmAction => Vec::new(),
     }
 }
 
@@ -8711,6 +8860,99 @@ mod tests {
             "movement=receipt\nquantity=2\nsource=-\ndestination=Drawer\nreason=manual\ncreated_at=2026",
         );
         assert!(text.lines.len() >= 6);
+    }
+
+    #[test]
+    fn stock_issue_wizard_omits_empty_optional_reason() {
+        assert_eq!(
+            super::wizard_tokens(
+                super::WizardKind::IssueStock,
+                &[
+                    "PART-1".to_owned(),
+                    "2".to_owned(),
+                    "Drawer".to_owned(),
+                    String::new(),
+                ],
+            ),
+            vec![
+                "stock-out",
+                "--part",
+                "PART-1",
+                "--quantity",
+                "2",
+                "--location",
+                "Drawer"
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            super::wizard_tokens(
+                super::WizardKind::IssueStock,
+                &[
+                    "PART-1".to_owned(),
+                    "2".to_owned(),
+                    "Drawer".to_owned(),
+                    "assembly".to_owned(),
+                ],
+            ),
+            vec![
+                "stock-out",
+                "--part",
+                "PART-1",
+                "--quantity",
+                "2",
+                "--location",
+                "Drawer",
+                "--reason",
+                "assembly",
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn restore_action_lists_daily_backups_and_confirms_selection() {
+        let data_dir =
+            std::env::temp_dir().join(format!("partnest-tui-restore-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data_dir);
+        let backups = data_dir.join("backups");
+        std::fs::create_dir_all(&backups).expect("backup directory should exist");
+        let older = backups.join("partnest-2026-01-01.db");
+        let newer = backups.join("partnest-2026-01-02.db");
+        std::fs::write(&older, b"older").expect("older backup should be written");
+        std::fs::write(&newer, b"newer").expect("newer backup should be written");
+        let mut app = App::new(data_dir.clone(), Language::English);
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+
+        app.handle_action(super::ActionId::Restore);
+        let wizard = app.wizard.as_ref().expect("restore selection should open");
+        assert_eq!(wizard.kind, Some(WizardKind::RestoreSelect));
+        assert_eq!(
+            wizard.options,
+            vec![
+                "partnest-2026-01-02.db".to_owned(),
+                "partnest-2026-01-01.db".to_owned(),
+                "Enter another path...".to_owned(),
+            ]
+        );
+        app.handle_key(key(KeyCode::Enter));
+        let confirmation = app.wizard.as_ref().expect("confirmation should open");
+        assert_eq!(confirmation.kind, Some(WizardKind::ConfirmAction));
+        assert!(confirmation.input.contains("partnest-2026-01-02.db"));
+        assert!(matches!(
+            app.pending_action,
+            Some(super::PendingAction::Tokens(ref tokens))
+                if tokens == &vec![
+                    "restore".to_owned(),
+                    "--input".to_owned(),
+                    newer.to_string_lossy().into_owned(),
+                ]
+        ));
+        std::fs::remove_dir_all(data_dir).expect("temporary data should be removed");
     }
 
     #[test]
@@ -10592,11 +10834,13 @@ bom_line=42\tR1\tLM7805\tCMP-0001\t-\tRegulator\t1\tfalse\t0",
         app.handle_key(key(KeyCode::Down));
         app.handle_key(key(KeyCode::Enter));
         assert!(
-            app.status.contains("Deleted stock movement"),
+            app.status.contains("Reversed stock movement"),
             "{}",
             app.status
         );
-        assert!(!app.purchase_lists.contains("\tPART-2\t"));
+        assert!(app.purchase_lists.contains("\tPART-2\t"));
+        assert!(app.purchase_lists.contains("Reversal of #3"));
+        assert!(app.purchase_lists.contains("Reversed by #4"));
         std::fs::remove_dir_all(data_dir).expect("temporary data should be removed");
     }
 

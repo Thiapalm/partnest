@@ -1526,20 +1526,6 @@ pub(crate) fn update_purchase_line(
             "purchase line was not updated".to_owned(),
         ));
     }
-    transaction
-        .execute(
-            "UPDATE purchase_lists SET status = CASE
-                WHEN NOT EXISTS (
-                    SELECT 1 FROM purchase_lines
-                    WHERE purchase_list_id = ?1
-                      AND received_quantity < missing_quantity
-                ) THEN 'executed'
-                ELSE 'waiting'
-              END
-             WHERE id = ?1",
-            params![list_id],
-        )
-        .map_err(operation_error)?;
     transaction.commit().map_err(operation_error)?;
     Ok(format!("Updated purchase line {line_id} in list {list_id}"))
 }
@@ -1685,21 +1671,6 @@ pub(crate) fn receive_purchase(
              SET received_quantity = received_quantity + ?1
              WHERE id = ?2",
             params![input.quantity, line.0],
-        )
-        .map_err(operation_error)?;
-    transaction
-        .execute(
-            "UPDATE purchase_lists
-             SET status = CASE
-                 WHEN NOT EXISTS (
-                     SELECT 1 FROM purchase_lines
-                     WHERE purchase_list_id = ?1
-                       AND received_quantity < missing_quantity
-                 ) THEN 'executed'
-                 ELSE 'waiting'
-             END
-             WHERE id = ?1",
-            params![input.purchase_list_id],
         )
         .map_err(operation_error)?;
     transaction.commit().map_err(operation_error)?;
@@ -1967,7 +1938,7 @@ mod tests {
         apply_purchase_receiving_migration, check_bom, create_board, create_purchase_list,
         delete_board, delete_bom_line, import_bom, import_bom_xml, link_bom_line_part,
         link_purchase_line_part, receive_purchase, report, show_purchase_list, update_board,
-        update_bom_line, update_purchase_line,
+        update_bom_line, update_purchase_line, update_purchase_status,
     };
     use crate::{
         build::apply_migration as apply_build_migration,
@@ -2617,6 +2588,75 @@ mod tests {
             )
             .expect("updated quantity should exist");
         assert!((required - 4.0).abs() < f64::EPSILON);
+        fs::remove_file(path).expect("fixture should be removed");
+    }
+
+    #[test]
+    fn receiving_and_editing_purchase_lines_does_not_change_manual_status() {
+        let connection = connection();
+        create_board(
+            &connection,
+            &BoardInput {
+                name: "manual-status".to_owned(),
+                description: None,
+            },
+        )
+        .expect("board should be created");
+        let path = fixture();
+        import_bom(
+            &connection,
+            &BomImportInput {
+                board: "manual-status".to_owned(),
+                revision: "A".to_owned(),
+                file: path.clone(),
+            },
+        )
+        .expect("BOM should import");
+        create_purchase_list(&connection, "manual-status", "A")
+            .expect("purchase list should be created");
+        receive_purchase(
+            &connection,
+            &PurchaseReceiptInput {
+                purchase_list_id: 1,
+                part_identifier: "LM7805".to_owned(),
+                quantity: 3.0,
+                location: "Drawer".to_owned(),
+                lot: None,
+                unit_cost: None,
+            },
+        )
+        .expect("purchase should be fully received");
+        let status: String = connection
+            .query_row(
+                "SELECT status FROM purchase_lists WHERE id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .expect("status should exist");
+        assert_eq!(status, "waiting");
+        let line_id: i64 = connection
+            .query_row("SELECT id FROM purchase_lines LIMIT 1", [], |row| {
+                row.get(0)
+            })
+            .expect("line should exist");
+        update_purchase_line(&connection, 1, line_id, 4.0).expect("line should update");
+        let status: String = connection
+            .query_row(
+                "SELECT status FROM purchase_lists WHERE id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .expect("status should exist");
+        assert_eq!(status, "waiting");
+        update_purchase_status(&connection, 1, "executed").expect("manual status should update");
+        let status: String = connection
+            .query_row(
+                "SELECT status FROM purchase_lists WHERE id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .expect("status should exist");
+        assert_eq!(status, "executed");
         fs::remove_file(path).expect("fixture should be removed");
     }
 

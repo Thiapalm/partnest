@@ -62,6 +62,36 @@ pub(crate) fn apply_cost_migration(connection: &Connection) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn apply_reversal_migration(connection: &Connection) -> Result<()> {
+    let has_reversal_of = connection
+        .query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM pragma_table_info('stock_movements')
+                WHERE name = 'reversal_of'
+            )",
+            [],
+            |row| row.get::<_, bool>(0),
+        )
+        .map_err(operation_error)?;
+    if !has_reversal_of {
+        connection
+            .execute(
+                "ALTER TABLE stock_movements
+                 ADD COLUMN reversal_of INTEGER REFERENCES stock_movements(id)",
+                [],
+            )
+            .map_err(operation_error)?;
+    }
+    connection
+        .execute_batch(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_stock_movements_reversal_of
+             ON stock_movements(reversal_of)
+             WHERE reversal_of IS NOT NULL;",
+        )
+        .map_err(operation_error)?;
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct StockOutInput {
     pub(crate) part_identifier: String,
@@ -89,6 +119,8 @@ pub(crate) struct MovementRecord {
     pub(crate) status: String,
     pub(crate) created_at: String,
     pub(crate) purchase_list_id: Option<i64>,
+    pub(crate) reversal_of: Option<i64>,
+    pub(crate) reversed_by: Option<i64>,
 }
 
 pub(crate) fn apply_migration(connection: &Connection) -> Result<()> {
@@ -133,6 +165,7 @@ pub(crate) fn apply_migration(connection: &Connection) -> Result<()> {
                 reason TEXT,
                 source TEXT,
                 unit_cost REAL CHECK (unit_cost IS NULL OR unit_cost >= 0),
+                reversal_of INTEGER REFERENCES stock_movements(id),
                 created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
             );
 
@@ -140,6 +173,9 @@ pub(crate) fn apply_migration(connection: &Connection) -> Result<()> {
                 ON stock_lots(part_id, location_id, received_at);
             CREATE INDEX IF NOT EXISTS idx_stock_movements_part_created
                 ON stock_movements(part_id, created_at);
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_stock_movements_reversal_of
+                ON stock_movements(reversal_of)
+                WHERE reversal_of IS NOT NULL;
             ",
         )
         .map_err(operation_error)
@@ -610,14 +646,14 @@ pub(crate) fn delete_stock_lot(connection: &Connection, lot_id: i64) -> Result<S
 }
 
 #[allow(clippy::too_many_lines)]
-pub(crate) fn delete_stock_movement(connection: &Connection, movement_id: i64) -> Result<String> {
+pub(crate) fn reverse_stock_movement(connection: &Connection, movement_id: i64) -> Result<String> {
     let transaction = connection
         .unchecked_transaction()
         .map_err(operation_error)?;
     let movement = transaction
         .query_row(
             "SELECT part_id, source_location_id, destination_location_id, quantity,
-                    movement_type, source, unit_cost
+                    movement_type, source, unit_cost, reason, reversal_of
              FROM stock_movements
              WHERE id = ?1",
             params![movement_id],
@@ -630,70 +666,120 @@ pub(crate) fn delete_stock_movement(connection: &Connection, movement_id: i64) -
                     row.get::<_, String>(4)?,
                     row.get::<_, Option<String>>(5)?,
                     row.get::<_, Option<f64>>(6)?,
+                    row.get::<_, Option<String>>(7)?,
+                    row.get::<_, Option<i64>>(8)?,
                 ))
             },
         )
         .optional()
         .map_err(operation_error)?
         .ok_or_else(|| AppError::Operation(format!("stock movement not found: {movement_id}")))?;
-    let (part_id, source_id, destination_id, quantity, movement_type, source, unit_cost) = movement;
+    let (
+        part_id,
+        source_id,
+        destination_id,
+        quantity,
+        movement_type,
+        source,
+        unit_cost,
+        reason,
+        reversal_of,
+    ) = movement;
+    if reversal_of.is_some() {
+        return Err(AppError::Operation(format!(
+            "stock movement {movement_id} is a compensating entry and cannot be reversed"
+        )));
+    }
+    if let Some(existing) = transaction
+        .query_row(
+            "SELECT id FROM stock_movements WHERE reversal_of = ?1",
+            params![movement_id],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()
+        .map_err(operation_error)?
+    {
+        return Err(AppError::Operation(format!(
+            "stock movement {movement_id} was already reversed by movement {existing}"
+        )));
+    }
     if source
         .as_deref()
         .is_some_and(|value| value.starts_with("purchase-list:"))
     {
         return Err(AppError::Operation(
-            "stock movements created by purchase receipts cannot be deleted; reverse the stock issue instead"
+            "stock movements created by purchase receipts cannot be reversed individually; reverse the stock issue instead"
                 .to_owned(),
         ));
     }
-    match movement_type.as_str() {
-        "receipt" => {
-            let location_id = destination_id.ok_or_else(|| {
-                AppError::Operation("receipt movement has no destination location".to_owned())
-            })?;
-            ensure_available(&transaction, part_id, location_id, quantity)?;
-            consume_lots(&transaction, part_id, location_id, quantity)?;
-            upsert_balance(&transaction, part_id, location_id, -quantity)?;
-        }
-        "issue" => {
-            let location_id = source_id.ok_or_else(|| {
-                AppError::Operation("issue movement has no source location".to_owned())
-            })?;
-            upsert_balance(&transaction, part_id, location_id, quantity)?;
-            transaction
-                .execute(
-                    "INSERT INTO stock_lots
-                        (part_id, location_id, lot_code, quantity_on_hand, unit_cost)
-                     VALUES (?1, ?2, NULL, ?3, ?4)",
-                    params![part_id, location_id, quantity, unit_cost],
-                )
-                .map_err(operation_error)?;
-        }
-        "transfer" => {
-            let (from_id, to_id) = source_id.zip(destination_id).ok_or_else(|| {
-                AppError::Operation(
-                    "transfer movement must have source and destination locations".to_owned(),
-                )
-            })?;
-            ensure_available(&transaction, part_id, to_id, quantity)?;
-            transfer_lots(&transaction, part_id, to_id, from_id, quantity)?;
-            upsert_balance(&transaction, part_id, to_id, -quantity)?;
-            upsert_balance(&transaction, part_id, from_id, quantity)?;
-        }
-        other => {
-            return Err(AppError::Operation(format!(
-                "unsupported stock movement type: {other}"
-            )));
-        }
-    }
+    let (compensation_type, compensation_source, compensation_destination) =
+        match movement_type.as_str() {
+            "receipt" => {
+                let location_id = destination_id.ok_or_else(|| {
+                    AppError::Operation("receipt movement has no destination location".to_owned())
+                })?;
+                ensure_available(&transaction, part_id, location_id, quantity)?;
+                consume_lots(&transaction, part_id, location_id, quantity)?;
+                upsert_balance(&transaction, part_id, location_id, -quantity)?;
+                ("issue", Some(location_id), None)
+            }
+            "issue" => {
+                let location_id = source_id.ok_or_else(|| {
+                    AppError::Operation("issue movement has no source location".to_owned())
+                })?;
+                upsert_balance(&transaction, part_id, location_id, quantity)?;
+                transaction
+                    .execute(
+                        "INSERT INTO stock_lots
+                            (part_id, location_id, lot_code, quantity_on_hand, unit_cost)
+                         VALUES (?1, ?2, NULL, ?3, ?4)",
+                        params![part_id, location_id, quantity, unit_cost],
+                    )
+                    .map_err(operation_error)?;
+                ("receipt", None, Some(location_id))
+            }
+            "transfer" => {
+                let (from_id, to_id) = source_id.zip(destination_id).ok_or_else(|| {
+                    AppError::Operation(
+                        "transfer movement must have source and destination locations".to_owned(),
+                    )
+                })?;
+                ensure_available(&transaction, part_id, to_id, quantity)?;
+                transfer_lots(&transaction, part_id, to_id, from_id, quantity)?;
+                upsert_balance(&transaction, part_id, to_id, -quantity)?;
+                upsert_balance(&transaction, part_id, from_id, quantity)?;
+                ("transfer", Some(to_id), Some(from_id))
+            }
+            other => {
+                return Err(AppError::Operation(format!(
+                    "unsupported stock movement type: {other}"
+                )));
+            }
+        };
     transaction
         .execute(
-            "DELETE FROM stock_movements WHERE id = ?1",
-            params![movement_id],
+            "INSERT INTO stock_movements
+                (part_id, source_location_id, destination_location_id, quantity,
+                 movement_type, reason, source, unit_cost, reversal_of)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                part_id,
+                compensation_source,
+                compensation_destination,
+                quantity,
+                compensation_type,
+                reason,
+                format!("reversal:{movement_id}"),
+                unit_cost,
+                movement_id
+            ],
         )
         .map_err(operation_error)?;
+    let compensation_id = transaction.last_insert_rowid();
     transaction.commit().map_err(operation_error)?;
-    Ok(format!("Deleted stock movement {movement_id}"))
+    Ok(format!(
+        "Reversed stock movement {movement_id} with compensating movement {compensation_id}"
+    ))
 }
 
 pub(crate) fn stock(connection: &Connection, search: Option<&str>) -> Result<String> {
@@ -813,7 +899,9 @@ pub(crate) fn history(connection: &Connection, part_identifier: &str) -> Result<
         .prepare(
             "SELECT sm.movement_type, sm.quantity,
                     COALESCE(source.name, '-'), COALESCE(destination.name, '-'),
-                    COALESCE(sm.reason, ''), sm.created_at
+                    COALESCE(sm.reason, ''), sm.created_at, sm.reversal_of,
+                    (SELECT reversed.id FROM stock_movements reversed
+                     WHERE reversed.reversal_of = sm.id)
              FROM stock_movements sm
              LEFT JOIN locations source ON source.id = sm.source_location_id
              LEFT JOIN locations destination ON destination.id = sm.destination_location_id
@@ -824,12 +912,16 @@ pub(crate) fn history(connection: &Connection, part_identifier: &str) -> Result<
     let rows = statement
         .query_map(params![part_id], |row| {
             Ok(format!(
-                "movement={}\nquantity={:.0}\nsource={}\ndestination={}\nreason={}\ncreated_at={}",
+                "movement={}\nquantity={:.0}\nsource={}\ndestination={}\nreason={}\nreversal_of={}\nreversed_by={}\ncreated_at={}",
                 row.get::<_, String>(0)?,
                 row.get::<_, f64>(1)?,
                 row.get::<_, String>(2)?,
                 row.get::<_, String>(3)?,
                 row.get::<_, String>(4)?,
+                row.get::<_, Option<i64>>(6)?
+                    .map_or_else(|| "-".to_owned(), |id| id.to_string()),
+                row.get::<_, Option<i64>>(7)?
+                    .map_or_else(|| "-".to_owned(), |id| id.to_string()),
                 row.get::<_, String>(5)?
             ))
         })
@@ -864,7 +956,7 @@ fn movement_records_query(
         .map(str::to_ascii_lowercase);
     let base_sql = format!(
         "SELECT event_id, event_type, component, quantity, source, destination,
-                status, created_at, purchase_list_id
+                status, created_at, purchase_list_id, reversal_of, reversed_by
          FROM (
              SELECT 'movement:' || sm.id AS event_id,
                     CASE
@@ -881,7 +973,10 @@ fn movement_records_query(
                         WHEN sm.source LIKE 'purchase-list:%'
                         THEN CAST(substr(sm.source, 15) AS INTEGER)
                         ELSE NULL
-                    END AS purchase_list_id
+                    END AS purchase_list_id,
+                    sm.reversal_of AS reversal_of,
+                    (SELECT reversed.id FROM stock_movements reversed
+                     WHERE reversed.reversal_of = sm.id) AS reversed_by
              FROM stock_movements sm
              JOIN parts p ON p.id = sm.part_id
              JOIN manufacturers m ON m.id = p.manufacturer_id
@@ -906,7 +1001,9 @@ fn movement_records_query(
                         ELSE 'waiting'
                     END AS status,
                     pl.created_at,
-                    pl.id AS purchase_list_id
+                    pl.id AS purchase_list_id,
+                    NULL AS reversal_of,
+                    NULL AS reversed_by
              FROM purchase_lists pl
              JOIN board_revisions br ON br.id = pl.revision_id
              JOIN boards b ON b.id = br.board_id
@@ -949,6 +1046,8 @@ fn movement_records_query(
                     status: row.get(6)?,
                     created_at: row.get(7)?,
                     purchase_list_id: row.get(8)?,
+                    reversal_of: row.get(9)?,
+                    reversed_by: row.get(10)?,
                 })
             },
         )
@@ -980,7 +1079,7 @@ pub(crate) fn movement_records_page(
     movement_records_query(connection, search, event_type, Some((limit, offset)))
 }
 
-pub(crate) fn movement_feed(connection: &Connection) -> Result<String> {
+pub(crate) fn movement_feed(connection: &Connection, portuguese: bool) -> Result<String> {
     let records = movement_records(connection, None, None)?;
     if records.is_empty() {
         return Ok("No movements found".to_owned());
@@ -991,8 +1090,29 @@ pub(crate) fn movement_feed(connection: &Connection) -> Result<String> {
             let purchase_list = record
                 .purchase_list_id
                 .map_or_else(|| "-".to_owned(), |id| id.to_string());
+            let relation = if let Some(original_id) = record.reversal_of {
+                format!(
+                    "{} #{original_id}",
+                    if portuguese {
+                        "Estorno de"
+                    } else {
+                        "Reversal of"
+                    }
+                )
+            } else if let Some(compensation_id) = record.reversed_by {
+                format!(
+                    "{} #{compensation_id}",
+                    if portuguese {
+                        "Estornado por"
+                    } else {
+                        "Reversed by"
+                    }
+                )
+            } else {
+                "-".to_owned()
+            };
             format!(
-                "{}\t{}\t{}\t{:.0}\t{}\t{}\t{}\t{}\t{}",
+                "{}\t{}\t{}\t{:.0}\t{}\t{}\t{}\t{}\t{}\t{}",
                 record.event_id,
                 record.event_type,
                 record.component,
@@ -1001,6 +1121,7 @@ pub(crate) fn movement_feed(connection: &Connection) -> Result<String> {
                 record.destination,
                 record.status,
                 record.created_at,
+                relation,
                 purchase_list
             )
         })
@@ -1282,8 +1403,8 @@ mod tests {
 
     use super::{
         StockImportInput, StockInInput, StockMoveInput, StockOutInput, apply_migration,
-        delete_stock_balance, delete_stock_lot, delete_stock_movement, history, import_stock,
-        reconcile, report, stock, stock_in, stock_move, stock_out,
+        apply_reversal_migration, delete_stock_balance, delete_stock_lot, history, import_stock,
+        reconcile, report, reverse_stock_movement, stock, stock_in, stock_move, stock_out,
     };
     use crate::catalog::{
         PartInput, add_part, apply_migration as apply_catalog_migration, delete_part,
@@ -1613,7 +1734,7 @@ mod tests {
     }
 
     #[test]
-    fn reverses_and_deletes_stock_movements() {
+    fn reverses_movements_with_compensating_entries() {
         let connection = connection();
         stock_in(
             &connection,
@@ -1638,16 +1759,149 @@ mod tests {
         )
         .expect("stock should be issued");
 
-        delete_stock_movement(&connection, 2).expect("issue movement should be reversed");
+        let message =
+            reverse_stock_movement(&connection, 2).expect("issue movement should be reversed");
+        assert!(message.contains("Reversed stock movement 2"));
+        assert!(message.contains("compensating movement 3"));
         let result = stock(&connection, Some("PART-0001")).expect("stock should be listed");
         assert!(result.contains("Drawer A1\t5\t0\t5"), "{result}");
+        let original: (String, Option<i64>) = connection
+            .query_row(
+                "SELECT movement_type, reversal_of FROM stock_movements WHERE id = 2",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("original movement should remain");
+        assert_eq!(original, ("issue".to_owned(), None));
+        let compensation: (String, Option<i64>, Option<String>) = connection
+            .query_row(
+                "SELECT movement_type, reversal_of, reason FROM stock_movements WHERE id = 3",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .expect("compensating movement should exist");
+        assert_eq!(
+            compensation,
+            ("receipt".to_owned(), Some(2), Some("assembly".to_owned()))
+        );
+        let error = reverse_stock_movement(&connection, 2)
+            .expect_err("already reversed movement should be rejected");
+        assert!(error.to_string().contains("already reversed by movement 3"));
+        let error = reverse_stock_movement(&connection, 3)
+            .expect_err("compensating movement should be rejected");
+        assert!(error.to_string().contains("compensating entry"));
 
         let error = delete_part(&connection, "PART-0001")
             .expect_err("part with stock history should not delete");
         assert!(error.to_string().contains("stock"), "{error}");
 
-        delete_stock_movement(&connection, 1).expect("receipt movement should be reversed");
+        reverse_stock_movement(&connection, 1).expect("receipt movement should be reversed");
         let result = stock(&connection, Some("PART-0001")).expect("stock should be listed");
         assert!(result.contains("Drawer A1\t0\t0\t0"), "{result}");
+        let history_text = history(&connection, "PART-0001").expect("history should be listed");
+        assert_eq!(history_text.matches("movement=").count(), 4);
+        assert!(history_text.contains("reversal_of=1"), "{history_text}");
+        assert!(history_text.contains("reversed_by=3"), "{history_text}");
+        connection
+            .execute(
+                "INSERT INTO stock_movements
+                    (part_id, destination_location_id, quantity, movement_type, source)
+                 SELECT part_id, destination_location_id, quantity, 'receipt', 'purchase-list:7'
+                 FROM stock_movements WHERE id = 1",
+                [],
+            )
+            .expect("purchase receipt fixture should insert");
+        let purchase_id = connection.last_insert_rowid();
+        let error = reverse_stock_movement(&connection, purchase_id)
+            .expect_err("purchase receipt should not reverse");
+        assert!(error.to_string().contains("purchase receipts"));
+    }
+
+    #[test]
+    fn reverses_transfer_with_opposite_compensating_transfer() {
+        let connection = connection();
+        stock_in(
+            &connection,
+            &StockInInput {
+                part_identifier: "PART-0001".to_owned(),
+                quantity: 4.0,
+                location: "Drawer A1".to_owned(),
+                lot: Some("LOT-1".to_owned()),
+                unit_cost: Some(0.25),
+                source: "manual".to_owned(),
+            },
+        )
+        .expect("stock should be received");
+        stock_move(
+            &connection,
+            &StockMoveInput {
+                part_identifier: "PART-0001".to_owned(),
+                quantity: 2.0,
+                from: "Drawer A1".to_owned(),
+                to: "Shelf".to_owned(),
+            },
+        )
+        .expect("stock should move");
+
+        reverse_stock_movement(&connection, 2).expect("transfer should reverse");
+        let result = stock(&connection, Some("PART-0001")).expect("stock should be listed");
+        assert!(result.contains("Drawer A1\t4\t0\t4"), "{result}");
+        assert!(result.contains("Shelf\t0\t0\t0"), "{result}");
+        let compensation: (String, i64, i64, Option<i64>) = connection
+            .query_row(
+                "SELECT movement_type, source_location_id, destination_location_id,
+                        reversal_of
+                 FROM stock_movements WHERE id = 3",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .expect("compensating transfer should exist");
+        assert_eq!(compensation, ("transfer".to_owned(), 2, 1, Some(2)));
+    }
+
+    #[test]
+    fn reversal_migration_adds_column_and_unique_index_to_old_schema() {
+        let connection = Connection::open_in_memory().expect("database should open");
+        apply_catalog_migration(&connection).expect("catalog schema should be created");
+        connection
+            .execute_batch(
+                "CREATE TABLE stock_movements (
+                    id INTEGER PRIMARY KEY,
+                    part_id INTEGER NOT NULL REFERENCES parts(id),
+                    source_location_id INTEGER REFERENCES locations(id),
+                    destination_location_id INTEGER REFERENCES locations(id),
+                    quantity REAL NOT NULL CHECK (quantity > 0),
+                    movement_type TEXT NOT NULL,
+                    reason TEXT,
+                    source TEXT,
+                    unit_cost REAL,
+                    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                );",
+            )
+            .expect("old schema should be created");
+        apply_reversal_migration(&connection).expect("migration should apply");
+        let has_column: bool = connection
+            .query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM pragma_table_info('stock_movements')
+                    WHERE name = 'reversal_of'
+                )",
+                [],
+                |row| row.get(0),
+            )
+            .expect("column check should work");
+        assert!(has_column);
+        let has_index: bool = connection
+            .query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM sqlite_master
+                    WHERE type = 'index' AND name = 'idx_stock_movements_reversal_of'
+                )",
+                [],
+                |row| row.get(0),
+            )
+            .expect("index check should work");
+        assert!(has_index);
+        apply_reversal_migration(&connection).expect("migration should be idempotent");
     }
 }

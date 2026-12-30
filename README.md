@@ -150,17 +150,33 @@ revisões anteriores; uma revisão já usada não pode ser alterada.
 
 O fluxo de montagens permite planejar, reservar, consumir estoque, registrar
 perdas e cancelar ordens. Quando houver falta de componentes, o PartNest pode
-gerar uma lista de compras. A alteração manual de status segue
+gerar uma lista de compras. Planejamento, reserva e consumo consideram os
+substitutos aprovados das linhas da BOM, consumindo primeiro o componente
+original e depois os substitutos. A alteração manual de status segue
 `planned` → `reserved` → `in_progress`/`completed` (com `reserved` podendo ir
 direto para `completed`); reservar valida o estoque disponível e concluir exige
-e consome as reservas remanescentes, rejeitando saltos/regressões e estados
-terminais.
+e consome as reservas remanescentes, descontando perdas já registradas na
+demanda restante, rejeitando reservas ausentes/extras, saltos/regressões e
+estados terminais.
 
-Na Web, a entrada de estoque aceita custo unitário opcional e a saída aceita
-motivo opcional; quando omitidos, são gravados `web` como origem/motivo. Na
-página da lista de compras (`/bom/purchase-list`), é possível alterar o status,
-excluir listas `waiting` e vincular linhas órfãs a um componente do catálogo
-diretamente, com propagação para a BOM e demais linhas órfãs da revisão.
+A entrada de estoque aceita custo unitário opcional e a saída aceita motivo
+opcional em CLI, TUI, Web e API; quando omitidos na Web, são gravados `web`
+como origem/motivo. O status das listas de compras (`waiting`/`executed`) é
+alterado apenas manualmente e não é recalculado por recebimentos ou edições de
+linhas; `bom purchase-show` lista apenas linhas ainda faltantes. Na página da
+lista de compras (`/bom/purchase-list`), é possível alterar o status, excluir
+listas `waiting` e vincular linhas órfãs a um componente do catálogo
+diretamente, com propagação para a BOM e demais linhas órfãs da revisão
+(inclusive em revisões imutáveis).
+
+O estorno de movimentações de estoque (`stock-movement-delete`, ação Estornar
+na Web e `D` em Movimentação na TUI) preserva o lançamento original e registra
+uma movimentação compensatória inversa vinculada por `reversal_of`, visível no
+histórico, na exportação JSON e na API junto com `reversed_by`. Cada
+movimentação pode ser estornada uma vez; a compensação não pode ser estornada
+e recebimentos de compras continuam bloqueados para estorno individual. No
+estorno de uma saída, o lote recriado mantém quantidade e custo, mas não o
+código do lote original.
 
 ## Busca em distribuidores
 
@@ -230,9 +246,15 @@ Crie um backup pelo comando da aplicação:
 cargo run -- --data-dir ./data backup
 ```
 
-Também é possível restaurar um backup usando o comando `restore`. Faça cópias
-antes de operações de manutenção e confirme a integridade do banco após a
-restauração.
+A cada uso do banco, o PartNest cria no máximo um backup diário em
+`backups/partnest-YYYY-MM-DD.db` (em horário local, com checkpoint WAL antes
+da cópia). Também é possível restaurar um backup usando o comando `restore`:
+na Web, o painel inicial permite escolher um backup diário ou informar outro
+caminho; na TUI, `a` → Restaurar backup lista os backups diários ou oferece
+informar outro caminho. Antes de substituir o banco, o `restore` grava um
+backup automático `partnest.pre-restore-<timestamp>.db`; ainda não há limpeza
+automática desses arquivos. Faça cópias antes de operações de manutenção e
+confirme a integridade do banco após a restauração.
 
 ## Arquitetura
 

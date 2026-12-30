@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fmt::Write as _;
 
 use rusqlite::{Connection, OptionalExtension, params};
@@ -33,6 +34,14 @@ struct Requirement {
     identifier: String,
     installed: f64,
     expected_loss: f64,
+    candidates: Vec<i64>,
+}
+
+#[derive(Debug)]
+struct AllocationShortage {
+    identifier: String,
+    requested: f64,
+    available: f64,
 }
 
 const RESERVATION_TOLERANCE: f64 = 1e-9;
@@ -136,44 +145,38 @@ fn complete_order(
     consumed: f64,
 ) -> Result<()> {
     let remaining_units = (planned - consumed).max(0.0);
-    let expected = requirements(connection, revision_id)?
-        .into_iter()
-        .filter_map(|requirement| {
-            let needed = (requirement.installed + requirement.expected_loss) * remaining_units;
-            (needed > f64::EPSILON).then_some((requirement.part_id, needed))
-        })
-        .collect::<Vec<_>>();
-    let mut statement = connection
-        .prepare(
-            "SELECT part_id, SUM(quantity_reserved - quantity_consumed - quantity_released)
-             FROM build_reservations
-             WHERE build_order_id = ?1
-             GROUP BY part_id
-             HAVING SUM(quantity_reserved - quantity_consumed - quantity_released) > ?2",
-        )
-        .map_err(operation_error)?;
-    let pending = statement
-        .query_map(params![order_id, f64::EPSILON], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, f64>(1)?))
-        })
-        .map_err(operation_error)?
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(operation_error)?;
-    drop(statement);
-    let reservations_match = pending.len() == expected.len()
-        && expected.iter().all(|(part_id, needed)| {
-            pending.iter().any(|(pending_part, pending_quantity)| {
-                pending_part == part_id
-                    && (pending_quantity - needed).abs() <= RESERVATION_TOLERANCE
-            })
-        });
-    if !reservations_match {
+    let requirements = requirements(connection, revision_id)?;
+    let manual_losses = attribute_manual_losses(connection, order_id, &requirements)?;
+    let mut pending = pending_reserved(connection, order_id)?;
+    for (requirement, manual_loss) in requirements.iter().zip(manual_losses) {
+        let total_demand = (requirement.installed + requirement.expected_loss) * remaining_units;
+        let total = (total_demand - manual_loss).max(0.0);
+        if total <= f64::EPSILON {
+            continue;
+        }
+        let installed = (requirement.installed * remaining_units).min(total);
+        let lost = (total - installed).max(0.0);
+        if !consume_allocation(
+            connection,
+            order_id,
+            requirement,
+            total,
+            installed,
+            lost,
+            &mut pending,
+        )? {
+            return Err(AppError::Operation(format!(
+                "build order {order_id} reservations do not cover the remaining planned quantity"
+            )));
+        }
+    }
+    if pending
+        .values()
+        .any(|quantity| *quantity > RESERVATION_TOLERANCE)
+    {
         return Err(AppError::Operation(format!(
             "build order {order_id} reservations do not cover the remaining planned quantity"
         )));
-    }
-    for (part_id, quantity) in expected {
-        consume_reserved(connection, order_id, part_id, quantity)?;
     }
     Ok(())
 }
@@ -500,26 +503,35 @@ pub(crate) fn available_quantity(
 ) -> Result<f64> {
     let revision_id = find_revision_id(connection, board, revision)?;
     let requirements = requirements(connection, revision_id)?;
-    let mut buildable = f64::INFINITY;
-    for requirement in requirements {
+    let stock = available_stock(connection)?;
+    let mut upper = f64::INFINITY;
+    for requirement in &requirements {
         let needed = requirement.installed + requirement.expected_loss;
-        if needed <= 0.0 {
+        if needed <= f64::EPSILON {
             continue;
         }
-        let available: f64 = connection
-            .query_row(
-                "SELECT COALESCE(SUM(quantity_available), 0)
-                 FROM stock_balances WHERE part_id = ?1",
-                params![requirement.part_id],
-                |row| row.get(0),
-            )
-            .map_err(operation_error)?;
-        buildable = buildable.min((available / needed).floor());
+        let available: f64 = requirement
+            .candidates
+            .iter()
+            .map(|part_id| stock.get(part_id).copied().unwrap_or(0.0))
+            .sum();
+        upper = upper.min((available / needed).floor());
     }
-    if buildable.is_infinite() {
-        buildable = 0.0;
+    if upper.is_infinite() || upper <= 0.0 {
+        return Ok(0.0);
     }
-    Ok(buildable)
+    let mut low = 0.0;
+    let mut high = upper.floor();
+    while low < high {
+        let mid = ((low + high + 1.0) / 2.0).floor();
+        let mut trial = stock.clone();
+        if allocate_requirements(&requirements, mid, &mut trial).is_ok() {
+            low = mid;
+        } else {
+            high = mid - 1.0;
+        }
+    }
+    Ok(low)
 }
 
 pub(crate) fn report(connection: &Connection) -> Result<String> {
@@ -614,68 +626,17 @@ fn reserve_requirements(
     quantity: f64,
 ) -> Result<()> {
     let requirements = requirements(connection, revision_id)?;
-    for requirement in &requirements {
-        let needed = (requirement.installed + requirement.expected_loss) * quantity;
-        let available: f64 = connection
-            .query_row(
-                "SELECT COALESCE(SUM(quantity_available), 0)
-                 FROM stock_balances WHERE part_id = ?1",
-                params![requirement.part_id],
-                |row| row.get(0),
-            )
-            .map_err(operation_error)?;
-        if available + f64::EPSILON < needed {
-            return Err(AppError::Operation(format!(
-                "insufficient stock for {}: requested {needed:.3}, available {available:.3}",
-                requirement.identifier
-            )));
-        }
-    }
-    for requirement in requirements {
-        let mut remaining = (requirement.installed + requirement.expected_loss) * quantity;
-        let mut statement = connection
-            .prepare(
-                "SELECT part_id, location_id, quantity_available
-                 FROM stock_balances
-                 WHERE part_id = ?1 AND quantity_available > 0
-                 ORDER BY location_id",
-            )
-            .map_err(operation_error)?;
-        let balances = statement
-            .query_map(params![requirement.part_id], |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, f64>(2)?,
-                ))
-            })
-            .map_err(operation_error)?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(operation_error)?;
-        for (part_id, location_id, available) in balances {
-            if remaining <= f64::EPSILON {
-                break;
-            }
-            let reserved = remaining.min(available);
-            connection
-                .execute(
-                    "UPDATE stock_balances
-                     SET quantity_reserved = quantity_reserved + ?1,
-                         quantity_available = quantity_available - ?1,
-                         updated_at = CURRENT_TIMESTAMP
-                     WHERE part_id = ?2 AND location_id = ?3",
-                    params![reserved, part_id, location_id],
-                )
-                .map_err(operation_error)?;
-            connection
-                .execute(
-                    "INSERT INTO build_reservations
-                        (build_order_id, part_id, location_id, quantity_reserved)
-                     VALUES (?1, ?2, ?3, ?4)",
-                    params![order_id, part_id, location_id, reserved],
-                )
-                .map_err(operation_error)?;
-            remaining -= reserved;
+    let mut stock = available_stock(connection)?;
+    let allocations =
+        allocate_requirements(&requirements, quantity, &mut stock).map_err(|shortage| {
+            AppError::Operation(format!(
+                "insufficient stock for {}: requested {:.3}, available {:.3}",
+                shortage.identifier, shortage.requested, shortage.available
+            ))
+        })?;
+    for allocation in allocations {
+        for (part_id, quantity) in allocation {
+            reserve_part(connection, order_id, part_id, quantity)?;
         }
     }
     Ok(())
@@ -702,22 +663,27 @@ pub(crate) fn consume(connection: &Connection, input: &BuildConsumeInput) -> Res
         ));
     }
     let requirements = requirements(&transaction, revision_id)?;
-    for requirement in requirements {
-        let total = (requirement.installed + requirement.expected_loss) * input.quantity;
-        consume_reserved(&transaction, input.order_id, requirement.part_id, total)?;
-        transaction
-            .execute(
-                "INSERT INTO build_consumptions
-                    (build_order_id, part_id, quantity_installed, quantity_lost, loss_reason)
-                 VALUES (?1, ?2, ?3, ?4, 'expected-loss')",
-                params![
-                    input.order_id,
-                    requirement.part_id,
-                    requirement.installed * input.quantity,
-                    requirement.expected_loss * input.quantity
-                ],
-            )
-            .map_err(operation_error)?;
+    let mut pending = pending_reserved(&transaction, input.order_id)?;
+    for requirement in &requirements {
+        let installed = requirement.installed * input.quantity;
+        let lost = requirement.expected_loss * input.quantity;
+        let total = installed + lost;
+        if total <= f64::EPSILON {
+            continue;
+        }
+        if !consume_allocation(
+            &transaction,
+            input.order_id,
+            requirement,
+            total,
+            installed,
+            lost,
+            &mut pending,
+        )? {
+            return Err(AppError::Operation(
+                "build order does not have enough reserved stock".to_owned(),
+            ));
+        }
     }
     let new_consumed = consumed + input.quantity;
     let status = if new_consumed + f64::EPSILON >= planned {
@@ -776,7 +742,10 @@ pub(crate) fn loss(connection: &Connection, input: &BuildLossInput) -> Result<St
         .ok_or_else(|| AppError::Operation(format!("build order {} not found", input.order_id)))?;
     let allowed = requirements(&transaction, revision_id)?
         .into_iter()
-        .any(|requirement| requirement.part_id == part_id);
+        .any(|requirement| {
+            requirement.installed + requirement.expected_loss > f64::EPSILON
+                && requirement.candidates.contains(&part_id)
+        });
     if !allowed {
         return Err(AppError::Operation(format!(
             "component {} is not part of build order {} BOM",
@@ -901,7 +870,8 @@ fn requirements(connection: &Connection, revision_id: i64) -> Result<Vec<Require
                     SUM(CASE WHEN dnp = 0 THEN expected_loss ELSE 0 END)
              FROM bom_lines
              WHERE revision_id = ?1 AND part_id IS NOT NULL
-             GROUP BY part_id",
+             GROUP BY part_id
+             ORDER BY MIN(identifier), part_id",
         )
         .map_err(operation_error)?;
     let rows = statement
@@ -911,11 +881,261 @@ fn requirements(connection: &Connection, revision_id: i64) -> Result<Vec<Require
                 identifier: row.get(1)?,
                 installed: row.get(2)?,
                 expected_loss: row.get(3)?,
+                candidates: Vec::new(),
             })
         })
         .map_err(operation_error)?;
+    let base = rows
+        .map(|row| row.map_err(operation_error))
+        .collect::<Result<Vec<_>>>()?;
+    drop(statement);
+
+    let mut requirements = Vec::with_capacity(base.len());
+    for mut requirement in base {
+        requirement.candidates.push(requirement.part_id);
+        let mut substitute_statement = connection
+            .prepare(
+                "SELECT DISTINCT bs.substitute_part_id
+                 FROM bom_lines bl
+                 JOIN bom_substitutes bs ON bs.bom_line_id = bl.id
+                 WHERE bl.revision_id = ?1 AND bl.part_id = ?2 AND bl.dnp = 0
+                 ORDER BY bs.substitute_part_id",
+            )
+            .map_err(operation_error)?;
+        let substitutes = substitute_statement
+            .query_map(params![revision_id, requirement.part_id], |row| {
+                row.get::<_, i64>(0)
+            })
+            .map_err(operation_error)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(operation_error)?;
+        for substitute in substitutes {
+            if !requirement.candidates.contains(&substitute) {
+                requirement.candidates.push(substitute);
+            }
+        }
+        requirements.push(requirement);
+    }
+    Ok(requirements)
+}
+
+fn available_stock(connection: &Connection) -> Result<HashMap<i64, f64>> {
+    let mut statement = connection
+        .prepare(
+            "SELECT part_id, COALESCE(SUM(quantity_available), 0)
+             FROM stock_balances
+             GROUP BY part_id",
+        )
+        .map_err(operation_error)?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, f64>(1)?.max(0.0)))
+        })
+        .map_err(operation_error)?;
     rows.map(|row| row.map_err(operation_error))
-        .collect::<Result<Vec<_>>>()
+        .collect::<Result<HashMap<_, _>>>()
+}
+
+fn allocate_requirements(
+    requirements: &[Requirement],
+    quantity: f64,
+    stock: &mut HashMap<i64, f64>,
+) -> std::result::Result<Vec<Vec<(i64, f64)>>, AllocationShortage> {
+    let mut allocations = Vec::with_capacity(requirements.len());
+    for requirement in requirements {
+        let needed = (requirement.installed + requirement.expected_loss) * quantity;
+        let mut allocation = Vec::new();
+        if needed <= f64::EPSILON {
+            allocations.push(allocation);
+            continue;
+        }
+        let available: f64 = requirement
+            .candidates
+            .iter()
+            .map(|part_id| stock.get(part_id).copied().unwrap_or(0.0))
+            .sum();
+        let mut remaining = needed;
+        for part_id in &requirement.candidates {
+            if remaining <= f64::EPSILON {
+                break;
+            }
+            let part_available = stock.get(part_id).copied().unwrap_or(0.0);
+            let used = remaining.min(part_available);
+            if used <= f64::EPSILON {
+                continue;
+            }
+            stock.insert(*part_id, (part_available - used).max(0.0));
+            allocation.push((*part_id, used));
+            remaining -= used;
+        }
+        if remaining > f64::EPSILON {
+            return Err(AllocationShortage {
+                identifier: requirement.identifier.clone(),
+                requested: needed,
+                available,
+            });
+        }
+        allocations.push(allocation);
+    }
+    Ok(allocations)
+}
+
+fn reserve_part(connection: &Connection, order_id: i64, part_id: i64, quantity: f64) -> Result<()> {
+    let mut remaining = quantity;
+    let mut statement = connection
+        .prepare(
+            "SELECT location_id, quantity_available
+             FROM stock_balances
+             WHERE part_id = ?1 AND quantity_available > 0
+             ORDER BY location_id",
+        )
+        .map_err(operation_error)?;
+    let balances = statement
+        .query_map(params![part_id], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, f64>(1)?))
+        })
+        .map_err(operation_error)?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(operation_error)?;
+    drop(statement);
+    for (location_id, available) in balances {
+        if remaining <= f64::EPSILON {
+            break;
+        }
+        let reserved = remaining.min(available);
+        connection
+            .execute(
+                "UPDATE stock_balances
+                 SET quantity_reserved = quantity_reserved + ?1,
+                     quantity_available = quantity_available - ?1,
+                     updated_at = CURRENT_TIMESTAMP
+                 WHERE part_id = ?2 AND location_id = ?3",
+                params![reserved, part_id, location_id],
+            )
+            .map_err(operation_error)?;
+        connection
+            .execute(
+                "INSERT INTO build_reservations
+                    (build_order_id, part_id, location_id, quantity_reserved)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![order_id, part_id, location_id, reserved],
+            )
+            .map_err(operation_error)?;
+        remaining -= reserved;
+    }
+    if remaining > f64::EPSILON {
+        return Err(AppError::Operation(
+            "insufficient stock to reserve build order".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn pending_reserved(connection: &Connection, order_id: i64) -> Result<HashMap<i64, f64>> {
+    let mut statement = connection
+        .prepare(
+            "SELECT part_id, SUM(quantity_reserved - quantity_consumed - quantity_released)
+             FROM build_reservations
+             WHERE build_order_id = ?1
+             GROUP BY part_id
+             HAVING SUM(quantity_reserved - quantity_consumed - quantity_released) > ?2",
+        )
+        .map_err(operation_error)?;
+    let rows = statement
+        .query_map(params![order_id, RESERVATION_TOLERANCE], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, f64>(1)?))
+        })
+        .map_err(operation_error)?;
+    rows.map(|row| row.map_err(operation_error))
+        .collect::<Result<HashMap<_, _>>>()
+}
+
+fn attribute_manual_losses(
+    connection: &Connection,
+    order_id: i64,
+    requirements: &[Requirement],
+) -> Result<Vec<f64>> {
+    let mut statement = connection
+        .prepare(
+            "SELECT part_id, SUM(quantity_lost)
+             FROM build_consumptions
+             WHERE build_order_id = ?1
+               AND quantity_lost > 0
+               AND COALESCE(loss_reason, '') <> 'expected-loss'
+             GROUP BY part_id",
+        )
+        .map_err(operation_error)?;
+    let rows = statement
+        .query_map(params![order_id], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, f64>(1)?))
+        })
+        .map_err(operation_error)?;
+    let mut losses = rows
+        .map(|row| row.map_err(operation_error))
+        .collect::<Result<HashMap<_, _>>>()?;
+    drop(statement);
+
+    let mut attributed = vec![0.0; requirements.len()];
+    for (index, requirement) in requirements.iter().enumerate() {
+        if let Some(lost) = losses.get_mut(&requirement.part_id)
+            && *lost > f64::EPSILON
+        {
+            attributed[index] += *lost;
+            *lost = 0.0;
+        }
+    }
+    for (index, requirement) in requirements.iter().enumerate() {
+        for candidate in &requirement.candidates {
+            if *candidate == requirement.part_id {
+                continue;
+            }
+            if let Some(lost) = losses.get_mut(candidate)
+                && *lost > f64::EPSILON
+            {
+                attributed[index] += *lost;
+                *lost = 0.0;
+            }
+        }
+    }
+    Ok(attributed)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn consume_allocation(
+    connection: &Connection,
+    order_id: i64,
+    requirement: &Requirement,
+    total: f64,
+    installed: f64,
+    lost: f64,
+    pending: &mut HashMap<i64, f64>,
+) -> Result<bool> {
+    let mut remaining = total;
+    for part_id in &requirement.candidates {
+        if remaining <= f64::EPSILON {
+            break;
+        }
+        let available = pending.get(part_id).copied().unwrap_or(0.0);
+        let used = remaining.min(available);
+        if used <= f64::EPSILON {
+            continue;
+        }
+        consume_reserved(connection, order_id, *part_id, used)?;
+        let ratio = used / total;
+        connection
+            .execute(
+                "INSERT INTO build_consumptions
+                    (build_order_id, part_id, quantity_installed, quantity_lost, loss_reason)
+                 VALUES (?1, ?2, ?3, ?4, 'expected-loss')",
+                params![order_id, part_id, installed * ratio, lost * ratio],
+            )
+            .map_err(operation_error)?;
+        if let Some(slot) = pending.get_mut(part_id) {
+            *slot = (*slot - used).max(0.0);
+        }
+        remaining -= used;
+    }
+    Ok(remaining <= f64::EPSILON)
 }
 
 fn find_revision_id(connection: &Connection, board: &str, revision: &str) -> Result<i64> {
@@ -946,8 +1166,9 @@ mod tests {
     };
     use crate::{
         bom::{
-            BoardInput, BomImportInput, apply_migration as apply_bom_migration,
-            apply_purchase_receiving_migration, create_board, import_bom,
+            BoardInput, BomImportInput, SubstituteInput, add_substitute,
+            apply_migration as apply_bom_migration, apply_purchase_receiving_migration,
+            create_board, import_bom,
         },
         catalog::{PartInput, add_part, apply_migration as apply_catalog_migration},
         inventory::{StockInInput, apply_migration as apply_inventory_migration, stock_in},
@@ -1492,6 +1713,189 @@ mod tests {
                 .contains("cannot change status from cancelled to completed"),
             "{error}"
         );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn uses_approved_substitutes_for_planning_reserving_and_consuming() {
+        let connection = connection();
+        add_part(
+            &connection,
+            &PartInput {
+                part_number: "PART-ALT".to_owned(),
+                company_part_number: "CMP-ALT".to_owned(),
+                manufacturer: "TI".to_owned(),
+                manufacturer_part_number: "LM7805-ALT".to_owned(),
+                description: "Approved alternate".to_owned(),
+                category: None,
+                value: None,
+                unit: None,
+                footprint: None,
+                symbol: None,
+            },
+        )
+        .expect("alternate part should be created");
+        let line_id: i64 = connection
+            .query_row("SELECT id FROM bom_lines ORDER BY id LIMIT 1", [], |row| {
+                row.get(0)
+            })
+            .expect("BOM line should exist");
+        add_substitute(
+            &connection,
+            &SubstituteInput {
+                bom_line_id: line_id,
+                substitute_identifier: "LM7805-ALT".to_owned(),
+                note: Some("Approved alternate".to_owned()),
+            },
+        )
+        .expect("substitute should be added");
+        stock_in(
+            &connection,
+            &StockInInput {
+                part_identifier: "LM7805-ALT".to_owned(),
+                quantity: 2.0,
+                location: "Alt drawer".to_owned(),
+                lot: None,
+                unit_cost: Some(0.40),
+                source: "test".to_owned(),
+            },
+        )
+        .expect("alternate stock should exist");
+
+        assert!(
+            plan(&connection, "controller", "A")
+                .expect("plan should work")
+                .contains("buildable=5")
+        );
+        reserve(
+            &connection,
+            &BuildReserveInput {
+                board: "controller".to_owned(),
+                revision: "A".to_owned(),
+                quantity: 4.0,
+            },
+        )
+        .expect("reserve should use the approved substitute");
+
+        let original_id: i64 = connection
+            .query_row(
+                "SELECT id FROM parts WHERE manufacturer_part_number = 'LM7805'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("original part should exist");
+        let alternate_id: i64 = connection
+            .query_row(
+                "SELECT id FROM parts WHERE manufacturer_part_number = 'LM7805-ALT'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("alternate part should exist");
+        let reserved_for = |part_id: i64| -> f64 {
+            connection
+                .query_row(
+                    "SELECT COALESCE(SUM(quantity_reserved), 0)
+                     FROM build_reservations
+                     WHERE build_order_id = 1 AND part_id = ?1",
+                    [part_id],
+                    |row| row.get(0),
+                )
+                .expect("reserved total should be available")
+        };
+        assert!((reserved_for(original_id) - 3.0).abs() <= f64::EPSILON);
+        assert!((reserved_for(alternate_id) - 1.0).abs() <= f64::EPSILON);
+
+        for _ in 0..2 {
+            consume(
+                &connection,
+                &BuildConsumeInput {
+                    order_id: 1,
+                    quantity: 2.0,
+                    output_part: None,
+                    output_location: None,
+                },
+            )
+            .expect("consumption should use original and substitute stock");
+        }
+        let status: String = connection
+            .query_row("SELECT status FROM build_orders WHERE id = 1", [], |row| {
+                row.get(0)
+            })
+            .expect("status should exist");
+        assert_eq!(status, "completed");
+        let (on_hand, reserved): (f64, f64) = connection
+            .query_row(
+                "SELECT quantity_on_hand, quantity_reserved
+                 FROM stock_balances WHERE part_id = ?1",
+                [alternate_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("alternate balance should exist");
+        assert!((on_hand - 1.0).abs() <= f64::EPSILON);
+        assert!(reserved.abs() <= f64::EPSILON);
+        let installed: f64 = connection
+            .query_row(
+                "SELECT COALESCE(SUM(quantity_installed), 0)
+                 FROM build_consumptions
+                 WHERE build_order_id = 1 AND part_id = ?1",
+                [alternate_id],
+                |row| row.get(0),
+            )
+            .expect("alternate consumption should exist");
+        assert!((installed - 1.0).abs() <= f64::EPSILON);
+    }
+
+    #[test]
+    fn completes_after_loss_without_replacement() {
+        let connection = connection();
+        reserve(
+            &connection,
+            &BuildReserveInput {
+                board: "controller".to_owned(),
+                revision: "A".to_owned(),
+                quantity: 1.0,
+            },
+        )
+        .expect("build should be reserved");
+        loss(
+            &connection,
+            &BuildLossInput {
+                order_id: 1,
+                part: "LM7805".to_owned(),
+                quantity: 1.0,
+                reason: "damaged during assembly".to_owned(),
+            },
+        )
+        .expect("loss should be recorded");
+        update_status(&connection, 1, "completed")
+            .expect("recorded loss should not block manual completion");
+        let (status, consumed): (String, f64) = connection
+            .query_row(
+                "SELECT status, quantity_consumed FROM build_orders WHERE id = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("order should exist");
+        assert_eq!(status, "completed");
+        assert_eq!(consumed, 1.0);
+        let (on_hand, reserved): (f64, f64) = connection
+            .query_row(
+                "SELECT quantity_on_hand, quantity_reserved FROM stock_balances",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("stock balance should exist");
+        assert!((on_hand - 2.0).abs() <= f64::EPSILON);
+        assert!(reserved.abs() <= f64::EPSILON);
+        let lost: f64 = connection
+            .query_row(
+                "SELECT COALESCE(SUM(quantity_lost), 0)
+                 FROM build_consumptions WHERE build_order_id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .expect("loss should be recorded in consumptions");
+        assert!((lost - 1.0).abs() <= f64::EPSILON);
     }
 
     #[test]

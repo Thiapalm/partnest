@@ -84,7 +84,7 @@ pub(crate) fn export_json(data_dir: &Path, output: &Path) -> Result<String> {
                 "received_at": row.get::<_, String>(5)?,
             }))
         })?,
-        "stock_movements": rows(&connection, "SELECT p.part_number, sm.movement_type, COALESCE(source.name, '-'), COALESCE(destination.name, '-'), sm.quantity, sm.reason, sm.source, sm.created_at FROM stock_movements sm JOIN parts p ON p.id = sm.part_id LEFT JOIN locations source ON source.id = sm.source_location_id LEFT JOIN locations destination ON destination.id = sm.destination_location_id ORDER BY sm.id", |row| {
+        "stock_movements": rows(&connection, "SELECT p.part_number, sm.movement_type, COALESCE(source.name, '-'), COALESCE(destination.name, '-'), sm.quantity, sm.reason, sm.source, sm.created_at, sm.reversal_of, (SELECT reversed.id FROM stock_movements reversed WHERE reversed.reversal_of = sm.id) FROM stock_movements sm JOIN parts p ON p.id = sm.part_id LEFT JOIN locations source ON source.id = sm.source_location_id LEFT JOIN locations destination ON destination.id = sm.destination_location_id ORDER BY sm.id", |row| {
             Ok(json!({
                 "part_number": row.get::<_, String>(0)?,
                 "movement_type": row.get::<_, String>(1)?,
@@ -94,6 +94,8 @@ pub(crate) fn export_json(data_dir: &Path, output: &Path) -> Result<String> {
                 "reason": row.get::<_, Option<String>>(5)?,
                 "source": row.get::<_, Option<String>>(6)?,
                 "created_at": row.get::<_, String>(7)?,
+                "reversal_of": row.get::<_, Option<i64>>(8)?,
+                "reversed_by": row.get::<_, Option<i64>>(9)?,
             }))
         })?,
         "boards": rows(&connection, "SELECT b.name, b.description, br.name, br.source_file FROM boards b LEFT JOIN board_revisions br ON br.board_id = b.id ORDER BY b.name, br.name", |row| {
@@ -327,6 +329,65 @@ pub(crate) fn export_stock_csv(data_dir: &Path, output: &Path) -> Result<String>
     Ok(format!("Exported stock table to {}", output.display()))
 }
 
+pub(crate) fn ensure_daily_backup(data_dir: &Path) -> Result<Option<PathBuf>> {
+    let database = database_path(data_dir);
+    if !database.exists() {
+        return Ok(None);
+    }
+    let connection = open_database(&database)?;
+    let date: String = connection
+        .query_row(
+            "SELECT strftime('%Y-%m-%d', 'now', 'localtime')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(operation_error)?;
+    let directory = daily_backup_directory(data_dir);
+    let output = directory.join(format!("partnest-{date}.db"));
+    if output.exists() {
+        return Ok(None);
+    }
+    fs::create_dir_all(&directory).map_err(operation_error)?;
+    let _ = connection.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+    let temporary = directory.join(format!(".partnest-{date}-{}.tmp.db", std::process::id()));
+    if let Err(error) = fs::copy(&database, &temporary) {
+        let _ = fs::remove_file(&temporary);
+        return Err(operation_error(error));
+    }
+    if let Err(error) = fs::rename(&temporary, &output) {
+        let _ = fs::remove_file(&temporary);
+        return Err(operation_error(error));
+    }
+    Ok(Some(output))
+}
+
+pub(crate) fn daily_backups(data_dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(daily_backup_directory(data_dir)) else {
+        return Vec::new();
+    };
+    let mut backups = entries
+        .filter_map(std::result::Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| {
+                    name.starts_with("partnest-")
+                        && !name.starts_with('.')
+                        && std::path::Path::new(name)
+                            .extension()
+                            .is_some_and(|extension| extension.eq_ignore_ascii_case("db"))
+                })
+        })
+        .collect::<Vec<_>>();
+    backups.sort_by(|left, right| right.file_name().cmp(&left.file_name()));
+    backups
+}
+
+fn daily_backup_directory(data_dir: &Path) -> PathBuf {
+    data_dir.join("backups")
+}
+
 pub(crate) fn restore(data_dir: &Path, input: &Path) -> Result<String> {
     validate_database(input)?;
     fs::create_dir_all(data_dir).map_err(operation_error)?;
@@ -432,7 +493,8 @@ mod tests {
     use std::fs;
 
     use super::{
-        backup, export_components_csv, export_json, export_stock_csv, restore, validate_database,
+        backup, daily_backups, ensure_daily_backup, export_components_csv, export_json,
+        export_stock_csv, restore, validate_database,
     };
     use crate::catalog::{PartInput, ReferenceInput, add_part, add_reference};
     use crate::inventory::{StockInInput, stock_in};
@@ -575,6 +637,62 @@ mod tests {
             "part_number,location,quantity_on_hand,quantity_reserved,quantity_available,company_part_number,manufacturer_part_number,value,unit\n"
         ));
         assert!(exported.contains("PART-1,Drawer A,2,0,2,CMP-1,MPN-1,10,kOhm"));
+        fs::remove_dir_all(root).expect("temporary directory should be removed");
+    }
+
+    #[test]
+    fn creates_one_daily_backup_per_day_and_lists_them() {
+        let root =
+            std::env::temp_dir().join(format!("partnest-daily-backup-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("temporary directory");
+        let connection = open_database(&database_path(&root)).expect("database");
+        apply_migrations(&connection).expect("migrations");
+        add_part(
+            &connection,
+            &PartInput {
+                part_number: "DAILY-1".to_owned(),
+                company_part_number: "DAILY-CMP-1".to_owned(),
+                manufacturer: "Acme".to_owned(),
+                manufacturer_part_number: "DAILY-MPN-1".to_owned(),
+                description: "Daily backup part".to_owned(),
+                category: None,
+                value: None,
+                unit: None,
+                footprint: None,
+                symbol: None,
+            },
+        )
+        .expect("part should be added");
+        drop(connection);
+
+        let first = ensure_daily_backup(&root)
+            .expect("daily backup should work")
+            .expect("first daily backup should be created");
+        assert!(first.exists());
+        assert!(
+            first
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| {
+                    name.starts_with("partnest-")
+                        && std::path::Path::new(name)
+                            .extension()
+                            .is_some_and(|extension| extension.eq_ignore_ascii_case("db"))
+                })
+        );
+        let copied = open_database(&first).expect("backup should be a database");
+        let exported_part: String = copied
+            .query_row("SELECT part_number FROM parts", [], |row| row.get(0))
+            .expect("backup should contain the part");
+        assert_eq!(exported_part, "DAILY-1");
+        assert!(
+            ensure_daily_backup(&root)
+                .expect("second check should work")
+                .is_none()
+        );
+        let backups = daily_backups(&root);
+        assert_eq!(backups, vec![first]);
         fs::remove_dir_all(root).expect("temporary directory should be removed");
     }
 

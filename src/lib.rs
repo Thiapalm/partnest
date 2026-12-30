@@ -82,7 +82,7 @@ COMMANDS:
     stock-move       Transfer stock between locations
     stock-balance-delete Delete an empty stock balance
     stock-lot-delete Delete an empty stock lot
-    stock-movement-delete Reverse and delete a stock movement
+    stock-movement-delete Reverse a stock movement with a compensating entry
     stock            Show persisted stock balances
     stock-report     Show stock quantities and estimated value
     stock-history    Show stock movements for a component
@@ -158,7 +158,7 @@ COMANDOS:
     stock-move       Transfere estoque entre locais
     stock-balance-delete Exclui um saldo de estoque zerado
     stock-lot-delete Exclui um lote de estoque zerado
-    stock-movement-delete Estorna e exclui uma movimentação de estoque
+    stock-movement-delete Estorna uma movimentação de estoque com lançamento compensatório
     stock            Exibe os saldos persistidos
     stock-report     Exibe quantidades e valor estimado do estoque
     stock-history    Exibe o histórico de um componente
@@ -2317,6 +2317,7 @@ fn initialize_database(options: &Options) -> Result<String> {
     let database_path = database_path(&options.data_dir);
     let connection = open_database(&database_path)?;
     apply_migrations(&connection)?;
+    transfer::ensure_daily_backup(&options.data_dir)?;
 
     Ok(match options.language {
         Language::English => format!(
@@ -2369,6 +2370,7 @@ fn run_data_command(options: &Options, command: Command) -> Result<String> {
     }
     let connection = open_database(&database_path)?;
     apply_migrations(&connection)?;
+    transfer::ensure_daily_backup(&options.data_dir)?;
 
     match command {
         Command::AddPart(input) => catalog::add_part(&connection, &input),
@@ -2419,7 +2421,7 @@ fn run_data_command(options: &Options, command: Command) -> Result<String> {
         } => inventory::delete_stock_balance(&connection, &part_identifier, &location),
         Command::DeleteStockLot { lot_id } => inventory::delete_stock_lot(&connection, lot_id),
         Command::DeleteStockMovement { movement_id } => {
-            inventory::delete_stock_movement(&connection, movement_id)
+            inventory::reverse_stock_movement(&connection, movement_id)
         }
         Command::Stock { search } => inventory::stock(&connection, search.as_deref()),
         Command::StockReport => inventory::report(&connection),
@@ -2638,6 +2640,16 @@ fn apply_migrations(connection: &Connection) -> Result<()> {
             .map_err(operation_error)?;
     }
 
+    if !migration_applied(connection, 13)? {
+        inventory::apply_reversal_migration(connection)?;
+        connection
+            .execute(
+                "INSERT INTO _partnest_migrations (version, name) VALUES (?1, ?2)",
+                params![13, "stock movement reversals"],
+            )
+            .map_err(operation_error)?;
+    }
+
     Ok(())
 }
 
@@ -2764,7 +2776,7 @@ mod tests {
                 row.get(0)
             })
             .expect("migration count should be available");
-        assert_eq!(migration_count, 12);
+        assert_eq!(migration_count, 13);
 
         fs::remove_dir_all(data_dir).expect("temporary directory should be removed");
     }
@@ -3200,7 +3212,7 @@ mod tests {
                 "2",
             ])
             .expect("issue movement should reverse")
-            .contains("Deleted stock movement")
+            .contains("Reversed stock movement 2 with compensating movement")
         );
         assert!(
             run([
@@ -3211,7 +3223,7 @@ mod tests {
                 "1",
             ])
             .expect("receipt movement should reverse")
-            .contains("Deleted stock movement")
+            .contains("Reversed stock movement 1 with compensating movement")
         );
         assert!(
             run([
@@ -3226,17 +3238,26 @@ mod tests {
             .expect("empty balance should delete")
             .contains("Deleted stock balance")
         );
-        assert!(
-            run([
-                "--data-dir",
-                &argument,
-                "part-delete",
-                "--part",
-                "PART-0001"
-            ])
-            .expect("unused part should delete")
-            .contains("Deleted part")
-        );
+        let error = run([
+            "--data-dir",
+            &argument,
+            "part-delete",
+            "--part",
+            "PART-0001",
+        ])
+        .expect_err("part with stock history should remain for audit");
+        assert!(error.to_string().contains("stock"), "{error}");
+        let history = run([
+            "--data-dir",
+            &argument,
+            "stock-history",
+            "--part",
+            "PART-0001",
+        ])
+        .expect("stock history should remain");
+        assert_eq!(history.matches("movement=").count(), 4);
+        assert!(history.contains("reversal_of=1"));
+        assert!(history.contains("reversed_by=3"));
         fs::remove_dir_all(data_dir).expect("temporary directory should be removed");
     }
 
