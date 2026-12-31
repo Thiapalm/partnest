@@ -122,6 +122,26 @@ symbol, aliases, tags e parâmetros; em `/movements` a busca também cobre local
 motivo, origem e dados de compra, e `type` filtra por `purchase`, `receipt`,
 `issue`, `transfer` ou `build-consumption`.
 
+A interface Web segue o modelo de telas da TUI: cada tela combina uma tabela
+selecionável com uma barra de ações composta por botões (os formulários de ação
+abrem em diálogos/modal, sem campo de comando CLI livre). As ações cobrem
+cadastro/importação/exportação de componentes, metadados do componente, todas
+as operações de estoque (incluindo histórico, conferência, relatório, exclusão
+de saldo/lote e transferência), placas/BOM (visualizar, verificar, relatório,
+gerar lista de compras e importar CSV/XML por caminho ou upload), montagens
+(planejar, preparar, reservar, consumir, perda, cancelar, status, excluir e
+relatório), movimentações (filtro, consulta de lista, status e estorno),
+exportação JSON/CSV/estoque, backup e restauração.
+
+Na Web, `/` foca a busca da tela, `1`–`5` alternam Componentes, Estoque,
+Placas/BOM, Montagens e Movimentação (`p`, `s`, `b` e `m` são atalhos diretos),
+`a` foca a barra de ações, `r` atualiza, `d` volta ao painel, `?` abre a ajuda,
+`Esc` fecha diálogos e as setas/`Home`/`End` selecionam linhas (`Enter` ou
+duplo clique abre o item). As tabelas podem ser ordenadas pelo cabeçalho; o
+tema claro/escuro fica no topo; a barra de status mostra o estado atual. Após
+uma ação, o link Voltar reaproveita a última URL da tela na sessão do
+navegador, preservando filtros, página e seleção.
+
 As listagens Web `/parts`, `/stock` e `/movements` são paginadas com navegação
 Anterior/Próxima preservando os filtros, e as APIs `GET /api/v1/parts`,
 `/api/v1/stock` e `/api/v1/movements` retornam o envelope
@@ -130,6 +150,23 @@ Anterior/Próxima preservando os filtros, e as APIs `GET /api/v1/parts`,
 `page_size` usa padrão 25 e é limitado à faixa 1..=100. O OpenAPI em
 `/api/v1/openapi.json` documenta todas as rotas, esquemas de requisição/
 resposta, parâmetros de filtro e paginação e respostas de sucesso/erro.
+
+Por padrão, o servidor escuta somente em `127.0.0.1`. Para acesso remoto,
+execute atrás de um proxy reverso com HTTPS e defina `PARTNEST_WEB_TOKEN`; o
+token é aceito como Bearer/Basic na API e como Basic no navegador (usuário
+livre, senha igual ao token) e passa a proteger todas as rotas, inclusive
+assets, `/health` e a API. Exemplo:
+
+```bash
+PARTNEST_WEB_TOKEN='troque-este-token' \
+  cargo run -- --data-dir ./data daemon --bind 127.0.0.1 --port 8080
+```
+
+Mutações `POST` rejeitam `Origin` de outro host e `Sec-Fetch-Site: cross-site`
+(proteção CSRF baseada em origem), e as respostas enviam CSP sem scripts/estilos
+inline, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff` e
+`Referrer-Policy: no-referrer`. Sem token, a interface continua aberta para uso
+local; não exponha o servidor diretamente em rede sem token e TLS.
 
 ## BOMs e montagens
 
@@ -249,8 +286,9 @@ cargo run -- --data-dir ./data backup --output ./backup.db
 A cada uso do banco, o PartNest cria no máximo um backup diário em
 `backups/partnest-YYYY-MM-DD.db` (em horário local, com checkpoint WAL antes
 da cópia). Também é possível restaurar um backup usando o comando `restore`:
-na Web, o painel inicial permite escolher um backup diário ou informar outro
-caminho; na TUI, `a` → Restaurar backup lista os backups diários ou oferece
+na Web, o diálogo Restaurar da barra superior e o painel inicial permitem
+escolher um backup diário ou informar outro caminho; na TUI, `a` → Restaurar
+backup lista os backups diários ou oferece
 informar outro caminho. Antes de substituir o banco, o `restore` grava um
 backup automático `partnest.pre-restore-<timestamp>.db`; ainda não há limpeza
 automática desses arquivos. Faça cópias antes de operações de manutenção e

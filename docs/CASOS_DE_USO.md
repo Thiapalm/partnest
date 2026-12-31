@@ -17,7 +17,12 @@ lista de pontos de atenção e lacunas observados.
   globais, `?`/`F1` exibe ajuda contextual e a paleta `:` executa comandos CLI
   equivalentes (exceto `tui`) dentro da TUI. As teclas `1..5` alternam apenas
   entre as telas.
-- **Web**: interface HTTP local serviços por `daemon` ou `serve`.
+- **Web**: interface HTTP local servida por `daemon` ou `serve`. Cada tela
+  combina uma tabela selecionável com uma barra de ações de botões (os
+  formulários abrem em diálogos/modal, sem campo de comando CLI livre), busca,
+  ordenação por cabeçalho, barra de status e tema claro/escuro; `?` exibe os
+  atalhos (`/` busca, `1`–`5` e `p`/`s`/`b`/`m` telas, `a` ações, `r`
+  atualizar, `d` painel, setas/`Home`/`End`/`Enter` na tabela).
 - **API**: endpoints JSON em `/api/v1/*` do mesmo servidor local.
 - **—**: operação não exposta diretamente naquela interface. Pode existir no
   domínio ou em outra interface.
@@ -93,6 +98,15 @@ lista de pontos de atenção e lacunas observados.
     servidor.
   - A TUI executa comandos da paleta `:` com o mesmo banco e idioma e aplica
     migrações pendentes ao carregar/atualizar os dados.
+  - O servidor Web escuta `127.0.0.1` por padrão. Para uso remoto, deve ficar
+    atrás de proxy reverso TLS e com `PARTNEST_WEB_TOKEN` definido; o token é
+    aceito como Bearer/Basic na API e Basic no navegador (usuário livre, senha
+    igual ao token) e protege todas as rotas, inclusive assets, `/health` e a
+    API. Sem token, continua aberto para uso local.
+  - Mutações `POST` rejeitam `Origin` de outro host e
+    `Sec-Fetch-Site: cross-site`; respostas incluem CSP sem scripts/estilos
+    inline, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff` e
+    `Referrer-Policy: no-referrer`.
 - **Resultado esperado:** TUI ou Web disponível no idioma escolhido, usando o
   diretório de dados selecionado; `/health` responde `ok`.
 - **Interfaces:** CLI (`tui`, `daemon`, `serve`), TUI, Web, API (`/health`).
@@ -119,9 +133,10 @@ lista de pontos de atenção e lacunas observados.
   - O CSV de estoque usa `part_number`, `location`, `quantity_on_hand`,
     `quantity_reserved`, `quantity_available`, `company_part_number`,
     `manufacturer_part_number`, `value` e `unit`.
-  - Na Web, o painel `/export` aceita `json`, `csv` (componentes) e
-    `stock-csv` (estoque); a API expõe `POST /api/v1/export` com os mesmos
-    formatos. Na TUI, `x` exporta CSV de componentes/estoque; o menu `a` →
+  - Na Web, o diálogo Exportar dados da barra superior e o painel inicial
+    aceitam `json`, `csv` (componentes) e `stock-csv` (estoque); as telas
+    Componentes e Estoque também expõem o botão Exportar CSV na barra de
+    ações. A API expõe `POST /api/v1/export` com os mesmos formatos. Na TUI, `x` exporta CSV de componentes/estoque; o menu `a` →
     Exportar JSON abre o wizard de exportação JSON, e a paleta `:` aceita o
     comando `export` completo.
 - **Resultado esperado:** Arquivo gravado no caminho informado e mensagem de
@@ -153,9 +168,10 @@ lista de pontos de atenção e lacunas observados.
   - A mensagem de `restore` informa o caminho do backup automático gerado; não
     há política automática de retenção/limpeza dos backups diários ou
     pré-restauração.
-  - Na Web, backup/restauração ficam no painel inicial: é possível restaurar
-    escolhendo um backup diário da lista ou informar outro caminho, e a
-    resposta retorna a mensagem do domínio; a API expõe `POST /api/v1/backup`
+  - Na Web, backup/restauração ficam no painel inicial e nos botões da barra
+    superior: é possível restaurar escolhendo um backup diário da lista ou
+    informar outro caminho (com confirmação), e a resposta retorna a mensagem
+    do domínio; a API expõe `POST /api/v1/backup`
     e `POST /api/v1/restore` com as mesmas regras. Na TUI, o menu `a` expõe
     Backup e Restaurar backup; quando há backups diários, Restaurar backup
     lista-os para seleção, confirma a substituição do banco e oferece
@@ -234,11 +250,47 @@ lista de pontos de atenção e lacunas observados.
     métodos, descrições, parâmetros de consulta (incluindo `search`, `type`,
     `page` e `page_size`), esquemas de requisição e de resposta de sucesso/erro,
     incluindo o campo `symbol` e os envelopes paginados.
-  - A API não possui autenticação própria; o servidor escuta localmente por
-    padrão.
+  - A API compartilha a proteção do servidor: escuta localmente por padrão e,
+    quando `PARTNEST_WEB_TOKEN` é definido, exige Bearer/Basic em todas as
+    rotas; mutações também rejeitam origem cruzada.
 - **Resultado esperado:** Dados retornados em JSON ou operação aplicada com
   mensagem de sucesso.
 - **Interfaces:** API.
+
+
+### UC-ADM-07 — Operar a interface Web por tabelas e barra de ações
+
+- **Ator:** Operador / administrador local ou remoto autenticado.
+- **Pré-condições:** Servidor Web em execução e banco inicializado.
+- **Fluxo principal:**
+  1. Navegar pelo painel (`/`), Componentes (`/parts`), Estoque (`/stock`),
+     Movimentações (`/movements`), Placas e BOMs (`/boards`) e Montagens
+     (`/builds`) pela barra lateral ou pelas abas superiores.
+  2. Selecionar uma linha da tabela com clique ou setas/`Home`/`End`; usar
+     `Enter` ou duplo clique para abrir o item. Clicar no cabeçalho ordena a
+     tabela localmente.
+  3. Usar os botões da barra de ações para abrir cada formulário em um
+     diálogo/modal; todas as ações de cadastro, manutenção, importação/
+     exportação, conferência, relatórios, compras, montagens, backup e
+     restauração estão disponíveis em botões nas telas correspondentes ou na
+     barra superior (Exportar JSON, Backup, Restaurar).
+  4. Focar a busca da tela com `/` (ou pelo campo de busca), filtrar/paginar e
+     executar a ação; confirmar operações destrutivas (exclusões e restauração)
+     no diálogo de confirmação. Após a ação, usar Voltar para retornar à última
+     URL da tela na sessão, preservando filtros, página e seleção.
+  5. Alternar tema claro/escuro no topo e consultar atalhos com `?` (ou botão
+     Ajuda); `r` recarrega a tela e `a` foca a barra de ações.
+- **Regras e limitações:**
+  - A barra de ações exibe botões; não há campo para digitar comandos CLI
+    livres na Web.
+  - A seleção e a última URL da tela são guardadas por `sessionStorage` do
+    navegador; a ordenação por cabeçalho é local e não altera a ordem
+    persistida.
+  - A proteção para acesso remoto segue UC-ADM-02: use token e TLS; sem token
+    o servidor é destinado a uso local.
+- **Resultado esperado:** Todas as operações acessíveis por botões em telas de
+  tabela, com filtros, paginação, seleção e feedback de status preservados.
+- **Interfaces:** Web.
 
 ---
 
@@ -612,7 +664,8 @@ lista de pontos de atenção e lacunas observados.
   1. Consultar saldos por componente/local com `stock` (opcionalmente
      `--search`) ou pela tela Estoque da TUI/Web.
   2. Consultar o histórico de um componente com
-     `stock-history --part IDENTIFICADOR`.
+     `stock-history --part IDENTIFICADOR`; na Web, o botão Histórico da barra
+     de ações da tela Estoque abre `/stock/history?part=...`.
   3. Consultar o feed consolidado de movimentações na TUI (tela Movimentação),
      na Web (`/movements`, com busca e filtro de tipo) ou na API
      (`GET /api/v1/movements?search=...&type=...`).
@@ -637,12 +690,13 @@ lista de pontos de atenção e lacunas observados.
     paginado, aceitando os filtros `search` e `type` e `page`/`page_size`;
     `GET /api/v1/stock?search=` e `GET /api/v1/parts?search=` usam a busca ampla
     do catálogo e o mesmo envelope paginado. A Web `/stock` e `/parts` também
-    paginam preservando `search`.
+    paginam preservando `search`, e `/stock/history?part=...` exibe o histórico
+    em tabela.
 - **Resultado esperado:** Lista de saldos, histórico do componente ou tabela
   cronológica de movimentações.
 - **Interfaces:** CLI (`stock`, `stock-history`), TUI (telas Estoque/
   Movimentação; `H` ou alias `V`/`v` na tela Estoque para histórico), Web
-  (`/stock`, `/movements`), API (`GET /api/v1/stock`,
+  (`/stock`, `/stock/history`, `/movements`), API (`GET /api/v1/stock`,
   `GET /api/v1/stock/history?part=...`, `GET /api/v1/movements`).
 
 ### UC-EST-06 — Gerar relatório de estoque e conciliar saldos
@@ -1353,6 +1407,7 @@ de operações que têm comando CLI.
 |---|---:|---:|---:|---:|
 | Inicializar/diagnosticar banco | ✅ `init`/`doctor` | — | ⚠️ `daemon`/`serve` inicializam | — |
 | Iniciar TUI/servidor/idioma | ✅ | — | — | — |
+| Operar UI Web (tabelas, botões, atalhos, tema, modais) | — | — | ✅ todas as telas; ações em botões | — |
 | Cadastrar/editar componente | ✅ | ✅ | ✅ | ✅ |
 | Importar/exportar catálogo CSV | ✅ | ✅ | ✅ | ✅ |
 | Buscar/listar/visualizar componente | ✅ | ✅ | ✅ `/parts?search=` paginado e detalhe | ✅ `GET /api/v1/parts?search=&page=&page_size=` com critérios amplos |
@@ -1390,9 +1445,9 @@ de operações que têm comando CLI.
 | Cancelar montagem | ✅ inclui `planned` | ✅ inclui status `planned` | ✅ `/build/cancel` inclui `planned` | ✅ `/api/v1/builds/cancel` inclui `planned` |
 | Excluir montagem não executada | ✅ | ✅ | ✅ `/build/delete` | ✅ `/api/v1/builds/delete` |
 | Relatório de montagem | ✅ | ✅ | ✅ | ✅ |
-| Exportar JSON | ✅ | ✅ via menu `a`/`:` | ✅ | ✅ |
-| Exportar CSV componentes/estoque | ✅ | ✅ | ✅ | ✅ |
-| Backup/restauração | ✅ | ✅ via menu `a`/`:` | ✅ | ✅ |
+| Exportar JSON | ✅ | ✅ via menu `a`/`:` | ✅ barra superior/painel | ✅ |
+| Exportar CSV componentes/estoque | ✅ | ✅ | ✅ barra de ações/barra superior | ✅ |
+| Backup/restauração | ✅ | ✅ via menu `a`/`:` | ✅ barra superior/painel + backups diários | ✅ |
 | Painel/indicadores | — | ✅ `d` | ✅ `/` | ⚠️ endpoints pontuais |
 
 ## 9. Pontos de atenção e lacunas observados
@@ -1405,6 +1460,22 @@ Não há lacunas funcionais abertas neste escopo: `/parts`, `/stock` e
 `/api/v1/openapi.json` documenta todas as rotas com esquemas e parâmetros.
 
 ### 9.2 Desalinhamentos entre TUI, CLI e Web/API
+
+A interface Web foi reformulada para operar como a TUI: telas em tabela com
+seleção de linha (clique, setas, `Home`/`End`, `Enter`/duplo clique),
+ordenação local por cabeçalho, barra de busca, barra de ações com botões que
+abrem os formulários em modais (sem campo de comando CLI livre), barra de
+status, tema claro/escuro e atalhos (`/`, `1`–`5`, `p`/`s`/`b`/`m`, `a`, `r`,
+`d`, `?`, `Esc`). Todas as ações de CLI/TUI/API passaram a ter botão/formulário
+Web, inclusive exportação CSV de componentes/estoque, histórico de estoque,
+metadados adicionais do componente, importação de BOM por caminho e
+visualização/verificação/relatório/lista de compras da BOM, planejamento e
+reserva de montagem e consulta de lista por ID em Movimentação. Os assets CSS/JS
+são externos (`/assets/app.css`, `/assets/app.js`), o CSS inline foi
+consolidado e o link Voltar após ações preserva a última URL/filtros/seleção da
+tela via `sessionStorage`. O servidor recebeu cabeçalhos de segurança/CSP,
+validação de origem em mutações e autenticação opcional por
+`PARTNEST_WEB_TOKEN` (Bearer/Basic) para uso remoto atrás de TLS.
 
 Os desalinhamentos específicos da TUI foram corrigidos: o painel de ações, o
 menu `a`, a ajuda `?`/`F1`, o teclado e o clique de mouse derivam do mesmo
@@ -1520,7 +1591,7 @@ importação/exportação CSV e JSON, busca, listagens e detalhes.
 
 ### 9.4 Cobertura de testes existente
 
-A suíte atual possui 170 testes automatizados cobrindo regras de catálogo,
+A suíte atual possui 172 testes automatizados cobrindo regras de catálogo,
 estoque, BOM, compras, montagens, exportação/backup/restauração, TUI e rotas
 Web/API. Entre eles estão testes do registro de ações/atalhos da TUI, menu `a`
 e ajuda, lista vinculada em Montagens, confirmação de exclusão, metadados de
@@ -1555,6 +1626,8 @@ limites, página além do fim, preservação de filtros e envelope), do campo
 revisados explícitos sem rede, da completude do OpenAPI (todas as rotas,
 esquemas, referências, parâmetros e paginação), do uso de substitutos aprovados
 em planejamento/reserva/consumo de montagem e da conclusão manual após perda
-sem reposição de reserva. Para revisão
+sem reposição de reserva, além dos testes Web de proteção por token/origem,
+cabeçalhos de segurança, assets externos e presença dos formulários/botões de
+ação em todas as telas. Para revisão
 funcional, os cenários deste documento podem ser usados como roteiro manual
 complementar, especialmente nos fluxos TUI/Web e nas lacunas listadas acima.

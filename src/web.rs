@@ -2,8 +2,9 @@ use std::{fmt::Write as _, net::SocketAddr, path::PathBuf, sync::Arc};
 
 use axum::{
     Form, Router,
-    extract::{Multipart, Query, State},
-    http::{StatusCode, header},
+    extract::{Multipart, Query, Request, State},
+    http::{HeaderName, HeaderValue, Method, StatusCode, header},
+    middleware::{self, Next},
     response::{Html, IntoResponse, Json, Response},
     routing::{get, post},
 };
@@ -36,6 +37,7 @@ struct AppState {
     data_dir: PathBuf,
     language: Language,
     distributors: distributors::DistributorSettings,
+    web_token: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -699,6 +701,27 @@ fn serve_with_distributors(
     port: u16,
     distributor_settings: distributors::DistributorSettings,
 ) -> Result<String> {
+    let web_token = std::env::var("PARTNEST_WEB_TOKEN")
+        .ok()
+        .filter(|value| !value.trim().is_empty());
+    serve_with_config(
+        data_dir,
+        language,
+        bind,
+        port,
+        distributor_settings,
+        web_token,
+    )
+}
+
+fn serve_with_config(
+    data_dir: PathBuf,
+    language: Language,
+    bind: &str,
+    port: u16,
+    distributor_settings: distributors::DistributorSettings,
+    web_token: Option<String>,
+) -> Result<String> {
     let address = format!("{bind}:{port}");
     let socket_address: SocketAddr = address
         .parse()
@@ -719,6 +742,7 @@ fn serve_with_distributors(
             data_dir,
             language,
             distributors: distributor_settings,
+            web_token,
         });
         let router = router(state);
         println!("PartNest web server listening on http://{actual_address}");
@@ -847,6 +871,7 @@ fn router(state: Arc<AppState>) -> Router {
         .route("/parameters/add", post(add_parameter))
         .route("/tags/add", post(add_tag))
         .route("/stock", get(stock))
+        .route("/stock/history", get(stock_history))
         .route("/movements", get(movements))
         .route("/stock/in", post(stock_in))
         .route("/stock/out", post(stock_out))
@@ -892,7 +917,149 @@ fn router(state: Arc<AppState>) -> Router {
         .route("/build/status", post(update_build_status))
         .route("/build/delete", post(delete_build))
         .route("/purchase/manual", post(manual_purchase))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            security_middleware,
+        ))
         .with_state(state)
+}
+
+fn decode_base64(input: &str) -> Option<Vec<u8>> {
+    let mut buffer = 0_u32;
+    let mut bits = 0_u32;
+    let mut output = Vec::new();
+    for byte in input.bytes() {
+        if byte == b'=' {
+            break;
+        }
+        let value = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        };
+        buffer = (buffer << 6) | u32::from(value);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            output.push(u8::try_from((buffer >> bits) & 0xFF).ok()?);
+        }
+    }
+    Some(output)
+}
+
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    left.iter()
+        .zip(right)
+        .fold(0_u8, |difference, (a, b)| difference | (a ^ b))
+        == 0
+}
+
+fn request_authorized(headers: &axum::http::HeaderMap, token: &str) -> bool {
+    let Some(value) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+    else {
+        return false;
+    };
+    if let Some(candidate) = value.strip_prefix("Bearer ") {
+        return constant_time_eq(candidate.as_bytes(), token.as_bytes());
+    }
+    if let Some(candidate) = value.strip_prefix("Basic ")
+        && let Some(decoded) = decode_base64(candidate)
+        && let Ok(credentials) = String::from_utf8(decoded)
+        && let Some((_, password)) = credentials.split_once(':')
+    {
+        return constant_time_eq(password.as_bytes(), token.as_bytes());
+    }
+    false
+}
+
+fn origin_matches_host(origin: &str, host: &str) -> bool {
+    let Some((_, authority)) = origin.split_once("://") else {
+        return false;
+    };
+    let authority = authority.split('/').next().unwrap_or(authority);
+    !authority.is_empty() && authority.eq_ignore_ascii_case(host)
+}
+
+fn add_security_headers(response: &mut Response) {
+    let headers = response.headers_mut();
+    headers.insert(
+        HeaderName::from_static("x-content-type-options"),
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        HeaderName::from_static("x-frame-options"),
+        HeaderValue::from_static("DENY"),
+    );
+    headers.insert(
+        HeaderName::from_static("referrer-policy"),
+        HeaderValue::from_static("no-referrer"),
+    );
+    headers.insert(
+        HeaderName::from_static("content-security-policy"),
+        HeaderValue::from_static(
+            "default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
+        ),
+    );
+}
+
+async fn security_middleware(
+    State(state): State<Arc<AppState>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if let Some(token) = &state.web_token
+        && !request_authorized(request.headers(), token)
+    {
+        let mut response = (StatusCode::UNAUTHORIZED, "Authentication required").into_response();
+        response.headers_mut().insert(
+            header::WWW_AUTHENTICATE,
+            HeaderValue::from_static("Basic realm=\"PartNest\""),
+        );
+        add_security_headers(&mut response);
+        return response;
+    }
+    let method = request.method().clone();
+    if !matches!(method, Method::GET | Method::HEAD | Method::OPTIONS) {
+        if let Some(origin) = request
+            .headers()
+            .get(header::ORIGIN)
+            .and_then(|value| value.to_str().ok())
+        {
+            let host = request
+                .headers()
+                .get(header::HOST)
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or("");
+            if !origin_matches_host(origin, host) {
+                let mut response =
+                    (StatusCode::FORBIDDEN, "Cross-site request rejected").into_response();
+                add_security_headers(&mut response);
+                return response;
+            }
+        }
+        if request
+            .headers()
+            .get("sec-fetch-site")
+            .and_then(|value| value.to_str().ok())
+            == Some("cross-site")
+        {
+            let mut response =
+                (StatusCode::FORBIDDEN, "Cross-site request rejected").into_response();
+            add_security_headers(&mut response);
+            return response;
+        }
+    }
+    let mut response = next.run(request).await;
+    add_security_headers(&mut response);
+    response
 }
 
 async fn health() -> &'static str {
@@ -3881,7 +4048,7 @@ async fn index(State(state): State<Arc<AppState>>) -> ResultHtml {
     } else {
         format!(
             "<label>{}<select name=\"input\" required>{daily_backup_options}</select></label>
-             <button type=\"submit\">{}</button>",
+             <button class=\"danger\" type=\"submit\">{}</button>",
             if pt {
                 "Backup diário para restaurar"
             } else {
@@ -3924,7 +4091,7 @@ async fn index(State(state): State<Arc<AppState>>) -> ResultHtml {
              </form>
              <form method=\"post\" action=\"/restore\">
                <label>{}<input name=\"input\" required></label>
-               <button type=\"submit\">{}</button>
+               <button class=\"danger\" type=\"submit\">{}</button>
              </form></section></div>",
             if pt {
                 "Banco de dados local e modo offline ativo."
@@ -4113,6 +4280,22 @@ async fn parts(State(state): State<Arc<AppState>>, Query(query): Query<SearchQue
             "Confirm registration"
         },
     );
+    let export_panel = action_panel(
+        if pt { "Exportar CSV" } else { "Export CSV" },
+        &format!(
+            "<form method=\"post\" action=\"/export\">
+               <input type=\"hidden\" name=\"format\" value=\"csv\">
+               <label>{}<input name=\"output\" required></label>
+               <button type=\"submit\">{}</button>
+             </form>",
+            if pt {
+                "Caminho do CSV"
+            } else {
+                "CSV output path"
+            },
+            if pt { "Exportar" } else { "Export" }
+        ),
+    );
     Ok(Html(page(
         &state,
         if pt { "Componentes" } else { "Parts" },
@@ -4128,7 +4311,7 @@ async fn parts(State(state): State<Arc<AppState>>, Query(query): Query<SearchQue
              <details class=\"panel\"><summary>{}</summary><form method=\"post\" action=\"/parts/import-upload\" enctype=\"multipart/form-data\">
                <label>{}<input name=\"file\" type=\"file\" accept=\".csv\" required></label>
                <button type=\"submit\">{}</button>
-             </form></details></div>
+             </form></details>{}</div>
              {}
              {}
              <p class=\"muted\">{}</p>",
@@ -4158,6 +4341,7 @@ async fn parts(State(state): State<Arc<AppState>>, Query(query): Query<SearchQue
             },
             if pt { "Arquivo CSV" } else { "CSV file" },
             if pt { "Importar" } else { "Import" },
+            export_panel,
             table,
             new_component_panel,
             if pt {
@@ -4444,6 +4628,89 @@ async fn part_view(
         );
     }
 
+    let add_panels = format!(
+        "{}{}{}{}",
+        action_panel(
+            if pt { "Adicionar alias" } else { "Add alias" },
+            &format!(
+                "<form method=\"post\" action=\"/aliases/add\">
+                   <input type=\"hidden\" name=\"part\" value=\"{part_attribute}\">
+                   <label>{}<input name=\"value\" required></label>
+                   <label>{}<input name=\"kind\" value=\"datasheet\"></label>
+                   <button type=\"submit\">{}</button>
+                 </form>",
+                "Alias",
+                if pt { "Tipo" } else { "Kind" },
+                if pt { "Adicionar alias" } else { "Add alias" }
+            ),
+        ),
+        action_panel(
+            if pt {
+                "Adicionar parâmetro"
+            } else {
+                "Add parameter"
+            },
+            &format!(
+                "<form method=\"post\" action=\"/parameters/add\">
+                   <input type=\"hidden\" name=\"part\" value=\"{part_attribute}\">
+                   <label>{}<input name=\"name\" required></label>
+                   <label>{}<input name=\"value\" required></label>
+                   <label>{}<input name=\"unit\"></label>
+                   <label>{}<input name=\"tolerance\"></label>
+                   <button type=\"submit\">{}</button>
+                 </form>",
+                if pt { "Nome" } else { "Name" },
+                if pt { "Valor" } else { "Value" },
+                if pt { "Unidade" } else { "Unit" },
+                if pt { "Tolerância" } else { "Tolerance" },
+                if pt {
+                    "Adicionar parâmetro"
+                } else {
+                    "Add parameter"
+                }
+            ),
+        ),
+        action_panel(
+            if pt { "Adicionar tag" } else { "Add tag" },
+            &format!(
+                "<form method=\"post\" action=\"/tags/add\">
+                   <input type=\"hidden\" name=\"part\" value=\"{part_attribute}\">
+                   <label>{}<input name=\"tag\" required></label>
+                   <button type=\"submit\">{}</button>
+                 </form>",
+                "Tag",
+                if pt { "Adicionar tag" } else { "Add tag" }
+            ),
+        ),
+        action_panel(
+            if pt {
+                "Adicionar referência"
+            } else {
+                "Add reference"
+            },
+            &format!(
+                "<form method=\"post\" action=\"/references/add\">
+                   <input type=\"hidden\" name=\"part\" value=\"{part_attribute}\">
+                   <label>{}<input name=\"reference_type\" value=\"datasheet\" required></label>
+                   <label>{}<input name=\"title\" required></label>
+                   <label>URL<input name=\"url\" type=\"url\"></label>
+                   <label>{}<input name=\"local_path\"></label>
+                   <label>{}<input name=\"description\"></label>
+                   <button type=\"submit\">{}</button>
+                 </form>",
+                if pt { "Tipo" } else { "Type" },
+                if pt { "Título" } else { "Title" },
+                if pt { "Caminho local" } else { "Local path" },
+                if pt { "Descrição" } else { "Description" },
+                if pt {
+                    "Adicionar referência"
+                } else {
+                    "Add reference"
+                }
+            ),
+        ),
+    );
+    let _ = write!(body, "{add_panels}");
     let empty = if pt {
         "Nenhum registro."
     } else {
@@ -5075,7 +5342,7 @@ fn part_maintenance_page(state: &AppState, part: &str, message: &str) -> Html<St
         state,
         "PartNest",
         &format!(
-            "<p>{}</p><p><a href=\"/parts/view?part={}\">{}</a></p>",
+            "<p>{}</p><p><a data-back-link href=\"/parts/view?part={}\">{}</a></p>",
             escape_html(message),
             escape_html(part),
             if matches!(state.language, Language::PortugueseBrazil) {
@@ -5191,7 +5458,7 @@ fn maintenance_page(state: &AppState, href: &str, message: &str) -> Html<String>
         state,
         "PartNest",
         &format!(
-            "<p>{}</p><p><a href=\"{}\">{}</a></p>",
+            "<p>{}</p><p><a data-back-link href=\"{}\">{}</a></p>",
             escape_html(message),
             escape_html(href),
             if matches!(state.language, Language::PortugueseBrazil) {
@@ -5352,79 +5619,93 @@ async fn stock(State(state): State<Arc<AppState>>, Query(query): Query<SearchQue
     let parts = part_options(&connection)?;
     let locations = location_options(&connection)?;
     let import_panels = format!(
-        "<div class=\"grid\">
-         <details class=\"panel\"><summary>{}</summary><form method=\"post\" action=\"/stock/import\">
-           <label>{}<input name=\"file\" required></label>
-           <button type=\"submit\">{}</button>
-         </form></details>
-         <details class=\"panel\"><summary>{}</summary><form method=\"post\" action=\"/stock/import-upload\" enctype=\"multipart/form-data\">
-           <label>{}<input name=\"file\" type=\"file\" accept=\".csv,.xml\" required></label>
-           <button type=\"submit\">{}</button>
-         </form></details></div>",
-        if pt {
-            "Importar estoque por caminho"
-        } else {
-            "Import stock by path"
-        },
-        if pt {
-            "Arquivo CSV ou XML"
-        } else {
-            "CSV or XML file"
-        },
-        if pt { "Importar" } else { "Import" },
-        if pt {
-            "Importar estoque por upload"
-        } else {
-            "Import stock by upload"
-        },
-        if pt {
-            "Arquivo CSV ou XML"
-        } else {
-            "CSV or XML file"
-        },
-        if pt { "Importar" } else { "Import" },
+        "{}{}",
+        action_panel(
+            if pt {
+                "Importar estoque por caminho"
+            } else {
+                "Import stock by path"
+            },
+            &format!(
+                "<form method=\"post\" action=\"/stock/import\">
+                   <label>{}<input name=\"file\" required></label>
+                   <button type=\"submit\">{}</button>
+                 </form>",
+                if pt {
+                    "Arquivo CSV ou XML"
+                } else {
+                    "CSV or XML file"
+                },
+                if pt { "Importar" } else { "Import" }
+            ),
+        ),
+        action_panel(
+            if pt {
+                "Importar estoque por upload"
+            } else {
+                "Import stock by upload"
+            },
+            &format!(
+                "<form method=\"post\" action=\"/stock/import-upload\" enctype=\"multipart/form-data\">
+                   <label>{}<input name=\"file\" type=\"file\" accept=\".csv,.xml\" required></label>
+                   <button type=\"submit\">{}</button>
+                 </form>",
+                if pt {
+                    "Arquivo CSV ou XML"
+                } else {
+                    "CSV or XML file"
+                },
+                if pt { "Importar" } else { "Import" }
+            ),
+        ),
     );
-    Ok(Html(page(
-        &state,
-        if pt { "Estoque" } else { "Stock" },
+    let extra_panels = format!(
+        "{}{}",
+        action_panel(
+            if pt { "Exportar CSV" } else { "Export CSV" },
+            &format!(
+                "<form method=\"post\" action=\"/export\">
+                   <input type=\"hidden\" name=\"format\" value=\"stock-csv\">
+                   <label>{}<input name=\"output\" required></label>
+                   <button type=\"submit\">{}</button>
+                 </form>",
+                if pt {
+                    "Caminho do CSV"
+                } else {
+                    "CSV output path"
+                },
+                if pt { "Exportar" } else { "Export" }
+            ),
+        ),
+        action_panel(
+            if pt { "Histórico" } else { "History" },
+            &format!(
+                "<form method=\"get\" action=\"/stock/history\">
+                   {}<button type=\"submit\">{}</button>
+                 </form>",
+                select_field(
+                    "part",
+                    if pt { "Componente" } else { "Component" },
+                    &parts,
+                    true
+                ),
+                if pt {
+                    "Consultar histórico"
+                } else {
+                    "Show history"
+                }
+            ),
+        ),
+    );
+    let stock_in_panel = action_panel(
+        if pt { "Entrada de estoque" } else { "Stock receipt" },
         &format!(
-            "<div class=\"toolbar\"><p>{}</p><form class=\"inline\" method=\"get\" action=\"/stock\">
-               <input name=\"search\" placeholder=\"{}\" value=\"{}\"><button type=\"submit\">{}</button>
-             </form></div>
-             <div class=\"toolbar\"><div>{}</div>
-               <form class=\"inline\" method=\"get\" action=\"/stock/reconcile\"><button type=\"submit\">{}</button></form>
-             </div>
-             {import_panels}
-             <div class=\"grid\">
-             <details class=\"panel\"><summary>{}</summary><form method=\"post\" action=\"/stock/in\">
+            "<form method=\"post\" action=\"/stock/in\">
                {}<label>{}<input name=\"quantity\" type=\"number\" step=\"any\" min=\"0\" required></label>
                {}<label>{}<input name=\"lot\"></label>
                <label>{}<input name=\"unit_cost\" type=\"number\" step=\"any\" min=\"0\"></label>
                <button type=\"submit\">{}</button>
-             </form></details>
-             <details class=\"panel\"><summary>{}</summary><form method=\"post\" action=\"/stock/out\">
-               {}<label>{}<input name=\"quantity\" type=\"number\" step=\"any\" min=\"0\" required></label>
-               {}<label>{}<input name=\"reason\"></label>
-               <button type=\"submit\">{}</button>
-             </form></details>
-             <details class=\"panel\"><summary>{}</summary><form method=\"post\" action=\"/stock/move\">
-               {}<label>{}<input name=\"quantity\" type=\"number\" step=\"any\" min=\"0\" required></label>
-               {}{}<button type=\"submit\">{}</button>
-             </form></details>
-             <details class=\"panel\"><summary>{}</summary><form method=\"post\" action=\"/stock/balance-delete\">
-               {}{}<button class=\"danger\" type=\"submit\">{}</button>
-             </form></details>
-             <details class=\"panel\"><summary>{}</summary><form method=\"post\" action=\"/stock/lot-delete\">
-               <label>{}<input name=\"lot_id\" type=\"number\" min=\"1\" required></label>
-               <button class=\"danger\" type=\"submit\">{}</button>
-             </form></details></div>",
-            if pt { "Movimentação e saldos" } else { "Stock movement and balances" },
-            if pt { "Pesquisar componente..." } else { "Search component..." },
-            escape_html(query.search.as_deref().unwrap_or("")),
-            if pt { "Pesquisar" } else { "Search" },
-            table,
-            if pt { "Conferir saldos" } else { "Reconcile balances" },
-            if pt { "Entrada de estoque" } else { "Stock receipt" },
+             </form>",
             select_field("part", if pt { "Componente" } else { "Component" }, &parts, true),
             if pt { "Quantidade" } else { "Quantity" },
             select_field("location", if pt { "Local" } else { "Location" }, &locations, true),
@@ -5434,40 +5715,182 @@ async fn stock(State(state): State<Arc<AppState>>, Query(query): Query<SearchQue
             } else {
                 "Unit cost (optional)"
             },
-            if pt { "Receber" } else { "Receive" },
-            if pt { "Saída de estoque" } else { "Stock issue" },
+            if pt { "Receber" } else { "Receive" }
+        ),
+    );
+    let stock_out_panel = action_panel(
+        if pt { "Saída de estoque" } else { "Stock issue" },
+        &format!(
+            "<form method=\"post\" action=\"/stock/out\">
+               {}<label>{}<input name=\"quantity\" type=\"number\" step=\"any\" min=\"0\" required></label>
+               {}<label>{}<input name=\"reason\"></label>
+               <button type=\"submit\">{}</button>
+             </form>",
             select_field("part", if pt { "Componente" } else { "Component" }, &parts, true),
             if pt { "Quantidade" } else { "Quantity" },
             select_field("location", if pt { "Local" } else { "Location" }, &locations, true),
             if pt { "Motivo (opcional)" } else { "Reason (optional)" },
-            if pt { "Retirar" } else { "Issue" },
-            if pt { "Transferência de estoque" } else { "Stock transfer" },
+            if pt { "Retirar" } else { "Issue" }
+        ),
+    );
+    let stock_move_panel = action_panel(
+        if pt {
+            "Transferência de estoque"
+        } else {
+            "Stock transfer"
+        },
+        &format!(
+            "<form method=\"post\" action=\"/stock/move\">
+               {}<label>{}<input name=\"quantity\" type=\"number\" step=\"any\" min=\"0\" required></label>
+               {}{}<button type=\"submit\">{}</button>
+             </form>",
             select_field("part", if pt { "Componente" } else { "Component" }, &parts, true),
             if pt { "Quantidade" } else { "Quantity" },
             select_field(
                 "from",
                 if pt { "Origem" } else { "From" },
                 &locations,
-                true,
+                true
             ),
             select_field(
                 "to",
                 if pt { "Destino" } else { "To" },
                 &locations,
-                true,
+                true
             ),
-            if pt { "Transferir" } else { "Transfer" },
-            if pt { "Excluir saldo zerado" } else { "Delete empty balance" },
-            select_field("part", if pt { "Componente" } else { "Component" }, &parts, true),
-            select_field("location", if pt { "Local" } else { "Location" }, &locations, true),
-            if pt { "Excluir saldo" } else { "Delete balance" },
-            if pt { "Excluir lote zerado" } else { "Delete empty lot" },
+            if pt { "Transferir" } else { "Transfer" }
+        ),
+    );
+    let stock_balance_panel = action_panel(
+        if pt {
+            "Excluir saldo zerado"
+        } else {
+            "Delete empty balance"
+        },
+        &format!(
+            "<form method=\"post\" action=\"/stock/balance-delete\">
+               {}{}<button class=\"danger\" type=\"submit\">{}</button>
+             </form>",
+            select_field(
+                "part",
+                if pt { "Componente" } else { "Component" },
+                &parts,
+                true
+            ),
+            select_field(
+                "location",
+                if pt { "Local" } else { "Location" },
+                &locations,
+                true
+            ),
+            if pt {
+                "Excluir saldo"
+            } else {
+                "Delete balance"
+            }
+        ),
+    );
+    let stock_lot_panel = action_panel(
+        if pt {
+            "Excluir lote zerado"
+        } else {
+            "Delete empty lot"
+        },
+        &format!(
+            "<form method=\"post\" action=\"/stock/lot-delete\">
+               <label>{}<input name=\"lot_id\" type=\"number\" min=\"1\" required></label>
+               <button class=\"danger\" type=\"submit\">{}</button>
+             </form>",
             if pt { "ID do lote" } else { "Lot ID" },
-            if pt { "Excluir lote" } else { "Delete lot" },
+            if pt { "Excluir lote" } else { "Delete lot" }
+        ),
+    );
+    let reconcile_label = if pt {
+        "Conferir saldos"
+    } else {
+        "Reconcile balances"
+    };
+    let search_value = escape_html(query.search.as_deref().unwrap_or(""));
+    Ok(Html(page(
+        &state,
+        if pt { "Estoque" } else { "Stock" },
+        &format!(
+            "<div class=\"toolbar\"><p>{}</p><form class=\"inline\" method=\"get\" action=\"/stock\">
+               <input name=\"search\" placeholder=\"{}\" value=\"{search_value}\"><button type=\"submit\">{}</button>
+             </form></div>
+             <div class=\"toolbar\">
+               <form class=\"inline\" method=\"get\" action=\"/stock/reconcile\"><button type=\"submit\">{reconcile_label}</button></form>
+               <a class=\"button secondary\" href=\"/reports/stock\">{}</a>
+             </div>
+             {import_panels}{extra_panels}{table}
+             <div class=\"grid\">{stock_in_panel}{stock_out_panel}{stock_move_panel}{stock_balance_panel}{stock_lot_panel}</div>",
+            if pt {
+                "Movimentação e saldos"
+            } else {
+                "Stock movement and balances"
+            },
+            if pt {
+                "Pesquisar componente..."
+            } else {
+                "Search component..."
+            },
+            if pt { "Pesquisar" } else { "Search" },
+            if pt { "Relatório de estoque" } else { "Stock report" },
         ),
     )))
 }
 
+async fn stock_history(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<PartViewQuery>,
+) -> ResultHtml {
+    let connection = connection(&state)?;
+    let pt = matches!(state.language, Language::PortugueseBrazil);
+    let history = inventory::history(&connection, &query.part)?;
+    let mut rows = String::new();
+    for line in history.lines() {
+        let (key, value) = line.split_once('=').unwrap_or((line, ""));
+        let _ = write!(
+            rows,
+            "<tr><td>{}</td><td>{}</td></tr>",
+            escape_html(key),
+            escape_html(value)
+        );
+    }
+    let body = if history.trim().is_empty() || history == "No stock movements found" {
+        format!(
+            "<div class=\"empty\">{}</div>",
+            if pt {
+                "Nenhuma movimentação para este componente."
+            } else {
+                "No stock movements for this component."
+            }
+        )
+    } else {
+        format!(
+            "<p class=\"muted\">{}</p><div class=\"table-wrap\"><table><thead><tr><th>{}</th><th>{}</th></tr></thead><tbody>{rows}</tbody></table></div>",
+            escape_html(&query.part),
+            if pt { "Campo" } else { "Field" },
+            if pt { "Valor" } else { "Value" }
+        )
+    };
+    Ok(Html(page(
+        &state,
+        if pt {
+            "Histórico de estoque"
+        } else {
+            "Stock history"
+        },
+        &format!(
+            "<p><a class=\"button secondary\" href=\"/stock\">← {}</a></p>{body}",
+            if pt {
+                "Voltar ao estoque"
+            } else {
+                "Back to stock"
+            }
+        ),
+    )))
+}
 fn movement_type_label(event_type: &str, pt: bool) -> &str {
     match (event_type, pt) {
         ("purchase", true) => "Compra",
@@ -5679,6 +6102,21 @@ async fn movements(
         )
     );
     let type_options = movement_type_options(selected_type.as_deref(), pt);
+    let extra_panel = action_panel(
+        if pt {
+            "Consultar lista por ID"
+        } else {
+            "Show list by ID"
+        },
+        &format!(
+            "<form method=\"get\" action=\"/bom/purchase-list\">
+               <label>{}<input name=\"list_id\" type=\"number\" min=\"1\" required></label>
+               <button type=\"submit\">{}</button>
+             </form>",
+            if pt { "ID da lista" } else { "List ID" },
+            if pt { "Consultar" } else { "Show" }
+        ),
+    );
     Ok(Html(page(
         &state,
         if pt { "Movimentação" } else { "Movements" },
@@ -5687,7 +6125,7 @@ async fn movements(
                <input name=\"search\" placeholder=\"{}\" value=\"{}\">
                <select name=\"type\" aria-label=\"{}\">{}</select>
                <button type=\"submit\">{}</button>
-             </form><a class=\"button\" href=\"/stock\">{}</a></div>{}
+             </form><a class=\"button\" href=\"/stock\">{}</a></div>{}{}
              <p class=\"muted\">{}</p>",
             if pt {
                 "Compras, chegadas e movimentações de estoque em uma única tabela."
@@ -5709,11 +6147,12 @@ async fn movements(
                 "Add movement"
             },
             table,
+            extra_panel,
             if pt {
                 "Ordens executadas e movimentos de estoque são preservados para auditoria."
             } else {
                 "Executed orders and stock movements are preserved for audit."
-            }
+            },
         ),
     )))
 }
@@ -5989,12 +6428,82 @@ fn boards_table(connection: &rusqlite::Connection, pt: bool) -> Result<String> {
     ))
 }
 
+#[allow(clippy::too_many_lines)]
 async fn boards(State(state): State<Arc<AppState>>) -> ResultHtml {
     let connection = connection(&state)?;
     let pt = matches!(state.language, Language::PortugueseBrazil);
     let table = boards_table(&connection, pt)?;
     let boards = board_options(&connection)?;
     let board_select = select_field("board", if pt { "Placa" } else { "Board" }, &boards, true);
+    let board_select_extra =
+        select_field("board", if pt { "Placa" } else { "Board" }, &boards, true);
+    let revision_input = format!(
+        "<label>{}<input name=\"revision\" required placeholder=\"A\"></label>",
+        if pt { "Revisão" } else { "Revision" }
+    );
+    let extra_actions = format!(
+        "{}{}{}{}{}{}",
+        action_panel(
+            if pt { "Visualizar BOM" } else { "View BOM" },
+            &format!(
+                "<form method=\"get\" action=\"/builds\">{board_select_extra}{revision_input}<button type=\"submit\">{}</button></form>",
+                if pt { "Abrir BOM" } else { "Open BOM" }
+            )
+        ),
+        action_panel(
+            if pt { "Verificar BOM" } else { "Check BOM" },
+            &format!(
+                "<form method=\"get\" action=\"/bom/check\">{board_select_extra}{revision_input}<button type=\"submit\">{}</button></form>",
+                if pt { "Verificar" } else { "Check" }
+            )
+        ),
+        action_panel(
+            if pt {
+                "Relatório da BOM"
+            } else {
+                "BOM report"
+            },
+            &format!(
+                "<form method=\"get\" action=\"/reports/bom\">{board_select_extra}{revision_input}<button type=\"submit\">{}</button></form>",
+                if pt { "Ver relatório" } else { "View report" }
+            )
+        ),
+        action_panel(
+            if pt {
+                "Lista de compras"
+            } else {
+                "Purchase list"
+            },
+            &format!(
+                "<form method=\"post\" action=\"/bom/purchase-list\">{board_select_extra}{revision_input}<button type=\"submit\">{}</button></form>",
+                if pt { "Gerar lista" } else { "Create list" }
+            )
+        ),
+        action_panel(
+            if pt {
+                "Importar BOM CSV por caminho"
+            } else {
+                "Import BOM CSV by path"
+            },
+            &format!(
+                "<form method=\"post\" action=\"/bom/import\">{board_select_extra}{revision_input}<label>{}<input name=\"file\" required></label><button type=\"submit\">{}</button></form>",
+                if pt { "Arquivo CSV" } else { "CSV file" },
+                if pt { "Importar" } else { "Import" }
+            ),
+        ),
+        action_panel(
+            if pt {
+                "Importar BOM XML por caminho"
+            } else {
+                "Import BOM XML by path"
+            },
+            &format!(
+                "<form method=\"post\" action=\"/bom/import-xml\">{board_select_extra}{revision_input}<label>{}<input name=\"file\" required></label><button type=\"submit\">{}</button></form>",
+                if pt { "Arquivo XML" } else { "XML file" },
+                if pt { "Importar XML" } else { "Import XML" }
+            ),
+        ),
+    );
     Ok(Html(page(
         &state,
         if pt {
@@ -6017,7 +6526,7 @@ async fn boards(State(state): State<Arc<AppState>>) -> ResultHtml {
              <details class=\"panel\"><summary>{}</summary><form method=\"post\" action=\"/bom/import-xml-upload\" enctype=\"multipart/form-data\">
                {}<label>{}<input name=\"revision\" required></label>
                <label>{}<input name=\"file\" type=\"file\" accept=\".xml\" required></label><button type=\"submit\">{}</button>
-             </form></details></div>",
+             </form></details></div>{extra_actions}",
             if pt { "Cadastro e importação de placas e BOMs" } else { "Board and BOM registration and import" },
             if pt { "Voltar ao painel" } else { "Back to dashboard" },
             table,
@@ -7026,6 +7535,36 @@ async fn builds(
         escape_html(query.board.as_deref().unwrap_or("")),
         escape_html(query.revision.as_deref().unwrap_or(""))
     );
+    let extra_actions = format!(
+        "{}{}",
+        action_panel(
+            if pt {
+                "Planejar montagem"
+            } else {
+                "Plan build"
+            },
+            &format!(
+                "<form method=\"get\" action=\"/build/plan\">{}{}<button type=\"submit\">{}</button></form>",
+                board_select,
+                revision_select,
+                if pt { "Planejar" } else { "Plan" }
+            )
+        ),
+        action_panel(
+            if pt {
+                "Reservar montagem"
+            } else {
+                "Reserve build"
+            },
+            &format!(
+                "<form method=\"post\" action=\"/build/reserve\">{}{}<label>{}<input name=\"quantity\" type=\"number\" step=\"1\" min=\"1\" required></label><button type=\"submit\">{}</button></form>",
+                board_select,
+                revision_select,
+                if pt { "Quantidade" } else { "Quantity" },
+                if pt { "Reservar" } else { "Reserve" }
+            )
+        ),
+    );
     Ok(Html(page(
         &state,
         if pt { "Montagens" } else { "Builds" },
@@ -7073,7 +7612,7 @@ async fn builds(
              </form></details>
              <details class=\"panel\"><summary>{}</summary><form method=\"post\" action=\"/build/cancel\">
                {}<button type=\"submit\">{}</button>
-             </form></details></div>",
+             </form></details></div>{extra_actions}",
             if pt {
                 "Planeje a montagem, compre o que faltar e registre o consumo"
             } else {
@@ -7395,251 +7934,258 @@ fn select_field(name: &str, label: &str, options: &str, required: bool) -> Strin
 }
 
 #[allow(clippy::too_many_lines)]
+fn action_panel(summary: &str, body: &str) -> String {
+    format!(
+        "<details class=\"panel\"><summary>{}</summary>{body}</details>",
+        escape_html(summary)
+    )
+}
+
+#[allow(clippy::too_many_lines)]
 fn page(state: &AppState, title: &str, body: &str) -> String {
     let pt = matches!(state.language, Language::PortugueseBrazil);
+    let daily_backups = crate::transfer::daily_backups(&state.data_dir);
+    let mut daily_restore = if daily_backups.is_empty() {
+        format!(
+            "<p class=\"muted\">{}</p>",
+            if pt {
+                "Nenhum backup diário disponível."
+            } else {
+                "No daily backups available."
+            }
+        )
+    } else {
+        let mut options = String::new();
+        for backup in &daily_backups {
+            let label = backup
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or_default();
+            let _ = write!(
+                options,
+                "<option value=\"{}\">{}</option>",
+                escape_html(&backup.to_string_lossy()),
+                escape_html(label)
+            );
+        }
+        format!(
+            "<form method=\"post\" action=\"/restore\">
+               <label>{}<select name=\"input\" required>{options}</select></label>
+               <button class=\"danger\" type=\"submit\">{}</button>
+             </form>",
+            if pt {
+                "Backup diário para restaurar"
+            } else {
+                "Daily backup to restore"
+            },
+            if pt {
+                "Restaurar backup diário"
+            } else {
+                "Restore daily backup"
+            }
+        )
+    };
+    if !daily_backups.is_empty() {
+        let _ = write!(
+            daily_restore,
+            "<p class=\"muted\">{}</p>",
+            if pt {
+                "Ou informe outro caminho no painel de restauração."
+            } else {
+                "Or inform another path in the restore form."
+            }
+        );
+    }
+    let help_shortcuts = if pt {
+        "<dt>/</dt><dd>Focar a busca da tela</dd>\
+         <dt>1-5</dt><dd>Componentes, Estoque, BOM, Montagens, Movimentação</dd>\
+         <dt>p s b m</dt><dd>Atalhos diretos para as telas principais</dd>\
+         <dt>a</dt><dd>Focar a barra de ações</dd>\
+         <dt>↑ ↓ Home End Enter</dt><dd>Selecionar linha da tabela e abrir</dd>\
+         <dt>r</dt><dd>Atualizar a tela</dd>\
+         <dt>d</dt><dd>Voltar ao painel</dd>\
+         <dt>?</dt><dd>Abrir esta ajuda</dd>\
+         <dt>Esc</dt><dd>Fechar diálogo ou sair do campo</dd>"
+    } else {
+        "<dt>/</dt><dd>Focus the screen search</dd>\
+         <dt>1-5</dt><dd>Parts, Stock, BOM, Builds, Movements</dd>\
+         <dt>p s b m</dt><dd>Direct shortcuts to the main screens</dd>\
+         <dt>a</dt><dd>Focus the action bar</dd>\
+         <dt>↑ ↓ Home End Enter</dt><dd>Select a table row and open it</dd>\
+         <dt>r</dt><dd>Refresh the screen</dd>\
+         <dt>d</dt><dd>Back to the dashboard</dd>\
+         <dt>?</dt><dd>Open this help</dd>\
+         <dt>Esc</dt><dd>Close a dialog or leave the field</dd>"
+    };
+    let nav = [
+        ("/", "⌂", if pt { "Painel" } else { "Dashboard" }),
+        ("/parts", "◈", if pt { "Componentes" } else { "Parts" }),
+        ("/stock", "▣", if pt { "Estoque" } else { "Stock" }),
+        (
+            "/movements",
+            "⇄",
+            if pt { "Movimentação" } else { "Movements" },
+        ),
+        (
+            "/boards",
+            "▤",
+            if pt {
+                "Placas e BOMs"
+            } else {
+                "Boards and BOMs"
+            },
+        ),
+        ("/builds", "⚙", if pt { "Montagens" } else { "Builds" }),
+    ];
+    let mut top_tabs = String::new();
+    for (href, _icon, label) in nav {
+        let _ = write!(top_tabs, "<a href=\"{href}\">{}</a>", escape_html(label));
+    }
     format!(
-         "<!doctype html><html lang=\"{}\"><head>
-          <meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">
-          <title>{} · PartNest</title>
-          <style>
-          :root {{
-            color-scheme: light;
-            --bg: #f4f7fb; --surface: #ffffff; --surface-alt: #eef3f8;
-            --text: #172033; --muted: #64748b; --border: #dbe3ee;
-            --primary: #365cf5; --primary-strong: #2443c7; --accent: #16a394;
-            --shadow: 0 18px 50px rgba(30, 45, 80, .10);
-          }}
-          :root[data-theme=\"dark\"] {{
-            color-scheme: dark;
-            --bg: #101522; --surface: #182131; --surface-alt: #202c40;
-            --text: #edf3ff; --muted: #9eabc0; --border: #334159;
-            --primary: #91a5ff; --primary-strong: #bdc8ff; --accent: #57d7c4;
-            --shadow: 0 18px 50px rgba(0, 0, 0, .28);
-          }}
-          * {{ box-sizing: border-box; }}
-          body {{ margin: 0; min-height: 100vh; background: var(--bg); color: var(--text);
-                  font: 13px/1.45 Inter, ui-sans-serif, system-ui, -apple-system, sans-serif; }}
-          .shell {{ max-width: 1440px; margin: 0 auto; padding: 22px; }}
-          .topbar {{ display: flex; justify-content: space-between; gap: 20px; align-items: center;
-                     margin-bottom: 22px; }}
-          .brand {{ display: flex; align-items: center; gap: 12px; color: var(--text); text-decoration: none; }}
-          .brand-mark {{ display: grid; place-items: center; width: 42px; height: 42px; border-radius: 13px;
-                         color: white; background: linear-gradient(135deg, var(--primary), var(--accent));
-                         font-weight: 800; box-shadow: var(--shadow); }}
-          .brand strong {{ display: block; font-size: 1.15rem; letter-spacing: -.02em; }}
-          .brand small {{ display: block; color: var(--muted); }}
-          .theme-tabs {{ display: inline-flex; gap: 4px; padding: 4px; border: 1px solid var(--border);
-                         border-radius: 12px; background: var(--surface); }}
-          .theme-tab {{ border: 0; background: transparent; color: var(--muted); padding: 7px 11px;
-                        border-radius: 8px; cursor: pointer; }}
-          .theme-tab.active {{ color: var(--text); background: var(--surface-alt); font-weight: 700; }}
-          .app-layout {{ display: grid; grid-template-columns: 220px minmax(0, 1fr); gap: 18px; }}
-          .sidebar {{ align-self: start; position: sticky; top: 22px; padding: 12px; border: 1px solid var(--border);
-                      border-radius: 16px; background: var(--surface); box-shadow: var(--shadow); }}
-          .sidebar-section {{ margin: 12px 8px 6px; color: var(--muted); font-size: .7rem;
-                              font-weight: 800; letter-spacing: .12em; text-transform: uppercase; }}
-          .sidebar a {{ display: flex; gap: 10px; align-items: center; padding: 10px 11px; margin: 3px 0;
-                        border-radius: 10px; color: var(--muted); text-decoration: none; font-weight: 650; }}
-          .sidebar a:hover, .sidebar a.active {{ color: var(--primary-strong); background: var(--surface-alt); }}
-          .sidebar .status {{ margin-top: 20px; padding: 11px; border: 1px solid var(--border);
-                              border-radius: 11px; color: var(--muted); font-size: .78rem; }}
-          main {{ min-width: 0; padding: 22px; border: 1px solid var(--border); border-radius: 16px;
-                  background: var(--surface); box-shadow: var(--shadow); }}
-          h1 {{ margin: 0 0 6px; font-size: clamp(1.35rem, 2.4vw, 1.85rem); letter-spacing: -.035em; }}
-          h2 {{ margin: 22px 0 10px; font-size: 1rem; letter-spacing: -.015em; }}
-          p {{ color: var(--muted); }}
-          a {{ color: var(--primary-strong); }}
-          .eyebrow {{ margin: 0 0 4px; color: var(--primary-strong); font-size: .78rem;
-                      font-weight: 800; letter-spacing: .1em; text-transform: uppercase; }}
-          .grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 12px; }}
-          .card {{ padding: 14px; border: 1px solid var(--border); border-radius: 12px;
-                   background: var(--surface); }}
-          .card h2 {{ margin-top: 0; }}
-          details.panel {{ margin: 14px 0; border: 1px solid var(--border); border-radius: 12px;
-                           background: var(--surface-alt); }}
-          details.panel summary {{ padding: 13px 15px; color: var(--text); cursor: pointer;
-                                   font-weight: 750; list-style: none; }}
-          details.panel summary::-webkit-details-marker {{ display: none; }}
-          details.panel summary::before {{ content: '+ '; color: var(--primary-strong); }}
-          details.panel[open] summary::before {{ content: '− '; }}
-          details.panel form {{ padding: 0 15px 15px; }}
-          .page-actions {{ display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
-                           margin: 0 0 16px; padding: 10px; border: 1px solid var(--border);
-                           border-radius: 12px; background: var(--surface-alt); }}
-          .action-label {{ color: var(--muted); font-size: .72rem; font-weight: 800;
-                           letter-spacing: .08em; text-transform: uppercase; margin-right: 4px; }}
-          .page-actions button {{ min-width: 0; padding: 7px 11px; }}
-          dialog.modal {{ width: min(760px, calc(100vw - 28px)); max-height: min(860px, calc(100vh - 28px));
-                          padding: 0; border: 1px solid var(--border); border-radius: 16px;
-                          color: var(--text); background: var(--surface); box-shadow: var(--shadow); }}
-          dialog.modal::backdrop {{ background: rgba(15, 23, 42, .56); backdrop-filter: blur(3px); }}
-          .modal-header {{ display: flex; align-items: center; justify-content: space-between;
-                           gap: 16px; padding: 15px 18px; border-bottom: 1px solid var(--border); }}
-          .modal-header h2 {{ margin: 0; font-size: 1rem; }}
-          .modal-close {{ min-width: 34px; width: 34px; height: 34px; padding: 0;
-                          border: 1px solid var(--border); color: var(--muted); background: var(--surface-alt); }}
-          dialog.modal form {{ padding: 18px; max-height: calc(100vh - 110px); overflow: auto; }}
-          dialog.modal form button[type=submit] {{ grid-column: 1 / -1; justify-self: start; }}
-          .confirm-button {{ position: sticky; bottom: 0; z-index: 1; min-width: 180px;
-                             box-shadow: 0 -8px 16px color-mix(in srgb, var(--surface) 85%, transparent); }}
-          form {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
-                 gap: 10px; align-items: end; }}
-          form.inline {{ display: flex; flex-wrap: wrap; align-items: center; }}
-          label {{ display: grid; gap: 5px; color: var(--muted); font-size: .78rem; font-weight: 650; }}
-          input, select, button {{ width: 100%; border: 1px solid var(--border); border-radius: 10px;
-                                   padding: 8px 10px; color: var(--text); background: var(--surface);
-                                   font: inherit; }}
-          input:focus, select:focus {{ outline: 3px solid color-mix(in srgb, var(--primary) 22%, transparent);
-                                       border-color: var(--primary); }}
-          button {{ width: auto; min-width: 88px; color: white; background: var(--primary);
-                    border-color: var(--primary); cursor: pointer; font-weight: 750; }}
-          button:hover {{ background: var(--primary-strong); }}
-          .danger {{ color: white; background: #c2414b; border-color: #c2414b; }}
-          .danger:hover {{ background: #9f2833; }}
-          .button {{ display: inline-flex; align-items: center; justify-content: center; width: auto;
-                     min-width: 84px; padding: 7px 10px; border: 1px solid var(--primary);
-                     border-radius: 10px; color: white; background: var(--primary);
-                     text-decoration: none; font-size: .78rem; font-weight: 750; }}
-          .button.secondary {{ color: var(--text); border-color: var(--border); background: var(--surface); }}
-          .button.secondary:hover {{ background: var(--surface-alt); }}
-          .muted {{ color: var(--muted); }}
-          pre {{ overflow: auto; max-height: 480px; padding: 16px; border: 1px solid var(--border); border-radius: 13px;
-                 color: var(--text); background: var(--surface-alt); white-space: pre-wrap; }}
-          .table-wrap {{ overflow-x: auto; border: 1px solid var(--border); border-radius: 12px; }}
-          table {{ width: 100%; border-collapse: collapse; table-layout: auto; font-variant-numeric: tabular-nums; }}
-          th, td {{ padding: 8px 10px; border-bottom: 1px solid var(--border); text-align: left; white-space: nowrap; }}
-          th {{ color: var(--muted); background: var(--surface-alt); font-size: .68rem; letter-spacing: .06em; text-transform: uppercase; }}
-          th:last-child, td:last-child {{ text-align: right; }}
-          td:last-child .button {{ margin-left: 5px; }}
-          tr:last-child td {{ border-bottom: 0; }}
-          tr:hover td {{ background: color-mix(in srgb, var(--primary) 5%, transparent); }}
-          .badge {{ display: inline-flex; align-items: center; padding: 3px 8px; border-radius: 999px;
-                    background: color-mix(in srgb, var(--accent) 15%, transparent); color: var(--accent);
-                    font-size: .75rem; font-weight: 800; }}
-          .empty {{ padding: 28px; border: 1px dashed var(--border); border-radius: 13px; color: var(--muted);
-                    text-align: center; }}
-          .toolbar {{ display: flex; justify-content: space-between; flex-wrap: wrap; gap: 9px;
-                      align-items: center; margin-bottom: 18px; }}
-          .toolbar p {{ margin: 0; }}
-          .table-wrap table {{ min-width: 680px; }}
-          .table-wrap td:nth-child(n+3), .table-wrap th:nth-child(n+3) {{ font-variant-numeric: tabular-nums; }}
-          .table-wrap td:last-child, .table-wrap th:last-child {{ width: 1%; white-space: nowrap; }}
-          .inline-form {{ display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }}
-          .inline-form input {{ width: auto; min-width: 110px; }}
-          .purchase-actions {{ display: grid; grid-template-columns: repeat(4, minmax(100px, 1fr)) auto;
-                               align-items: center; }}
-          .purchase-actions input, .purchase-actions select {{ width: 100%; min-width: 0; }}
-          @media (max-width: 800px) {{ .app-layout {{ grid-template-columns: 1fr; }}
-                                       .sidebar {{ position: static; display: flex; flex-wrap: wrap; gap: 4px; }}
-                                       .sidebar-section, .sidebar .status {{ width: 100%; }}
-                                       .sidebar a {{ flex: 1 1 140px; }} }}
-          @media (max-width: 650px) {{ .shell {{ padding: 13px; }} main {{ padding: 18px; }}
-                                       .topbar {{ align-items: flex-start; flex-direction: column; }} }}
-          </style><link rel=\"stylesheet\" href=\"/assets/app.css\"></head><body>
-          <div class=\"shell\">
-            <header class=\"topbar\">
-              <a class=\"brand\" href=\"/\"><span class=\"brand-mark\">P</span><span><strong>PartNest</strong><small>{}</small></span></a>
-              <div class=\"theme-tabs\" role=\"tablist\" aria-label=\"Theme\">
-                <button class=\"theme-tab\" type=\"button\" data-theme-tab=\"light\">☀ {}</button>
-                <button class=\"theme-tab\" type=\"button\" data-theme-tab=\"dark\">☾ {}</button>
-              </div>
-            </header>
-            <div class=\"app-layout\">
-              <aside class=\"sidebar\">
-                <div class=\"sidebar-section\">{}</div>
-                <a href=\"/\">⌂ <span>{}</span></a>
-                <div class=\"sidebar-section\">{}</div>
-                <a href=\"/parts\">◈ <span>{}</span></a>
-                <a href=\"/stock\">▣ <span>{}</span></a>
-                <a href=\"/movements\">⇄ <span>{}</span></a>
-                <div class=\"sidebar-section\">{}</div>
-                <a href=\"/boards\">▤ <span>{}</span></a>
-                <a href=\"/builds\">⚙ <span>{}</span></a>
-                <div class=\"sidebar-section\">{}</div>
-                <a href=\"/reports/stock\">◒ <span>{}</span></a>
-                <a href=\"/reports/build\">◴ <span>{}</span></a>
-                <div class=\"status\">● {}</div>
-              </aside>
-              <main><p class=\"eyebrow\">{}</p><h1>{}</h1>{}</main>
-            </div>
-          </div>
-          <script>
-            (() => {{
-              const root = document.documentElement;
-              const tabs = [...document.querySelectorAll('[data-theme-tab]')];
-              const apply = theme => {{
-                root.dataset.theme = theme;
-                localStorage.setItem('partnest-theme', theme);
-                tabs.forEach(tab => tab.classList.toggle('active', tab.dataset.themeTab === theme));
-              }};
-              tabs.forEach(tab => tab.addEventListener('click', () => apply(tab.dataset.themeTab)));
-              apply(localStorage.getItem('partnest-theme') || 'light');
-              document.querySelectorAll('.sidebar a').forEach(link => {{
-                link.classList.toggle('active', link.pathname === window.location.pathname);
-              }});
-              const main = document.querySelector('main');
-              const panels = [...document.querySelectorAll('details.panel')];
-              if (main && panels.length) {{
-                const actions = document.createElement('div');
-                actions.className = 'page-actions';
-                const label = document.createElement('span');
-                label.className = 'action-label';
-                label.textContent = document.documentElement.lang === 'pt-BR' ? 'Ações' : 'Actions';
-                actions.append(label);
-                main.insertBefore(actions, main.firstElementChild);
-                panels.forEach((panel, index) => {{
-                  const summary = panel.querySelector('summary');
-                  const form = panel.querySelector('form');
-                  if (!summary || !form) return;
-                  const modal = document.createElement('dialog');
-                  modal.className = 'modal';
-                  modal.id = `modal-${{panel.id || index}}`;
-                  const header = document.createElement('div');
-                  header.className = 'modal-header';
-                  const title = document.createElement('h2');
-                  title.textContent = summary.textContent.trim();
-                  const close = document.createElement('button');
-                  close.className = 'modal-close';
-                  close.type = 'button';
-                  close.setAttribute('aria-label', 'Close');
-                  close.textContent = '×';
-                  close.addEventListener('click', () => modal.close());
-                  header.append(title, close);
-                  modal.append(header, form);
-                  document.body.append(modal);
-                  const open = document.createElement('button');
-                  open.type = 'button';
-                  open.className = 'button secondary';
-                  open.textContent = summary.textContent.trim();
-                  open.addEventListener('click', () => modal.showModal());
-                  actions.append(open);
-                  panel.remove();
-                  if (window.location.hash === `#${{panel.id}}`) modal.showModal();
-                }});
-              }}
-            }})();
-          </script><script src=\"/assets/app.js\"></script></body></html>",
-        if pt { "pt-BR" } else { "en" },
-        escape_html(title),
-         if pt { "offline · banco local" } else { "offline · local database" },
-         if pt { "Claro" } else { "Light" },
-         if pt { "Escuro" } else { "Dark" },
-         if pt { "Navegação" } else { "Navigation" },
-         if pt { "Painel" } else { "Dashboard" },
-         if pt { "Inventário" } else { "Inventory" },
-         if pt { "Componentes" } else { "Parts" },
-         if pt { "Estoque" } else { "Stock" },
-         if pt { "Movimentação" } else { "Movements" },
-         if pt { "Engenharia" } else { "Engineering" },
-         if pt { "Placas e BOMs" } else { "Boards and BOMs" },
-         if pt { "Montagens" } else { "Builds" },
-         if pt { "Relatórios" } else { "Reports" },
-         if pt { "Estoque" } else { "Stock" },
-         if pt { "Montagens" } else { "Builds" },
-         if pt { "Offline · banco local" } else { "Offline · local database" },
-         "PartNest workspace",
-         escape_html(title),
-        body
+        r#"<!doctype html><html lang="{lang}"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{title} · PartNest</title>
+<link rel="stylesheet" href="/assets/app.css"></head><body>
+<div class="shell">
+  <header class="topbar">
+    <a class="brand" href="/"><span class="brand-mark">P</span><span><strong>PartNest</strong><small>{tagline}</small></span></a>
+    <nav class="top-tabs" aria-label="{nav_label}">{top_tabs}</nav>
+    <div class="global-actions">
+      <button class="button secondary" type="button" data-open-dialog="global-export-dialog">{export_json}</button>
+      <button class="button secondary" type="button" data-open-dialog="global-backup-dialog">{backup}</button>
+      <button class="button secondary" type="button" data-open-dialog="global-restore-dialog">{restore}</button>
+      <div class="theme-tabs" role="tablist" aria-label="Theme">
+        <button class="theme-tab" type="button" data-theme-tab="light">☀ {light}</button>
+        <button class="theme-tab" type="button" data-theme-tab="dark">☾ {dark}</button>
+      </div>
+    </div>
+  </header>
+  <div class="app-layout">
+    <aside class="sidebar">
+      <div class="sidebar-section">{nav_section}</div>
+      <a href="/">⌂ <span>{dashboard}</span></a>
+      <div class="sidebar-section">{inventory}</div>
+      <a href="/parts">◈ <span>{parts}</span></a>
+      <a href="/stock">▣ <span>{stock}</span></a>
+      <a href="/movements">⇄ <span>{movements}</span></a>
+      <div class="sidebar-section">{engineering}</div>
+      <a href="/boards">▤ <span>{boards}</span></a>
+      <a href="/builds">⚙ <span>{builds}</span></a>
+      <div class="sidebar-section">{reports}</div>
+      <a href="/reports/stock">◒ <span>{stock}</span></a>
+      <a href="/reports/build">◴ <span>{builds}</span></a>
+      <div class="status">● {offline}</div>
+    </aside>
+    <main>
+      <div class="screen-heading"><p class="eyebrow">PartNest workspace</p><h1>{title}</h1></div>
+      <div class="command-bar" data-command-bar><span class="action-label">{actions}</span></div>
+      <div class="screen-body">{body}</div>
+    </main>
+  </div>
+</div>
+<footer class="statusbar"><span class="status-message" data-status-message>{ready}</span><span>PartNest · {version}</span></footer>
+<dialog class="modal" id="global-export-dialog">
+  <div class="modal-header"><h2>{export_title}</h2><button class="modal-close" type="button" aria-label="Close" data-close-dialog>×</button></div>
+  <form method="post" action="/export">
+    <label>{format}<select name="format"><option value="json">JSON</option><option value="csv">{csv_parts}</option><option value="stock-csv">{csv_stock}</option></select></label>
+    <label>{output}<input name="output" required></label>
+    <button type="submit">{export_button}</button>
+  </form>
+</dialog>
+<dialog class="modal" id="global-backup-dialog">
+  <div class="modal-header"><h2>{backup_title}</h2><button class="modal-close" type="button" aria-label="Close" data-close-dialog>×</button></div>
+  <form method="post" action="/backup">
+    <label>{backup_output}<input name="output" required></label>
+    <button class="confirm-button" type="submit">{backup_button}</button>
+  </form>
+</dialog>
+<dialog class="modal" id="global-restore-dialog">
+  <div class="modal-header"><h2>{restore_title}</h2><button class="modal-close" type="button" aria-label="Close" data-close-dialog>×</button></div>
+  {daily_restore}
+  <form method="post" action="/restore">
+    <label>{restore_input}<input name="input" required></label>
+    <button class="danger" type="submit">{restore_button}</button>
+  </form>
+</dialog>
+<dialog class="modal" id="help-dialog">
+  <div class="modal-header"><h2>{help_title}</h2><button class="modal-close" type="button" aria-label="Close" data-close-dialog>×</button></div>
+  <dl class="help-list">{help_shortcuts}</dl>
+</dialog>
+<script src="/assets/app.js"></script></body></html>"#,
+        lang = if pt { "pt-BR" } else { "en" },
+        title = escape_html(title),
+        tagline = if pt {
+            "offline · banco local"
+        } else {
+            "offline · local database"
+        },
+        nav_label = if pt { "Navegação" } else { "Navigation" },
+        top_tabs = top_tabs,
+        export_json = if pt { "Exportar JSON" } else { "Export JSON" },
+        backup = "Backup",
+        restore = if pt { "Restaurar" } else { "Restore" },
+        light = if pt { "Claro" } else { "Light" },
+        dark = if pt { "Escuro" } else { "Dark" },
+        nav_section = if pt { "Navegação" } else { "Navigation" },
+        dashboard = if pt { "Painel" } else { "Dashboard" },
+        inventory = if pt { "Inventário" } else { "Inventory" },
+        parts = if pt { "Componentes" } else { "Parts" },
+        stock = if pt { "Estoque" } else { "Stock" },
+        movements = if pt { "Movimentação" } else { "Movements" },
+        engineering = if pt { "Engenharia" } else { "Engineering" },
+        boards = if pt {
+            "Placas e BOMs"
+        } else {
+            "Boards and BOMs"
+        },
+        builds = if pt { "Montagens" } else { "Builds" },
+        reports = if pt { "Relatórios" } else { "Reports" },
+        offline = if pt {
+            "Offline · banco local"
+        } else {
+            "Offline · local database"
+        },
+        actions = if pt { "Ações" } else { "Actions" },
+        body = body,
+        ready = if pt { "Pronto" } else { "Ready" },
+        export_title = if pt { "Exportar dados" } else { "Export data" },
+        format = if pt { "Formato" } else { "Format" },
+        csv_parts = if pt {
+            "CSV de componentes"
+        } else {
+            "Components CSV"
+        },
+        csv_stock = if pt { "CSV de estoque" } else { "Stock CSV" },
+        output = if pt {
+            "Caminho do arquivo de saída"
+        } else {
+            "Output file path"
+        },
+        export_button = if pt { "Exportar" } else { "Export" },
+        backup_title = if pt { "Criar backup" } else { "Create backup" },
+        backup_output = if pt {
+            "Caminho do arquivo de backup"
+        } else {
+            "Backup output path"
+        },
+        backup_button = if pt { "Criar backup" } else { "Create backup" },
+        restore_title = if pt {
+            "Restaurar backup"
+        } else {
+            "Restore backup"
+        },
+        restore_input = if pt {
+            "Caminho do backup de entrada"
+        } else {
+            "Backup input path"
+        },
+        restore_button = if pt { "Restaurar" } else { "Restore" },
+        help_title = if pt {
+            "Ajuda e atalhos"
+        } else {
+            "Help and shortcuts"
+        },
+        version = env!("CARGO_PKG_VERSION"),
     )
 }
 
@@ -7741,6 +8287,14 @@ mod tests {
         data_dir: &Path,
         distributor_settings: distributors::DistributorSettings,
     ) -> String {
+        spawn_web_server_with_config(data_dir, distributor_settings, None)
+    }
+
+    fn spawn_web_server_with_config(
+        data_dir: &Path,
+        distributor_settings: distributors::DistributorSettings,
+        web_token: Option<&str>,
+    ) -> String {
         let listener =
             std::net::TcpListener::bind(("127.0.0.1", 0)).expect("temporary port should bind");
         let port = listener
@@ -7749,13 +8303,15 @@ mod tests {
             .port();
         drop(listener);
         let directory = data_dir.to_path_buf();
+        let server_token = web_token.map(str::to_owned);
         thread::spawn(move || {
-            let _ = super::serve_with_distributors(
+            let _ = super::serve_with_config(
                 directory,
                 Language::English,
                 "127.0.0.1",
                 port,
                 distributor_settings,
+                server_token,
             );
         });
         let base = format!("http://127.0.0.1:{port}");
@@ -7764,7 +8320,11 @@ mod tests {
             .build()
             .expect("http client should build");
         for _ in 0..200 {
-            if let Ok(response) = client.get(format!("{base}/health")).send()
+            let mut request = client.get(format!("{base}/health"));
+            if let Some(token) = web_token {
+                request = request.header("Authorization", format!("Bearer {token}"));
+            }
+            if let Ok(response) = request.send()
                 && response.status().is_success()
             {
                 return base;
@@ -9849,5 +10409,286 @@ mod tests {
                 .get("status")
                 .is_some()
         );
+    }
+
+    #[test]
+    fn web_security_requires_token_and_rejects_cross_site_posts() {
+        let data_dir = temporary_directory();
+        let base = spawn_web_server_with_config(
+            &data_dir,
+            distributors::DistributorSettings::from_environment(),
+            Some("s3cret"),
+        );
+        let client = client();
+
+        let response = client
+            .get(format!("{base}/health"))
+            .send()
+            .expect("unauthenticated request should complete");
+        assert_eq!(response.status(), reqwest::StatusCode::UNAUTHORIZED);
+        assert!(
+            response
+                .headers()
+                .get("www-authenticate")
+                .and_then(|value| value.to_str().ok())
+                .is_some_and(|value| value.contains("Basic"))
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get("x-frame-options")
+                .and_then(|value| value.to_str().ok()),
+            Some("DENY")
+        );
+
+        let response = client
+            .get(format!("{base}/health"))
+            .header("Authorization", "Bearer wrong")
+            .send()
+            .expect("wrong token request should complete");
+        assert_eq!(response.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        let response = client
+            .get(format!("{base}/health"))
+            .header("Authorization", "Bearer s3cret")
+            .send()
+            .expect("bearer request should complete");
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            response.text().expect("health body should be readable"),
+            "ok"
+        );
+
+        let response = client
+            .get(format!("{base}/health"))
+            .header("Authorization", "Basic b3BlcmF0b3I6czNjcmV0")
+            .send()
+            .expect("basic auth request should complete");
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+
+        let payload = create_part_payload("PART-SECURE", "CMP-SECURE", "MPN-SECURE");
+        let response = client
+            .post(format!("{base}/api/v1/parts"))
+            .header("Authorization", "Bearer s3cret")
+            .header("Origin", "http://evil.example")
+            .json(&payload)
+            .send()
+            .expect("cross-origin request should complete");
+        assert_eq!(response.status(), reqwest::StatusCode::FORBIDDEN);
+        let body = response.text().expect("rejection body should be readable");
+        assert!(body.contains("Cross-site request rejected"), "{body}");
+
+        let response = client
+            .post(format!("{base}/api/v1/parts"))
+            .header("Authorization", "Bearer s3cret")
+            .header("Sec-Fetch-Site", "cross-site")
+            .json(&payload)
+            .send()
+            .expect("cross-site request should complete");
+        assert_eq!(response.status(), reqwest::StatusCode::FORBIDDEN);
+
+        let response = client
+            .post(format!("{base}/api/v1/parts"))
+            .header("Authorization", "Bearer s3cret")
+            .header("Origin", &base)
+            .header("Sec-Fetch-Site", "same-origin")
+            .json(&payload)
+            .send()
+            .expect("same-origin request should complete");
+        let body = success_body(response, "PART-SECURE");
+        assert!(body.contains("PART-SECURE"), "{body}");
+
+        fs::remove_dir_all(data_dir).expect("temporary directory should be removed");
+    }
+
+    #[allow(clippy::too_many_lines)]
+    #[test]
+    fn web_ui_renders_action_buttons_external_assets_and_security_headers() {
+        let data_dir = temporary_directory();
+        let base = spawn_web_server(&data_dir);
+        let client = client();
+
+        let response = client
+            .get(format!("{base}/"))
+            .send()
+            .expect("home page should load");
+        let csp = response
+            .headers()
+            .get("content-security-policy")
+            .and_then(|value| value.to_str().ok())
+            .expect("CSP should be present")
+            .to_owned();
+        assert!(csp.contains("default-src 'self'"), "{csp}");
+        assert!(csp.contains("script-src 'self'"), "{csp}");
+        assert!(csp.contains("frame-ancestors 'none'"), "{csp}");
+        assert_eq!(
+            response
+                .headers()
+                .get("x-content-type-options")
+                .and_then(|value| value.to_str().ok()),
+            Some("nosniff")
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get("referrer-policy")
+                .and_then(|value| value.to_str().ok()),
+            Some("no-referrer")
+        );
+        let home = response.text().expect("home body should be readable");
+        assert!(home.contains("data-command-bar"), "{home}");
+        assert!(home.contains("data-open-dialog=\"global-export-dialog\""));
+        assert!(home.contains("id=\"help-dialog\""));
+        assert!(home.contains("/assets/app.css"));
+        assert!(home.contains("/assets/app.js"));
+        assert!(!home.contains("<script>"));
+        assert!(!home.contains("style="));
+
+        let css = client
+            .get(format!("{base}/assets/app.css"))
+            .send()
+            .expect("css should load");
+        assert_eq!(css.status(), reqwest::StatusCode::OK);
+        let css = css.text().expect("css should be readable");
+        assert!(css.contains(".command-bar"), "{css}");
+        assert!(css.contains("dialog.modal"), "{css}");
+
+        let js = client
+            .get(format!("{base}/assets/app.js"))
+            .send()
+            .expect("js should load");
+        assert_eq!(js.status(), reqwest::StatusCode::OK);
+        let js = js.text().expect("js should be readable");
+        assert!(js.contains("partnest-last-screen"), "{js}");
+        assert!(js.contains("data-command-bar"), "{js}");
+
+        for (route, markers) in [
+            (
+                "/parts",
+                vec![
+                    "action=\"/parts/add\"",
+                    "action=\"/parts/import\"",
+                    "action=\"/parts/import-upload\"",
+                    "action=\"/export\"",
+                    "class=\"panel\"",
+                ],
+            ),
+            (
+                "/stock",
+                vec![
+                    "action=\"/stock/in\"",
+                    "action=\"/stock/out\"",
+                    "action=\"/stock/move\"",
+                    "action=\"/stock/balance-delete\"",
+                    "action=\"/stock/lot-delete\"",
+                    "action=\"/stock/import\"",
+                    "action=\"/stock/import-upload\"",
+                    "action=\"/stock/history\"",
+                    "action=\"/stock/reconcile\"",
+                    "action=\"/export\"",
+                    "href=\"/reports/stock\"",
+                ],
+            ),
+            (
+                "/boards",
+                vec![
+                    "action=\"/boards/add\"",
+                    "action=\"/bom/import\"",
+                    "action=\"/bom/import-xml\"",
+                    "action=\"/bom/import-upload\"",
+                    "action=\"/bom/import-xml-upload\"",
+                    "action=\"/bom/check\"",
+                    "action=\"/reports/bom\"",
+                    "action=\"/bom/purchase-list\"",
+                    "action=\"/builds\"",
+                ],
+            ),
+            (
+                "/builds",
+                vec![
+                    "action=\"/build/plan\"",
+                    "action=\"/build/prepare\"",
+                    "action=\"/build/reserve\"",
+                    "action=\"/build/consume\"",
+                    "action=\"/build/loss\"",
+                    "action=\"/build/cancel\"",
+                    "action=\"/bom/purchase-list\"",
+                    "action=\"/purchase/manual\"",
+                    "href=\"/reports/build\"",
+                ],
+            ),
+            (
+                "/movements",
+                vec!["action=\"/bom/purchase-list\"", "action=\"/movements\""],
+            ),
+        ] {
+            let response = client
+                .get(format!("{base}{route}"))
+                .send()
+                .expect("page should load");
+            let status = response.status();
+            let body = response.text().expect("page body should be readable");
+            assert!(status.is_success(), "{route} returned {status}: {body}");
+            assert!(body.contains("data-command-bar"), "{route}: {body}");
+            for marker in markers {
+                assert!(
+                    body.contains(marker),
+                    "{route} should include {marker}: {body}"
+                );
+            }
+        }
+
+        let response = post_json(
+            &client,
+            &format!("{base}/api/v1/parts"),
+            &create_part_payload("PART-ACTIONS", "CMP-ACTIONS", "MPN-ACTIONS"),
+        );
+        success_body(response, "PART-ACTIONS");
+        let part_page = client
+            .get(format!("{base}/parts/view?part=PART-ACTIONS"))
+            .send()
+            .expect("part view should load")
+            .text()
+            .expect("part view should be readable");
+        for marker in [
+            "action=\"/parts/update\"",
+            "action=\"/parts/lookup\"",
+            "action=\"/parts/delete\"",
+            "action=\"/aliases/add\"",
+            "action=\"/parameters/add\"",
+            "action=\"/tags/add\"",
+            "action=\"/references/add\"",
+        ] {
+            assert!(
+                part_page.contains(marker),
+                "part view should include {marker}: {part_page}"
+            );
+        }
+
+        let response = post_form(
+            &client,
+            &format!("{base}/stock/in"),
+            &[
+                ("part", "PART-ACTIONS"),
+                ("quantity", "1"),
+                ("location", "Drawer A"),
+            ],
+        );
+        let maintenance = success_body(response, "Added");
+        assert!(maintenance.contains("data-back-link"), "{maintenance}");
+
+        let history_page = client
+            .get(format!("{base}/stock/history?part=PART-ACTIONS"))
+            .send()
+            .expect("stock history should load")
+            .text()
+            .expect("stock history should be readable");
+        assert!(history_page.contains("Stock history"), "{history_page}");
+        assert!(
+            history_page.contains("<td>movement</td><td>receipt</td>"),
+            "{history_page}"
+        );
+
+        fs::remove_dir_all(data_dir).expect("temporary directory should be removed");
     }
 }
