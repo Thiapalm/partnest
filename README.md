@@ -124,7 +124,10 @@ motivo, origem e dados de compra, e `type` filtra por `purchase`, `receipt`,
 
 A interface Web segue o modelo de telas da TUI: cada tela combina uma tabela
 selecionável com uma barra de ações composta por botões (os formulários de ação
-abrem em diálogos/modal, sem campo de comando CLI livre). As ações cobrem
+abrem em diálogos/modal, sem campo de comando CLI livre). As ações de cada linha
+ficam em um menu suspenso (`⋯`) ao final da linha, com ações simples e acesso
+aos formulários de edição em diálogo, mantendo a altura das linhas uniforme e
+evitando formulários inline nas tabelas. As ações cobrem
 cadastro/importação/exportação de componentes, metadados do componente, todas
 as operações de estoque (incluindo histórico, conferência, relatório, exclusão
 de saldo/lote e transferência), placas/BOM (visualizar, verificar, relatório,
@@ -136,8 +139,9 @@ exportação JSON/CSV/estoque, backup e restauração.
 Na Web, `/` foca a busca da tela, `1`–`5` alternam Componentes, Estoque,
 Placas/BOM, Montagens e Movimentação (`p`, `s`, `b` e `m` são atalhos diretos),
 `a` foca a barra de ações, `r` atualiza, `d` volta ao painel, `?` abre a ajuda,
-`Esc` fecha diálogos e as setas/`Home`/`End` selecionam linhas (`Enter` ou
-duplo clique abre o item). As tabelas podem ser ordenadas pelo cabeçalho; o
+`Esc` fecha menus/diálogos e as setas/`Home`/`End` selecionam linhas (`Enter`
+ou duplo clique abre o item). As tabelas podem ser ordenadas pelo cabeçalho
+(colunas de ações não são ordenáveis); o
 tema claro/escuro fica no topo; a barra de status mostra o estado atual. Após
 uma ação, o link Voltar reaproveita a última URL da tela na sessão do
 navegador, preservando filtros, página e seleção.

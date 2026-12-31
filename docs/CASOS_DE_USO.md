@@ -268,12 +268,16 @@ lista de pontos de atenção e lacunas observados.
      (`/builds`) pela barra lateral ou pelas abas superiores.
   2. Selecionar uma linha da tabela com clique ou setas/`Home`/`End`; usar
      `Enter` ou duplo clique para abrir o item. Clicar no cabeçalho ordena a
-     tabela localmente.
-  3. Usar os botões da barra de ações para abrir cada formulário em um
-     diálogo/modal; todas as ações de cadastro, manutenção, importação/
-     exportação, conferência, relatórios, compras, montagens, backup e
-     restauração estão disponíveis em botões nas telas correspondentes ou na
-     barra superior (Exportar JSON, Backup, Restaurar).
+     tabela localmente (colunas de ações não são ordenáveis).
+  3. Abrir as ações da linha pelo menu suspenso `⋯` (um único botão por linha):
+     ações diretas como abrir/editar/excluir/estornar/alterar status e botões
+     que abrem formulários de edição em diálogo/modal, mantendo as linhas com
+     altura uniforme. Usar os botões da barra de ações para abrir cada
+     formulário da tela em um diálogo/modal; todas as ações de cadastro,
+     manutenção, importação/exportação, conferência, relatórios, compras,
+     montagens, backup e restauração estão disponíveis nos menus de linha, nos
+     botões das telas correspondentes ou na barra superior (Exportar JSON,
+     Backup, Restaurar).
   4. Focar a busca da tela com `/` (ou pelo campo de busca), filtrar/paginar e
      executar a ação; confirmar operações destrutivas (exclusões e restauração)
      no diálogo de confirmação. Após a ação, usar Voltar para retornar à última
@@ -282,14 +286,18 @@ lista de pontos de atenção e lacunas observados.
      Ajuda); `r` recarrega a tela e `a` foca a barra de ações.
 - **Regras e limitações:**
   - A barra de ações exibe botões; não há campo para digitar comandos CLI
-    livres na Web.
+    livres na Web. As ações de linha ficam em menus suspensos `⋯` (fechados
+    com `Esc`, clique fora ou rolagem), com posicionamento em viewport para não
+    serem cortados pela rolagem horizontal/vertical das tabelas; sem JS, o
+    `<details>` nativo continua abrindo o menu.
   - A seleção e a última URL da tela são guardadas por `sessionStorage` do
     navegador; a ordenação por cabeçalho é local e não altera a ordem
     persistida.
   - A proteção para acesso remoto segue UC-ADM-02: use token e TLS; sem token
     o servidor é destinado a uso local.
-- **Resultado esperado:** Todas as operações acessíveis por botões em telas de
-  tabela, com filtros, paginação, seleção e feedback de status preservados.
+- **Resultado esperado:** Todas as operações acessíveis por botões e menus de
+  linha em telas de tabela, com linhas uniformes, filtros, paginação, seleção e
+  feedback de status preservados.
 - **Interfaces:** Web.
 
 ---
@@ -1463,9 +1471,11 @@ Não há lacunas funcionais abertas neste escopo: `/parts`, `/stock` e
 
 A interface Web foi reformulada para operar como a TUI: telas em tabela com
 seleção de linha (clique, setas, `Home`/`End`, `Enter`/duplo clique),
-ordenação local por cabeçalho, barra de busca, barra de ações com botões que
-abrem os formulários em modais (sem campo de comando CLI livre), barra de
-status, tema claro/escuro e atalhos (`/`, `1`–`5`, `p`/`s`/`b`/`m`, `a`, `r`,
+ordenação local por cabeçalho (exceto colunas de ações), barra de busca, barra
+de ações com botões que abrem os formulários em modais (sem campo de comando
+CLI livre), ações de linha em menus suspensos `⋯` (com formulários de edição
+em diálogo para manter as linhas uniformes), barra de status, tema
+claro/escuro e atalhos (`/`, `1`–`5`, `p`/`s`/`b`/`m`, `a`, `r`,
 `d`, `?`, `Esc`). Todas as ações de CLI/TUI/API passaram a ter botão/formulário
 Web, inclusive exportação CSV de componentes/estoque, histórico de estoque,
 metadados adicionais do componente, importação de BOM por caminho e

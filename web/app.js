@@ -56,10 +56,55 @@
   // Open global dialogs from command bar buttons
   document.querySelectorAll('[data-open-dialog]').forEach(button => {
     button.addEventListener('click', () => {
+      const menu = button.closest('details.row-menu');
+      if (menu) menu.open = false;
       const dialog = document.getElementById(button.dataset.openDialog);
       if (dialog && typeof dialog.showModal === 'function') dialog.showModal();
     });
   });
+
+  // Row action dropdown menus positioned in the viewport so table scrolling
+  // and overflow never clip them.
+  root.classList.add('has-row-menu-js');
+  const rowMenus = [...document.querySelectorAll('details.row-menu')];
+  const closeRowMenus = except => {
+    rowMenus.forEach(menu => {
+      if (menu !== except && menu.open) menu.open = false;
+    });
+  };
+  const positionRowMenu = menu => {
+    const summary = menu.querySelector('summary');
+    const panel = menu.querySelector('.row-menu-panel');
+    if (!summary || !panel) return;
+    const rect = summary.getBoundingClientRect();
+    panel.style.left = '0px';
+    panel.style.top = '0px';
+    const panelRect = panel.getBoundingClientRect();
+    const margin = 8;
+    let left = rect.right - panelRect.width;
+    left = Math.max(margin, Math.min(left, window.innerWidth - panelRect.width - margin));
+    let top = rect.bottom + 4;
+    if (top + panelRect.height > window.innerHeight - margin) {
+      top = Math.max(margin, rect.top - panelRect.height - 4);
+    }
+    panel.style.left = `${left}px`;
+    panel.style.top = `${top}px`;
+  };
+  rowMenus.forEach(menu => {
+    menu.addEventListener('toggle', () => {
+      if (!menu.open) return;
+      closeRowMenus(menu);
+      positionRowMenu(menu);
+    });
+  });
+  document.addEventListener('click', event => {
+    if (!event.target.closest('details.row-menu')) closeRowMenus();
+  });
+  document.addEventListener('scroll', event => {
+    if (event.target instanceof Element && event.target.closest('.row-menu-panel')) return;
+    closeRowMenus();
+  }, true);
+  window.addEventListener('resize', () => closeRowMenus());
 
   // Close dialogs on backdrop click and restore focus to opener
   const dialogs = [...document.querySelectorAll('dialog')];
@@ -161,6 +206,7 @@
     if (!body) return;
     const headers = [...table.querySelectorAll('thead th')];
     headers.forEach((header, columnIndex) => {
+      if (header.classList.contains('no-sort')) return;
       if (header.querySelector('input, select, button, form')) return;
       header.classList.add('sortable');
       header.title = text('Clique para ordenar', 'Click to sort');
@@ -218,6 +264,7 @@
 
   tables.forEach(table => {
     table.tBodies[0]?.addEventListener('click', event => {
+      if (event.target.closest('details.row-menu, dialog')) return;
       const row = event.target.closest('tr');
       if (!row || !table.tBodies[0].contains(row)) return;
       const rows = selectableRows(table);
@@ -228,9 +275,10 @@
       }
     });
     table.tBodies[0]?.addEventListener('dblclick', event => {
+      if (event.target.closest('details.row-menu, dialog, a, button, input, select')) return;
       const row = event.target.closest('tr');
       if (!row) return;
-      const link = row.querySelector('a.button, a[href]');
+      const link = row.querySelector('a[href]');
       if (link) link.click();
     });
   });
@@ -252,6 +300,11 @@
 
   document.addEventListener('keydown', event => {
     if (event.metaKey || event.ctrlKey || event.altKey) return;
+    if (event.key === 'Escape' && rowMenus.some(menu => menu.open)) {
+      closeRowMenus();
+      event.preventDefault();
+      return;
+    }
     if (anyDialogOpen()) return;
     if (isTyping(event.target)) {
       if (event.key === 'Escape') event.target.blur();

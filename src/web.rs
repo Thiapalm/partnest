@@ -3915,6 +3915,60 @@ fn text_table(raw: &str, headers: &[&str], empty_message: &str) -> String {
     html
 }
 
+fn row_menu(pt: bool, items: &str) -> String {
+    let label = if pt {
+        "Ações da linha"
+    } else {
+        "Row actions"
+    };
+    format!(
+        "<details class=\"row-menu\"><summary aria-label=\"{label}\" title=\"{label}\">⋯</summary><div class=\"row-menu-panel\">{items}</div></details>"
+    )
+}
+
+fn menu_link(href: &str, label: &str) -> String {
+    format!(
+        "<a class=\"menu-item\" href=\"{}\">{}</a>",
+        escape_html(href),
+        escape_html(label)
+    )
+}
+
+fn menu_dialog_button(dialog_id: &str, label: &str) -> String {
+    format!(
+        "<button class=\"menu-item\" type=\"button\" data-open-dialog=\"{}\">{}</button>",
+        escape_html(dialog_id),
+        escape_html(label)
+    )
+}
+
+fn menu_dialog_button_disabled(dialog_id: &str, label: &str, disabled: bool) -> String {
+    format!(
+        "<button class=\"menu-item\" type=\"button\" data-open-dialog=\"{}\"{}>{}</button>",
+        escape_html(dialog_id),
+        if disabled { " disabled" } else { "" },
+        escape_html(label)
+    )
+}
+
+fn menu_form(action: &str, hidden: &str, label: &str, danger: bool) -> String {
+    format!(
+        "<form class=\"menu-form\" method=\"post\" action=\"{}\">{hidden}<button class=\"menu-item{}\" type=\"submit\">{}</button></form>",
+        escape_html(action),
+        if danger { " danger" } else { "" },
+        escape_html(label)
+    )
+}
+
+fn action_dialog(id: &str, title: &str, pt: bool, form: &str) -> String {
+    let close = if pt { "Fechar" } else { "Close" };
+    format!(
+        "<dialog class=\"modal\" id=\"{}\"><div class=\"modal-header\"><h2>{}</h2><button class=\"modal-close\" type=\"button\" aria-label=\"{close}\" data-close-dialog>×</button></div>{form}</dialog>",
+        escape_html(id),
+        escape_html(title),
+    )
+}
+
 fn parts_table(rows: &[ApiPart], pt: bool) -> String {
     if rows.is_empty() {
         return format!(
@@ -3951,11 +4005,17 @@ fn parts_table(rows: &[ApiPart], pt: bool) -> String {
     }
     html.push_str("</tr></thead><tbody>");
     for row in rows {
+        let open_href = format!("/parts/view?part={}", row.part_number);
+        let edit_href = format!("/parts/view?part={}#component-edit", row.part_number);
+        let actions = format!(
+            "{}{}",
+            menu_link(&open_href, if pt { "Abrir" } else { "Open" }),
+            menu_link(&edit_href, if pt { "Editar" } else { "Edit" })
+        );
         let _ = write!(
             html,
             "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{} {}</td><td>{}</td><td>{}</td><td>{}</td>\
-             <td><a class=\"button secondary\" href=\"/parts/view?part={}\">{}</a>\
-             <a class=\"button secondary\" href=\"/parts/view?part={}#component-edit\">{}</a></td></tr>",
+             <td class=\"row-actions\">{}</td></tr>",
             escape_html(&row.part_number),
             escape_html(&row.company_part_number),
             escape_html(&row.manufacturer),
@@ -3966,10 +4026,7 @@ fn parts_table(rows: &[ApiPart], pt: bool) -> String {
             escape_html(row.footprint.as_deref().unwrap_or("")),
             escape_html(row.symbol.as_deref().unwrap_or("")),
             escape_html(&row.currency),
-            escape_html(&row.part_number),
-            if pt { "Abrir" } else { "Open" },
-            escape_html(&row.part_number),
-            if pt { "Editar" } else { "Edit" }
+            row_menu(pt, &actions)
         );
     }
     html.push_str("</tbody></table></div>");
@@ -3986,12 +4043,13 @@ async fn index(State(state): State<Arc<AppState>>) -> ResultHtml {
     let pt = matches!(state.language, Language::PortugueseBrazil);
     let connection = connection(&state)?;
     let metrics = dashboard_metrics(&connection)?;
+    let open = if pt { "Abrir" } else { "Open" };
     let overview = format!(
-        "<div class=\"table-wrap\"><table><thead><tr><th>{}</th><th>{}</th><th>{}</th><th>{}</th></tr></thead><tbody>\
-         <tr><td>{}</td><td><span class=\"badge\">{}</span></td><td>{}</td><td><a class=\"button secondary\" href=\"/parts\">{}</a></td></tr>\
-         <tr><td>{}</td><td><span class=\"badge\">{}</span></td><td>{}</td><td><a class=\"button secondary\" href=\"/stock\">{}</a></td></tr>\
-         <tr><td>{}</td><td><span class=\"badge\">{}</span></td><td>{}</td><td><a class=\"button secondary\" href=\"/boards\">{}</a></td></tr>\
-         <tr><td>{}</td><td><span class=\"badge\">{}</span></td><td>{}</td><td><a class=\"button secondary\" href=\"/reports/build\">{}</a></td></tr>\
+        "<div class=\"table-wrap\"><table><thead><tr><th>{}</th><th>{}</th><th>{}</th><th class=\"no-sort\">{}</th></tr></thead><tbody>\
+         <tr><td>{}</td><td><span class=\"badge\">{}</span></td><td>{}</td><td class=\"row-actions\">{}</td></tr>\
+         <tr><td>{}</td><td><span class=\"badge\">{}</span></td><td>{}</td><td class=\"row-actions\">{}</td></tr>\
+         <tr><td>{}</td><td><span class=\"badge\">{}</span></td><td>{}</td><td class=\"row-actions\">{}</td></tr>\
+         <tr><td>{}</td><td><span class=\"badge\">{}</span></td><td>{}</td><td class=\"row-actions\">{}</td></tr>\
          </tbody></table></div>",
         if pt { "Módulo" } else { "Module" },
         if pt { "Estado" } else { "Status" },
@@ -4004,7 +4062,7 @@ async fn index(State(state): State<Arc<AppState>>) -> ResultHtml {
             "Catalog ready"
         },
         metrics.0,
-        if pt { "Abrir" } else { "Open" },
+        row_menu(pt, &menu_link("/parts", open)),
         if pt { "Estoque" } else { "Stock" },
         if pt {
             "Itens disponíveis"
@@ -4012,15 +4070,15 @@ async fn index(State(state): State<Arc<AppState>>) -> ResultHtml {
             "Available items"
         },
         metrics.1,
-        if pt { "Abrir" } else { "Open" },
+        row_menu(pt, &menu_link("/stock", open)),
         if pt { "Compras" } else { "Purchasing" },
         if pt { "Listas abertas" } else { "Open lists" },
         metrics.2,
-        if pt { "Abrir" } else { "Open" },
+        row_menu(pt, &menu_link("/boards", open)),
         if pt { "Montagens" } else { "Builds" },
         if pt { "Ordens ativas" } else { "Active orders" },
         metrics.3,
-        if pt { "Abrir" } else { "Open" },
+        row_menu(pt, &menu_link("/reports/build", open)),
     );
     let daily_backups = crate::transfer::daily_backups(&state.data_dir);
     let mut daily_backup_options = String::new();
@@ -4481,6 +4539,8 @@ async fn part_view(
         if pt { "Consultar" } else { "Look up" },
     );
     let delete_label = if pt { "Excluir" } else { "Delete" };
+    let edit_label = if pt { "Editar" } else { "Edit" };
+    let mut metadata_dialogs = String::new();
     let mut aliases = String::new();
     let mut statement = connection
         .prepare(
@@ -4500,18 +4560,41 @@ async fn part_view(
         .map_err(operation_error)?
     {
         let (id, value, kind) = row.map_err(operation_error)?;
-        let _ = write!(
-            aliases,
-            "<tr><td><form class=\"inline-form\" method=\"post\" action=\"/parts/alias/update\">
-             <input type=\"hidden\" name=\"id\" value=\"{id}\"><input type=\"hidden\" name=\"part\" value=\"{part_attribute}\">
-             <input name=\"value\" value=\"{}\" required></td><td><input name=\"kind\" value=\"{}\" required>
-             <button type=\"submit\">{}</button></form>
-             <form class=\"inline-form\" method=\"post\" action=\"/parts/alias/delete\">
-             <input type=\"hidden\" name=\"id\" value=\"{id}\"><input type=\"hidden\" name=\"part\" value=\"{part_attribute}\">
-             <button class=\"danger\" type=\"submit\">{delete_label}</button></form></td></tr>",
+        let dialog_id = format!("alias-edit-{id}");
+        let form = format!(
+            "<form method=\"post\" action=\"/parts/alias/update\">
+               <input type=\"hidden\" name=\"id\" value=\"{id}\">
+               <input type=\"hidden\" name=\"part\" value=\"{part_attribute}\">
+               <label>Alias<input name=\"value\" value=\"{}\" required></label>
+               <label>{}<input name=\"kind\" value=\"{}\" required></label>
+               <button type=\"submit\">{}</button>
+             </form>",
             escape_html(&value),
+            if pt { "Tipo" } else { "Kind" },
             escape_html(&kind),
             if pt { "Salvar" } else { "Save" }
+        );
+        metadata_dialogs.push_str(&action_dialog(
+            &dialog_id,
+            if pt { "Editar alias" } else { "Edit alias" },
+            pt,
+            &form,
+        ));
+        let hidden = format!(
+            "<input type=\"hidden\" name=\"id\" value=\"{id}\">
+             <input type=\"hidden\" name=\"part\" value=\"{part_attribute}\">"
+        );
+        let actions = format!(
+            "{}{}",
+            menu_dialog_button(&dialog_id, edit_label),
+            menu_form("/parts/alias/delete", &hidden, delete_label, true)
+        );
+        let _ = write!(
+            aliases,
+            "<tr><td>{}</td><td>{}</td><td class=\"row-actions\">{}</td></tr>",
+            escape_html(&value),
+            escape_html(&kind),
+            row_menu(pt, &actions)
         );
     }
 
@@ -4536,21 +4619,54 @@ async fn part_view(
         .map_err(operation_error)?
     {
         let (id, name, value, unit, tolerance) = row.map_err(operation_error)?;
+        let dialog_id = format!("parameter-edit-{id}");
+        let form = format!(
+            "<form method=\"post\" action=\"/parts/parameter/update\">
+               <input type=\"hidden\" name=\"id\" value=\"{id}\">
+               <input type=\"hidden\" name=\"part\" value=\"{part_attribute}\">
+               <label>{}<input name=\"name\" value=\"{}\" required></label>
+               <label>{}<input name=\"value\" value=\"{}\" required></label>
+               <label>{}<input name=\"unit\" value=\"{}\"></label>
+               <label>{}<input name=\"tolerance\" value=\"{}\"></label>
+               <button type=\"submit\">{}</button>
+             </form>",
+            if pt { "Nome" } else { "Name" },
+            escape_html(&name),
+            if pt { "Valor" } else { "Value" },
+            escape_html(&value),
+            if pt { "Unidade" } else { "Unit" },
+            escape_html(unit.as_deref().unwrap_or("")),
+            if pt { "Tolerância" } else { "Tolerance" },
+            escape_html(tolerance.as_deref().unwrap_or("")),
+            if pt { "Salvar" } else { "Save" }
+        );
+        metadata_dialogs.push_str(&action_dialog(
+            &dialog_id,
+            if pt {
+                "Editar parâmetro"
+            } else {
+                "Edit parameter"
+            },
+            pt,
+            &form,
+        ));
+        let hidden = format!(
+            "<input type=\"hidden\" name=\"id\" value=\"{id}\">
+             <input type=\"hidden\" name=\"part\" value=\"{part_attribute}\">"
+        );
+        let actions = format!(
+            "{}{}",
+            menu_dialog_button(&dialog_id, edit_label),
+            menu_form("/parts/parameter/delete", &hidden, delete_label, true)
+        );
         let _ = write!(
             parameters,
-            "<tr><td><form class=\"inline-form\" method=\"post\" action=\"/parts/parameter/update\">
-             <input type=\"hidden\" name=\"id\" value=\"{id}\"><input type=\"hidden\" name=\"part\" value=\"{part_attribute}\">
-             <input name=\"name\" value=\"{}\" required></td><td><input name=\"value\" value=\"{}\" required></td>
-             <td><input name=\"unit\" value=\"{}\"></td><td><input name=\"tolerance\" value=\"{}\">
-             <button type=\"submit\">{}</button></form>
-             <form class=\"inline-form\" method=\"post\" action=\"/parts/parameter/delete\">
-             <input type=\"hidden\" name=\"id\" value=\"{id}\"><input type=\"hidden\" name=\"part\" value=\"{part_attribute}\">
-             <button class=\"danger\" type=\"submit\">{delete_label}</button></form></td></tr>",
+            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td class=\"row-actions\">{}</td></tr>",
             escape_html(&name),
             escape_html(&value),
             escape_html(unit.as_deref().unwrap_or("")),
             escape_html(tolerance.as_deref().unwrap_or("")),
-            if pt { "Salvar" } else { "Save" }
+            row_menu(pt, &actions)
         );
     }
 
@@ -4562,24 +4678,45 @@ async fn part_view(
              ORDER BY tag",
         )
         .map_err(operation_error)?;
-    for row in statement
+    for (index, row) in statement
         .query_map([&part_number], |row| row.get::<_, String>(0))
         .map_err(operation_error)?
+        .enumerate()
     {
         let tag = row.map_err(operation_error)?;
+        let dialog_id = format!("tag-edit-{index}");
+        let form = format!(
+            "<form method=\"post\" action=\"/parts/tag/update\">
+               <input type=\"hidden\" name=\"part\" value=\"{part_attribute}\">
+               <input type=\"hidden\" name=\"old_tag\" value=\"{}\">
+               <label>Tag<input name=\"tag\" value=\"{}\" required></label>
+               <button type=\"submit\">{}</button>
+             </form>",
+            escape_html(&tag),
+            escape_html(&tag),
+            if pt { "Salvar" } else { "Save" }
+        );
+        metadata_dialogs.push_str(&action_dialog(
+            &dialog_id,
+            if pt { "Editar tag" } else { "Edit tag" },
+            pt,
+            &form,
+        ));
+        let hidden = format!(
+            "<input type=\"hidden\" name=\"part\" value=\"{part_attribute}\">
+             <input type=\"hidden\" name=\"tag\" value=\"{}\">",
+            escape_html(&tag)
+        );
+        let actions = format!(
+            "{}{}",
+            menu_dialog_button(&dialog_id, edit_label),
+            menu_form("/parts/tag/delete", &hidden, delete_label, true)
+        );
         let _ = write!(
             tags,
-            "<tr><td><form class=\"inline-form\" method=\"post\" action=\"/parts/tag/update\">
-             <input type=\"hidden\" name=\"part\" value=\"{part_attribute}\"><input type=\"hidden\" name=\"old_tag\" value=\"{}\">
-             <input name=\"tag\" value=\"{}\" required><button type=\"submit\">{}</button>
-             </form>
-             <form class=\"inline-form\" method=\"post\" action=\"/parts/tag/delete\">
-             <input type=\"hidden\" name=\"part\" value=\"{part_attribute}\"><input type=\"hidden\" name=\"tag\" value=\"{}\">
-             <button class=\"danger\" type=\"submit\">{delete_label}</button></form></td></tr>",
+            "<tr><td>{}</td><td class=\"row-actions\">{}</td></tr>",
             escape_html(&tag),
-            escape_html(&tag),
-            if pt { "Salvar" } else { "Save" },
-            escape_html(&tag)
+            row_menu(pt, &actions)
         );
     }
 
@@ -4608,23 +4745,57 @@ async fn part_view(
     {
         let (id, reference_type, title, url, local_path, reference_description) =
             row.map_err(operation_error)?;
-        let _ = write!(
-            references,
-            "<tr><td colspan=\"2\"><form class=\"inline-form\" method=\"post\" action=\"/parts/reference/update\">
-             <input type=\"hidden\" name=\"id\" value=\"{id}\"><input type=\"hidden\" name=\"part\" value=\"{part_attribute}\">
-             <input name=\"reference_type\" value=\"{}\" required><input name=\"title\" value=\"{}\" required>
-             <input name=\"url\" value=\"{}\" placeholder=\"URL\"><input name=\"local_path\" value=\"{}\" placeholder=\"Path\">
-             <input name=\"description\" value=\"{}\"><button type=\"submit\">{}</button>
-             </form>
-             <form class=\"inline-form\" method=\"post\" action=\"/parts/reference/delete\">
-             <input type=\"hidden\" name=\"id\" value=\"{id}\"><input type=\"hidden\" name=\"part\" value=\"{part_attribute}\">
-             <button class=\"danger\" type=\"submit\">{delete_label}</button></form></td></tr>",
+        let dialog_id = format!("reference-edit-{id}");
+        let form = format!(
+            "<form method=\"post\" action=\"/parts/reference/update\">
+               <input type=\"hidden\" name=\"id\" value=\"{id}\">
+               <input type=\"hidden\" name=\"part\" value=\"{part_attribute}\">
+               <label>{}<input name=\"reference_type\" value=\"{}\" required></label>
+               <label>{}<input name=\"title\" value=\"{}\" required></label>
+               <label>URL<input name=\"url\" value=\"{}\"></label>
+               <label>{}<input name=\"local_path\" value=\"{}\"></label>
+               <label>{}<input name=\"description\" value=\"{}\"></label>
+               <button type=\"submit\">{}</button>
+             </form>",
+            if pt { "Tipo" } else { "Type" },
             escape_html(&reference_type),
+            if pt { "Título" } else { "Title" },
             escape_html(&title),
             escape_html(url.as_deref().unwrap_or("")),
+            if pt { "Caminho local" } else { "Local path" },
             escape_html(local_path.as_deref().unwrap_or("")),
+            if pt { "Descrição" } else { "Description" },
             escape_html(reference_description.as_deref().unwrap_or("")),
             if pt { "Salvar" } else { "Save" }
+        );
+        metadata_dialogs.push_str(&action_dialog(
+            &dialog_id,
+            if pt {
+                "Editar referência"
+            } else {
+                "Edit reference"
+            },
+            pt,
+            &form,
+        ));
+        let hidden = format!(
+            "<input type=\"hidden\" name=\"id\" value=\"{id}\">
+             <input type=\"hidden\" name=\"part\" value=\"{part_attribute}\">"
+        );
+        let actions = format!(
+            "{}{}",
+            menu_dialog_button(&dialog_id, edit_label),
+            menu_form("/parts/reference/delete", &hidden, delete_label, true)
+        );
+        let _ = write!(
+            references,
+            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td class=\"row-actions\">{}</td></tr>",
+            escape_html(&reference_type),
+            escape_html(&title),
+            escape_html(url.as_deref().unwrap_or("—")),
+            escape_html(local_path.as_deref().unwrap_or("—")),
+            escape_html(reference_description.as_deref().unwrap_or("—")),
+            row_menu(pt, &actions)
         );
     }
 
@@ -4716,25 +4887,34 @@ async fn part_view(
     } else {
         "No records."
     };
+    let actions_header = if pt { "Ações" } else { "Actions" };
+    let empty_aliases = format!("<tr><td colspan=\"3\">{empty}</td></tr>");
+    let empty_parameters = format!("<tr><td colspan=\"5\">{empty}</td></tr>");
+    let empty_tags = format!("<tr><td colspan=\"2\">{empty}</td></tr>");
+    let empty_references = format!("<tr><td colspan=\"6\">{empty}</td></tr>");
     let _ = write!(
         body,
         "<section class=\"grid\">
-         <section class=\"card\"><h3>Aliases</h3><table><thead><tr><th>Alias</th><th>{}</th></tr></thead><tbody>{}</tbody></table></section>
-         <section class=\"card\"><h3>{}</h3><table><thead><tr><th>{}</th><th>{}</th><th>{}</th><th>{}</th></tr></thead><tbody>{}</tbody></table></section>
-         <section class=\"card\"><h3>Tags</h3><table><tbody>{}</tbody></table></section>
-         <section class=\"card\"><h3>{}</h3><table><tbody>{}</tbody></table></section>
-         </section>",
+         <section class=\"card\"><h3>Aliases</h3><table><thead><tr><th>Alias</th><th>{}</th><th class=\"no-sort\">{actions_header}</th></tr></thead><tbody>{}</tbody></table></section>
+         <section class=\"card\"><h3>{}</h3><table><thead><tr><th>{}</th><th>{}</th><th>{}</th><th>{}</th><th class=\"no-sort\">{actions_header}</th></tr></thead><tbody>{}</tbody></table></section>
+         <section class=\"card\"><h3>Tags</h3><table><thead><tr><th>Tag</th><th class=\"no-sort\">{actions_header}</th></tr></thead><tbody>{}</tbody></table></section>
+         <section class=\"card\"><h3>{}</h3><table><thead><tr><th>{}</th><th>{}</th><th>URL</th><th>{}</th><th>{}</th><th class=\"no-sort\">{actions_header}</th></tr></thead><tbody>{}</tbody></table></section>
+         </section>{metadata_dialogs}",
         if pt { "Tipo" } else { "Kind" },
-        if aliases.is_empty() { empty } else { &aliases },
+        if aliases.is_empty() { &empty_aliases } else { &aliases },
         if pt { "Parâmetros" } else { "Parameters" },
         if pt { "Nome" } else { "Name" },
         if pt { "Valor" } else { "Value" },
         if pt { "Unidade" } else { "Unit" },
         if pt { "Tolerância" } else { "Tolerance" },
-        if parameters.is_empty() { empty } else { &parameters },
-        if tags.is_empty() { empty } else { &tags },
+        if parameters.is_empty() { &empty_parameters } else { &parameters },
+        if tags.is_empty() { &empty_tags } else { &tags },
         if pt { "Referências" } else { "References" },
-        if references.is_empty() { empty } else { &references },
+        if pt { "Tipo" } else { "Type" },
+        if pt { "Título" } else { "Title" },
+        if pt { "Caminho local" } else { "Local path" },
+        if pt { "Descrição" } else { "Description" },
+        if references.is_empty() { &empty_references } else { &references },
     );
     let _ = write!(
         body,
@@ -5951,7 +6131,7 @@ fn movements_table(pt: bool, records: &[inventory::MovementRecord]) -> String {
     let mut html = String::from(
         "<div class=\"table-wrap\"><table><thead><tr>\
          <th>Tipo</th><th>Componente</th><th>Quantidade</th><th>Origem</th>\
-         <th>Destino</th><th>Status</th><th>Relação</th><th>Data</th><th>Ações</th>\
+         <th>Destino</th><th>Status</th><th>Relação</th><th>Data</th><th class=\"no-sort\">Ações</th>\
          </tr></thead><tbody>",
     );
     if !pt {
@@ -5963,7 +6143,10 @@ fn movements_table(pt: bool, records: &[inventory::MovementRecord]) -> String {
             .replace("<th>Destino</th>", "<th>Destination</th>")
             .replace("<th>Relação</th>", "<th>Link</th>")
             .replace("<th>Data</th>", "<th>Date</th>")
-            .replace("<th>Ações</th>", "<th>Actions</th>");
+            .replace(
+                "<th class=\"no-sort\">Ações</th>",
+                "<th class=\"no-sort\">Actions</th>",
+            );
     }
     for record in records {
         let purchase_id = record
@@ -5971,40 +6154,49 @@ fn movements_table(pt: bool, records: &[inventory::MovementRecord]) -> String {
             .map_or_else(|| "-".to_owned(), |id| id.to_string());
         let mut actions = String::new();
         if record.event_type == "purchase" && purchase_id != "-" {
-            let _ = write!(
-                actions,
-                "<a class=\"button secondary\" href=\"/bom/purchase-list?list_id={}\">{}</a>\
-                 <form class=\"inline-form\" method=\"post\" action=\"/bom/purchase-status\">\
-                 <input type=\"hidden\" name=\"list_id\" value=\"{}\">\
-                 <select name=\"status\" aria-label=\"status\">\
-                 <option value=\"waiting\" {}>{}</option>\
-                 <option value=\"executed\" {}>{}</option></select>\
-                 <button type=\"submit\">Status</button></form>",
-                escape_html(&purchase_id),
-                if pt { "Visualizar" } else { "View" },
-                escape_html(&purchase_id),
-                if record.status == "waiting" {
-                    "selected"
+            let href = format!("/bom/purchase-list?list_id={purchase_id}");
+            actions.push_str(&menu_link(
+                &href,
+                if pt { "Visualizar lista" } else { "View list" },
+            ));
+            let next_status = if record.status == "waiting" {
+                "executed"
+            } else {
+                "waiting"
+            };
+            let status_label = if record.status == "waiting" {
+                if pt {
+                    "Marcar como executada"
                 } else {
-                    ""
-                },
-                if pt { "Pendente" } else { "Waiting" },
-                if record.status == "executed" {
-                    "selected"
-                } else {
-                    ""
-                },
-                if pt { "Executada" } else { "Executed" }
+                    "Mark as executed"
+                }
+            } else if pt {
+                "Marcar como pendente"
+            } else {
+                "Mark as waiting"
+            };
+            let hidden = format!(
+                "<input type=\"hidden\" name=\"list_id\" value=\"{}\">\
+                 <input type=\"hidden\" name=\"status\" value=\"{next_status}\">",
+                escape_html(&purchase_id)
             );
+            actions.push_str(&menu_form(
+                "/bom/purchase-status",
+                &hidden,
+                status_label,
+                false,
+            ));
             if record.status == "waiting" {
-                let _ = write!(
-                    actions,
-                    "<form class=\"inline-form\" method=\"post\" action=\"/bom/purchase-delete\">\
-                     <input type=\"hidden\" name=\"list_id\" value=\"{}\">\
-                     <button class=\"danger\" type=\"submit\">{}</button></form>",
-                    escape_html(&purchase_id),
-                    if pt { "Excluir" } else { "Delete" }
+                let hidden = format!(
+                    "<input type=\"hidden\" name=\"list_id\" value=\"{}\">",
+                    escape_html(&purchase_id)
                 );
+                actions.push_str(&menu_form(
+                    "/bom/purchase-delete",
+                    &hidden,
+                    if pt { "Excluir lista" } else { "Delete list" },
+                    true,
+                ));
             }
         } else if let Some(movement_id) = record.event_id.strip_prefix("movement:")
             && record.reversal_of.is_none()
@@ -6012,17 +6204,22 @@ fn movements_table(pt: bool, records: &[inventory::MovementRecord]) -> String {
             && (matches!(record.event_type.as_str(), "issue" | "transfer")
                 || (record.event_type == "receipt" && purchase_id == "-"))
         {
-            let _ = write!(
-                actions,
-                "<form class=\"inline-form\" method=\"post\" action=\"/stock/movement-delete\">\
-                 <input type=\"hidden\" name=\"movement_id\" value=\"{}\">\
-                 <button class=\"danger\" type=\"submit\">{}</button></form>",
-                escape_html(movement_id),
-                if pt { "Estornar" } else { "Reverse" }
+            let hidden = format!(
+                "<input type=\"hidden\" name=\"movement_id\" value=\"{}\">",
+                escape_html(movement_id)
             );
-        } else {
-            actions.push_str("<span class=\"muted\">—</span>");
+            actions.push_str(&menu_form(
+                "/stock/movement-delete",
+                &hidden,
+                if pt { "Estornar" } else { "Reverse" },
+                true,
+            ));
         }
+        let actions = if actions.is_empty() {
+            "<span class=\"muted\">—</span>".to_owned()
+        } else {
+            row_menu(pt, &actions)
+        };
         let relation = if let Some(original_id) = record.reversal_of {
             format!(
                 "{} #{original_id}",
@@ -6040,7 +6237,7 @@ fn movements_table(pt: bool, records: &[inventory::MovementRecord]) -> String {
         let _ = write!(
             html,
             "<tr data-event-id=\"{}\"><td><span class=\"badge\">{}</span></td>\
-             <td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+             <td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td class=\"row-actions\">{}</td></tr>",
             escape_html(&record.event_id),
             escape_html(movement_type_label(&record.event_type, pt)),
             escape_html(&record.component),
@@ -6336,7 +6533,8 @@ fn boards_table(connection: &rusqlite::Connection, pt: bool) -> Result<String> {
         )
         .map_err(operation_error)?;
     let mut rows_html = String::new();
-    for row in statement
+    let mut dialogs = String::new();
+    for (index, row) in statement
         .query_map([], |row| {
             Ok((
                 row.get::<_, String>(0)?,
@@ -6346,63 +6544,74 @@ fn boards_table(connection: &rusqlite::Connection, pt: bool) -> Result<String> {
             ))
         })
         .map_err(operation_error)?
+        .enumerate()
     {
         let (board, revision, description, source_file) = row.map_err(operation_error)?;
         let has_revision = revision != "-";
         let revision_fields = if has_revision {
             format!(
-                "<input name=\"revision_name\" value=\"{}\" placeholder=\"{}\" required>
-                 <input name=\"source_file\" value=\"{}\" placeholder=\"{}\" aria-label=\"Source file\">",
-                escape_html(&revision),
+                "<label>{}<input name=\"revision_name\" value=\"{}\" required></label>
+                 <label>{}<input name=\"source_file\" value=\"{}\"></label>",
                 if pt { "Revisão" } else { "Revision" },
-                escape_html(&source_file),
-                if pt { "Arquivo fonte" } else { "Source file" }
+                escape_html(&revision),
+                if pt { "Arquivo fonte" } else { "Source file" },
+                escape_html(&source_file)
             )
         } else {
             String::new()
         };
         let board_attr = escape_html(&board);
         let revision_attr = escape_html(&revision);
-        let actions = format!(
-            "<form class=\"inline-form\" method=\"post\" action=\"/boards/update\">
+        let delete_label = if has_revision {
+            if pt {
+                "Excluir revisão"
+            } else {
+                "Delete revision"
+            }
+        } else if pt {
+            "Excluir placa"
+        } else {
+            "Delete board"
+        };
+        let dialog_id = format!("board-edit-{index}");
+        let update_form = format!(
+            "<form method=\"post\" action=\"/boards/update\">
                <input type=\"hidden\" name=\"board\" value=\"{board_attr}\">
                <input type=\"hidden\" name=\"revision\" value=\"{revision_attr}\">
-               <input name=\"name\" value=\"{}\" aria-label=\"{}\" required>
-               <input name=\"description\" value=\"{}\" placeholder=\"{}\" aria-label=\"{}\" >
+               <label>{}<input name=\"name\" value=\"{}\" required></label>
+               <label>{}<input name=\"description\" value=\"{}\"></label>
                {revision_fields}
                <button type=\"submit\">{}</button>
-             </form>
-             <form class=\"inline-form\" method=\"post\" action=\"/boards/delete\">
-               <input type=\"hidden\" name=\"board\" value=\"{board_attr}\">
-               <input type=\"hidden\" name=\"revision\" value=\"{revision_attr}\">
-               <button class=\"danger\" type=\"submit\">{}</button>
              </form>",
-            escape_html(&board),
             if pt { "Nome da placa" } else { "Board name" },
+            escape_html(&board),
+            if pt { "Descrição" } else { "Description" },
             escape_html(&description),
-            if pt { "Descrição" } else { "Description" },
-            if pt { "Descrição" } else { "Description" },
-            if pt { "Salvar" } else { "Save" },
-            if has_revision {
-                if pt {
-                    "Excluir revisão"
-                } else {
-                    "Delete revision"
-                }
-            } else if pt {
-                "Excluir placa"
-            } else {
-                "Delete board"
-            }
+            if pt { "Salvar" } else { "Save" }
+        );
+        dialogs.push_str(&action_dialog(
+            &dialog_id,
+            if pt { "Editar placa" } else { "Edit board" },
+            pt,
+            &update_form,
+        ));
+        let hidden = format!(
+            "<input type=\"hidden\" name=\"board\" value=\"{board_attr}\">
+             <input type=\"hidden\" name=\"revision\" value=\"{revision_attr}\">"
+        );
+        let actions = format!(
+            "{}{}",
+            menu_dialog_button(&dialog_id, if pt { "Editar" } else { "Edit" }),
+            menu_form("/boards/delete", &hidden, delete_label, true)
         );
         let _ = write!(
             rows_html,
-            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td class=\"row-actions\">{}</td></tr>",
             escape_html(&board),
             escape_html(&revision),
             escape_html(&description),
             escape_html(&source_file),
-            actions
+            row_menu(pt, &actions)
         );
     }
     if rows_html.is_empty() {
@@ -6417,8 +6626,8 @@ fn boards_table(connection: &rusqlite::Connection, pt: bool) -> Result<String> {
     }
     Ok(format!(
         "<div class=\"table-wrap\"><table><thead><tr>
-         <th>{}</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th>
-         </tr></thead><tbody>{}</tbody></table></div>",
+         <th>{}</th><th>{}</th><th>{}</th><th>{}</th><th class=\"no-sort\">{}</th>
+         </tr></thead><tbody>{}</tbody></table></div>{dialogs}",
         if pt { "Placa" } else { "Board" },
         if pt { "Revisão" } else { "Revision" },
         if pt { "Descrição" } else { "Description" },
@@ -6834,6 +7043,14 @@ async fn show_purchase_list(
         )
         .map_err(operation_error)?;
     let mut rows_html = String::new();
+    let mut dialogs = String::new();
+    let edit_label = if pt { "Editar" } else { "Edit" };
+    let receive_label = if pt { "Receber" } else { "Receive" };
+    let link_label = if pt {
+        "Vincular componente"
+    } else {
+        "Link component"
+    };
     for row in statement
         .query_map(params![query.list_id], |row| {
             Ok((
@@ -6861,53 +7078,110 @@ async fn show_purchase_list(
             received,
             linked,
         ) = row.map_err(operation_error)?;
-        let receive_or_link = if linked {
-            format!(
-                "<form class=\"inline-form purchase-actions\" method=\"post\" action=\"/bom/receive\">
-                   <input type=\"hidden\" name=\"list_id\" value=\"{list_id}\">
-                   <input type=\"hidden\" name=\"part\" value=\"{component}\">
-                   <input name=\"quantity\" type=\"number\" step=\"any\" min=\"0\" max=\"{missing}\" value=\"{missing}\" required>
-                   <select name=\"location\" required><option value=\"\">—</option>{locations}</select>
-                   <input name=\"lot\" placeholder=\"{lot_placeholder}\">
-                   <input name=\"unit_cost\" type=\"number\" step=\"any\" min=\"0\" placeholder=\"{cost_placeholder}\">
-                   <button type=\"submit\" {disabled}>{receive}</button>
+        let edit_disabled = status != "waiting";
+        let receive_disabled = status != "waiting" || missing <= f64::EPSILON;
+        let mut actions = String::new();
+        if linked {
+            let receive_id = format!("purchase-receive-{line_id}");
+            let receive_form = format!(
+                "<form method=\"post\" action=\"/bom/receive\">
+                   <input type=\"hidden\" name=\"list_id\" value=\"{}\">
+                   <input type=\"hidden\" name=\"part\" value=\"{}\">
+                   <label>{}<input name=\"quantity\" type=\"number\" step=\"any\" min=\"0\" max=\"{missing}\" value=\"{missing}\" required></label>
+                   <label>{}<select name=\"location\" required><option value=\"\">—</option>{locations}</select></label>
+                   <label>{}<input name=\"lot\"></label>
+                   <label>{}<input name=\"unit_cost\" type=\"number\" step=\"any\" min=\"0\"></label>
+                   <button type=\"submit\" {}>{receive_label}</button>
                  </form>",
-                list_id = query.list_id,
-                component = escape_html(&component),
-                disabled = if status == "waiting" && missing > f64::EPSILON {
-                    ""
+                query.list_id,
+                escape_html(&component),
+                if pt { "Quantidade" } else { "Quantity" },
+                if pt { "Local" } else { "Location" },
+                if pt { "Lote" } else { "Lot" },
+                if pt {
+                    "Custo unitário"
                 } else {
-                    "disabled"
+                    "Unit cost"
                 },
-                lot_placeholder = if pt { "Lote" } else { "Lot" },
-                cost_placeholder = if pt { "Custo unitário" } else { "Unit cost" },
-                receive = if pt { "Receber" } else { "Receive" },
-            )
-        } else {
-            format!(
-                "<form class=\"inline-form\" method=\"post\" action=\"/bom/purchase-line-link\">
-                   <input type=\"hidden\" name=\"list_id\" value=\"{list_id}\">
+                if receive_disabled { "disabled" } else { "" },
+            );
+            dialogs.push_str(&action_dialog(
+                &receive_id,
+                if pt {
+                    "Receber item da lista"
+                } else {
+                    "Receive list item"
+                },
+                pt,
+                &receive_form,
+            ));
+            actions.push_str(&menu_dialog_button_disabled(
+                &receive_id,
+                receive_label,
+                receive_disabled,
+            ));
+
+            let edit_id = format!("purchase-edit-{line_id}");
+            let edit_form = format!(
+                "<form method=\"post\" action=\"/bom/purchase-line/update\">
+                   <input type=\"hidden\" name=\"list_id\" value=\"{}\">
                    <input type=\"hidden\" name=\"line_id\" value=\"{line_id}\">
-                   <select name=\"part\" required><option value=\"\">—</option>{parts}</select>
-                   <button type=\"submit\">{link}</button>
+                   <label>{}<input name=\"required_quantity\" type=\"number\" step=\"any\" min=\"{received}\" value=\"{required}\" required {}/></label>
+                   <button type=\"submit\" {}>{}</button>
                  </form>",
-                list_id = query.list_id,
-                link = if pt {
-                    "Vincular componente"
+                query.list_id,
+                if pt {
+                    "Quantidade necessária"
                 } else {
-                    "Link component"
+                    "Required quantity"
                 },
-            )
-        };
+                if edit_disabled { "disabled" } else { "" },
+                if edit_disabled { "disabled" } else { "" },
+                if pt { "Salvar" } else { "Save" },
+            );
+            dialogs.push_str(&action_dialog(
+                &edit_id,
+                if pt {
+                    "Editar quantidade necessária"
+                } else {
+                    "Edit required quantity"
+                },
+                pt,
+                &edit_form,
+            ));
+            actions.push_str(&menu_dialog_button_disabled(
+                &edit_id,
+                edit_label,
+                edit_disabled,
+            ));
+        } else {
+            let link_dialog = format!("purchase-link-{line_id}");
+            let link_form = format!(
+                "<form method=\"post\" action=\"/bom/purchase-line-link\">
+                   <input type=\"hidden\" name=\"list_id\" value=\"{}\">
+                   <input type=\"hidden\" name=\"line_id\" value=\"{line_id}\">
+                   <label>{}<select name=\"part\" required><option value=\"\">—</option>{parts}</select></label>
+                   <button type=\"submit\">{link_label}</button>
+                 </form>",
+                query.list_id,
+                if pt { "Componente" } else { "Component" },
+            );
+            dialogs.push_str(&action_dialog(
+                &link_dialog,
+                if pt {
+                    "Vincular componente à linha"
+                } else {
+                    "Link component to line"
+                },
+                pt,
+                &link_form,
+            ));
+            actions.push_str(&menu_dialog_button(&link_dialog, link_label));
+        }
         let _ = write!(
             rows_html,
             "<tr><td>{}</td><td>{}</td><td>{}</td><td>{:.0}</td><td>{:.0}</td><td>{:.0}</td><td>{:.0}</td>
-             <td><form class=\"inline-form\" method=\"post\" action=\"/bom/purchase-line/update\">
-               <input type=\"hidden\" name=\"list_id\" value=\"{}\">
-               <input type=\"hidden\" name=\"line_id\" value=\"{}\">
-               <input name=\"required_quantity\" type=\"number\" step=\"any\" min=\"{}\" value=\"{}\" required {}>
-               <button type=\"submit\" {}>{}</button>
-             </form>{}</td></tr>",
+             <td class=\"row-actions\">{}</td></tr>",
             escape_html(&component),
             escape_html(&company_part),
             escape_html(&substitute),
@@ -6915,14 +7189,7 @@ async fn show_purchase_list(
             available,
             missing,
             received,
-            query.list_id,
-            line_id,
-            received,
-            required,
-            if status == "waiting" { "" } else { "disabled" },
-            if status == "waiting" { "" } else { "disabled" },
-            if pt { "Salvar" } else { "Save" },
-            receive_or_link
+            row_menu(pt, &actions)
         );
     }
     let table = if rows_html.is_empty() {
@@ -6937,8 +7204,8 @@ async fn show_purchase_list(
     } else {
         format!(
             "<div class=\"table-wrap\"><table><thead><tr>
-             <th>{}</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th>
-             </tr></thead><tbody>{}</tbody></table></div>",
+             <th>{}</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th><th class=\"no-sort\">{}</th>
+             </tr></thead><tbody>{}</tbody></table></div>{dialogs}",
             if pt { "Componente" } else { "Component" },
             if pt { "Código interno" } else { "Company part" },
             if pt { "Substituto" } else { "Substitute" },
@@ -6946,11 +7213,7 @@ async fn show_purchase_list(
             if pt { "Disponível" } else { "Available" },
             if pt { "Faltante" } else { "Missing" },
             if pt { "Recebido" } else { "Received" },
-            if pt {
-                "Editar / receber"
-            } else {
-                "Edit / receive"
-            },
+            if pt { "Ações" } else { "Actions" },
             rows_html
         )
     };
@@ -7139,25 +7402,6 @@ fn build_orders_table(connection: &rusqlite::Connection, pt: bool) -> Result<Str
     {
         let (id, board, revision, status, planned, consumed, created_at, purchase_list_id) =
             row.map_err(operation_error)?;
-        let purchase_action = purchase_list_id.map_or_else(
-            || "—".to_owned(),
-            |list_id| {
-                format!(
-                    "<form class=\"inline-form\" method=\"get\" action=\"/bom/purchase-list\">
-                       <select name=\"list_id\" aria-label=\"{}\">
-                         <option value=\"{list_id}\">#{list_id}</option>
-                       </select>
-                       <button type=\"submit\">{}</button>
-                     </form>",
-                    if pt {
-                        "Lista de compras"
-                    } else {
-                        "Purchase list"
-                    },
-                    if pt { "Abrir compra" } else { "Open purchase" }
-                )
-            },
-        );
         let mut status_options = String::new();
         for (value, label) in [
             ("planned", if pt { "Planejada" } else { "Planned" }),
@@ -7175,22 +7419,42 @@ fn build_orders_table(connection: &rusqlite::Connection, pt: bool) -> Result<Str
                 if status == value { "selected" } else { "" }
             );
         }
-        let actions = format!(
-            "<form class=\"inline-form\" method=\"post\" action=\"/build/status\">
+        let purchase =
+            purchase_list_id.map_or_else(|| "—".to_owned(), |list_id| format!("#{list_id}"));
+        let purchase_action = purchase_list_id.map_or_else(String::new, |list_id| {
+            menu_link(
+                &format!("/bom/purchase-list?list_id={list_id}"),
+                if pt {
+                    "Abrir lista de compras"
+                } else {
+                    "Open purchase list"
+                },
+            )
+        });
+        let hidden = format!("<input type=\"hidden\" name=\"order_id\" value=\"{id}\">");
+        let status_form = format!(
+            "<form class=\"menu-form menu-form-stack\" method=\"post\" action=\"/build/status\">
                <input type=\"hidden\" name=\"order_id\" value=\"{id}\">
-               <select name=\"status\" aria-label=\"Status\">{status_options}</select>
-               <button type=\"submit\">Status</button>
-             </form>
-             <form class=\"inline-form\" method=\"post\" action=\"/build/delete\">
-               <input type=\"hidden\" name=\"order_id\" value=\"{id}\">
-               <button class=\"danger\" type=\"submit\">{}</button>
+               <label>{}<select name=\"status\" aria-label=\"Status\">{status_options}</select></label>
+               <button class=\"menu-item\" type=\"submit\">Status</button>
              </form>",
-            if pt { "Excluir" } else { "Delete" }
+            "Status"
+        );
+        let actions = format!(
+            "{}{}{}",
+            purchase_action,
+            status_form,
+            menu_form(
+                "/build/delete",
+                &hidden,
+                if pt { "Excluir" } else { "Delete" },
+                true
+            )
         );
         let _ = write!(
             rows_html,
             "<tr><td>{}</td><td>{}</td><td>{}</td><td><span class=\"badge\">{}</span></td>
-             <td>{:.0}</td><td>{:.0}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+             <td>{:.0}</td><td>{:.0}</td><td>{}</td><td>{}</td><td class=\"row-actions\">{}</td></tr>",
             id,
             escape_html(&board),
             escape_html(&revision),
@@ -7198,8 +7462,8 @@ fn build_orders_table(connection: &rusqlite::Connection, pt: bool) -> Result<Str
             planned,
             consumed,
             escape_html(&created_at),
-            purchase_action,
-            actions
+            purchase,
+            row_menu(pt, &actions)
         );
     }
     if rows_html.is_empty() {
@@ -7214,7 +7478,7 @@ fn build_orders_table(connection: &rusqlite::Connection, pt: bool) -> Result<Str
     }
     Ok(format!(
         "<div class=\"table-wrap\"><table><thead><tr>
-         <th>ID</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th>
+         <th>ID</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th><th class=\"no-sort\">{}</th>
          </tr></thead><tbody>{}</tbody></table></div>",
         if pt { "Placa" } else { "Board" },
         if pt { "Revisão" } else { "Revision" },
@@ -7252,17 +7516,20 @@ fn purchase_lists_table(connection: &rusqlite::Connection, pt: bool) -> Result<S
         .map_err(operation_error)?
     {
         let (id, board, revision, status, created_at) = row.map_err(operation_error)?;
+        let actions = menu_link(
+            &format!("/bom/purchase-list?list_id={id}"),
+            if pt { "Abrir lista" } else { "Open list" },
+        );
         let _ = write!(
             rows_html,
             "<tr><td>{}</td><td>{}</td><td>{}</td><td><span class=\"badge\">{}</span></td>\
-             <td>{}</td><td><a class=\"button secondary\" href=\"/bom/purchase-list?list_id={}\">{}</a></td></tr>",
+             <td>{}</td><td class=\"row-actions\">{}</td></tr>",
             id,
             escape_html(&board),
             escape_html(&revision),
             escape_html(&status),
             escape_html(&created_at),
-            id,
-            if pt { "Abrir lista" } else { "Open list" }
+            row_menu(pt, &actions)
         );
     }
     if rows_html.is_empty() {
@@ -7277,7 +7544,7 @@ fn purchase_lists_table(connection: &rusqlite::Connection, pt: bool) -> Result<S
     }
     Ok(format!(
         "<div class=\"table-wrap\"><table><thead><tr>
-         <th>ID</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th>
+         <th>ID</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th><th class=\"no-sort\">{}</th>
          </tr></thead><tbody>{}</tbody></table></div>",
         if pt { "Placa" } else { "Board" },
         if pt { "Revisão" } else { "Revision" },
@@ -7327,6 +7594,7 @@ fn bom_contents_table(
         )
         .map_err(operation_error)?;
     let mut rows_html = String::new();
+    let mut dialogs = String::new();
     for row in statement
         .query_map(params![board, revision], |row| {
             Ok((
@@ -7356,43 +7624,83 @@ fn bom_contents_table(
             dnp,
             loss,
         ) = row.map_err(operation_error)?;
-        let actions = format!(
-            "<form class=\"inline-form\" method=\"post\" action=\"/bom/line-update\">
+        let edit_dialog_id = format!("bom-line-edit-{line_id}");
+        let edit_form = format!(
+            "<form method=\"post\" action=\"/bom/line-update\">
                <input type=\"hidden\" name=\"line_id\" value=\"{line_id}\">
-               <input name=\"identifier\" value=\"{}\" placeholder=\"{}\" required>
-               <input name=\"description\" value=\"{}\" placeholder=\"{}\">
-               <input name=\"quantity\" type=\"number\" step=\"any\" min=\"0\" value=\"{quantity}\" required>
-               <select name=\"dnp\" aria-label=\"DNP\">
+               <label>{}<input name=\"identifier\" value=\"{}\" required></label>
+               <label>{}<input name=\"description\" value=\"{}\"></label>
+               <label>{}<input name=\"quantity\" type=\"number\" step=\"any\" min=\"0\" value=\"{quantity}\" required></label>
+               <label>DNP<select name=\"dnp\" aria-label=\"DNP\">
                  <option value=\"false\" {}>{}</option>
                  <option value=\"true\" {}>DNP</option>
-               </select>
-               <input name=\"expected_loss\" type=\"number\" step=\"any\" min=\"0\" value=\"{loss}\" placeholder=\"{}\">
+               </select></label>
+               <label>{}<input name=\"expected_loss\" type=\"number\" step=\"any\" min=\"0\" value=\"{loss}\"></label>
                <button type=\"submit\">{}</button>
-             </form>
-             <form class=\"inline-form\" method=\"post\" action=\"/bom/line-link\">
-               <input type=\"hidden\" name=\"line_id\" value=\"{line_id}\">
-               <select name=\"part\" required><option value=\"\">—</option>{parts}</select>
-               <button type=\"submit\">{}</button>
-             </form>
-             <form class=\"inline-form\" method=\"post\" action=\"/bom/line-delete\">
-               <input type=\"hidden\" name=\"line_id\" value=\"{line_id}\">
-               <button class=\"danger\" type=\"submit\">{}</button>
              </form>",
-            escape_html(&identifier),
             if pt { "Identificador" } else { "Identifier" },
-            escape_html(&description),
+            escape_html(&identifier),
             if pt { "Descrição" } else { "Description" },
+            escape_html(&description),
+            if pt { "Quantidade" } else { "Quantity" },
             if dnp { "" } else { "selected" },
             if pt { "Não" } else { "No" },
             if dnp { "selected" } else { "" },
-            if pt { "Perda" } else { "Loss" },
-            if pt { "Salvar" } else { "Save" },
-            if pt { "Vincular componente" } else { "Link component" },
-            if pt { "Excluir" } else { "Delete" }
+            if pt { "Perda esperada" } else { "Expected loss" },
+            if pt { "Salvar" } else { "Save" }
+        );
+        dialogs.push_str(&action_dialog(
+            &edit_dialog_id,
+            if pt {
+                "Editar linha da BOM"
+            } else {
+                "Edit BOM line"
+            },
+            pt,
+            &edit_form,
+        ));
+        let link_dialog_id = format!("bom-line-link-{line_id}");
+        let link_form = format!(
+            "<form method=\"post\" action=\"/bom/line-link\">
+               <input type=\"hidden\" name=\"line_id\" value=\"{line_id}\">
+               <label>{}<select name=\"part\" required><option value=\"\">—</option>{parts}</select></label>
+               <button type=\"submit\">{}</button>
+             </form>",
+            if pt { "Componente" } else { "Component" },
+            if pt { "Vincular componente" } else { "Link component" }
+        );
+        dialogs.push_str(&action_dialog(
+            &link_dialog_id,
+            if pt {
+                "Vincular componente à linha"
+            } else {
+                "Link component to BOM line"
+            },
+            pt,
+            &link_form,
+        ));
+        let hidden = format!("<input type=\"hidden\" name=\"line_id\" value=\"{line_id}\">");
+        let actions = format!(
+            "{}{}{}",
+            menu_dialog_button(&edit_dialog_id, if pt { "Editar" } else { "Edit" }),
+            menu_dialog_button(
+                &link_dialog_id,
+                if pt {
+                    "Vincular componente"
+                } else {
+                    "Link component"
+                }
+            ),
+            menu_form(
+                "/bom/line-delete",
+                &hidden,
+                if pt { "Excluir" } else { "Delete" },
+                true
+            )
         );
         let _ = write!(
             rows_html,
-            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{:.0}</td><td>{}</td><td>{:.0}</td><td>{}</td></tr>",
+            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{:.0}</td><td>{}</td><td>{:.0}</td><td class=\"row-actions\">{}</td></tr>",
             escape_html(&reference),
             escape_html(&identifier),
             escape_html(&part),
@@ -7402,7 +7710,7 @@ fn bom_contents_table(
             quantity,
             if dnp { "DNP" } else { "—" },
             loss,
-            actions
+            row_menu(pt, &actions)
         );
     }
     if rows_html.is_empty() {
@@ -7417,8 +7725,8 @@ fn bom_contents_table(
     }
     Ok(format!(
         "<div class=\"table-wrap\"><table><thead><tr>
-         <th>Ref</th><th>Identifier</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th><th>DNP</th><th>{}</th><th>{}</th>
-         </tr></thead><tbody>{}</tbody></table></div>",
+         <th>Ref</th><th>Identifier</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th><th>DNP</th><th>{}</th><th class=\"no-sort\">{}</th>
+         </tr></thead><tbody>{}</tbody></table></div>{dialogs}",
         if pt { "Componente" } else { "Component" },
         if pt { "Código interno" } else { "Company part" },
         if pt { "Substituto" } else { "Substitute" },
@@ -10552,6 +10860,8 @@ mod tests {
         let css = css.text().expect("css should be readable");
         assert!(css.contains(".command-bar"), "{css}");
         assert!(css.contains("dialog.modal"), "{css}");
+        assert!(css.contains(".row-menu-panel"), "{css}");
+        assert!(css.contains(".menu-item"), "{css}");
 
         let js = client
             .get(format!("{base}/assets/app.js"))
@@ -10561,6 +10871,8 @@ mod tests {
         let js = js.text().expect("js should be readable");
         assert!(js.contains("partnest-last-screen"), "{js}");
         assert!(js.contains("data-command-bar"), "{js}");
+        assert!(js.contains("has-row-menu-js"), "{js}");
+        assert!(js.contains("positionRowMenu"), "{js}");
 
         for (route, markers) in [
             (
@@ -10676,6 +10988,61 @@ mod tests {
         );
         let maintenance = success_body(response, "Added");
         assert!(maintenance.contains("data-back-link"), "{maintenance}");
+
+        let response = post_form(
+            &client,
+            &format!("{base}/aliases/add"),
+            &[
+                ("part", "PART-ACTIONS"),
+                ("value", "MPN-ALIAS"),
+                ("kind", "datasheet"),
+            ],
+        );
+        success_body(response, "Added alias");
+        let part_page = client
+            .get(format!("{base}/parts/view?part=PART-ACTIONS"))
+            .send()
+            .expect("part view should load")
+            .text()
+            .expect("part view should be readable");
+        assert!(part_page.contains("class=\"row-menu\""), "{part_page}");
+        assert!(
+            part_page.contains("data-open-dialog=\"alias-edit-"),
+            "{part_page}"
+        );
+        assert!(
+            part_page.contains("action=\"/parts/alias/update\""),
+            "{part_page}"
+        );
+        let catalog_page = client
+            .get(format!("{base}/parts"))
+            .send()
+            .expect("parts page should load")
+            .text()
+            .expect("parts page should be readable");
+        assert!(
+            catalog_page.contains("class=\"row-menu\""),
+            "{catalog_page}"
+        );
+        assert!(
+            catalog_page.contains("/parts/view?part=PART-ACTIONS#component-edit"),
+            "{catalog_page}"
+        );
+
+        let movements_page = client
+            .get(format!("{base}/movements?search=PART-ACTIONS"))
+            .send()
+            .expect("movements page should load")
+            .text()
+            .expect("movements page should be readable");
+        assert!(
+            movements_page.contains("class=\"row-menu\""),
+            "{movements_page}"
+        );
+        assert!(
+            movements_page.contains("action=\"/stock/movement-delete\""),
+            "{movements_page}"
+        );
 
         let history_page = client
             .get(format!("{base}/stock/history?part=PART-ACTIONS"))
