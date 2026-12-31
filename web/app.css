@@ -531,8 +531,16 @@ details.row-menu[open] > .row-menu-panel { display: grid; }
   cursor: pointer;
 }
 .menu-item:hover { background: var(--surface-alt); border-color: var(--border); }
-.menu-item.danger { color: var(--danger); }
-.menu-item.danger:hover { background: color-mix(in srgb, var(--danger) 10%, transparent); }
+.menu-item.danger {
+  color: var(--danger);
+  border-color: transparent;
+  background: transparent;
+}
+.menu-item.danger:hover {
+  color: var(--danger);
+  border-color: color-mix(in srgb, var(--danger) 35%, transparent);
+  background: color-mix(in srgb, var(--danger) 10%, transparent);
+}
 .menu-item:disabled { opacity: .45; cursor: not-allowed; }
 .menu-form { display: grid; gap: 3px; margin: 0; padding: 0; }
 .menu-form-stack { padding: 4px; border-top: 1px solid var(--border); }
