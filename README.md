@@ -76,7 +76,7 @@ equivalentes, por exemplo:
 usados como identificadores. Cada linha gera uma entrada de estoque separada.
 
 Exporte todos os componentes em CSV, usando as mesmas colunas da tabela
-principal da TUI:
+principal da TUI e também a coluna `symbol`:
 
 ```bash
 cargo run -- --data-dir ./data export \
@@ -243,7 +243,7 @@ Nunca versionar chaves de API, tokens OAuth ou arquivos de credenciais.
 Crie um backup pelo comando da aplicação:
 
 ```bash
-cargo run -- --data-dir ./data backup
+cargo run -- --data-dir ./data backup --output ./backup.db
 ```
 
 A cada uso do banco, o PartNest cria no máximo um backup diário em

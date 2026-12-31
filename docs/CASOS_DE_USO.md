@@ -115,7 +115,7 @@ lista de pontos de atenção e lacunas observados.
     consumos/perdas de montagem.
   - O CSV de catálogo usa as colunas `part_number`, `company_part_number`,
     `manufacturer`, `manufacturer_part_number`, `description`, `category`,
-    `value`, `unit`, `footprint` e `datasheet`.
+    `value`, `unit`, `footprint`, `symbol` e `datasheet`.
   - O CSV de estoque usa `part_number`, `location`, `quantity_on_hand`,
     `quantity_reserved`, `quantity_available`, `company_part_number`,
     `manufacturer_part_number`, `value` e `unit`.
@@ -571,17 +571,18 @@ lista de pontos de atenção e lacunas observados.
 - **Ator:** Operador.
 - **Pré-condições:** Saldo disponível suficiente no componente/local.
 - **Fluxo principal:**
-  1. Informar componente, quantidade, local e motivo (opcional na CLI, na Web
-     e na API; obrigatório na TUI).
+  1. Informar componente, quantidade, local e motivo (opcional na CLI, na TUI,
+     na Web e na API).
   2. Confirmar a retirada.
 - **Regras e limitações:**
   - A quantidade não pode exceder o disponível no local.
   - O consumo segue os lotes (FIFO por id) para calcular o custo e baixar
     `stock_lots` e `stock_balances`.
   - Gera movimentação `issue` com motivo.
-  - Na TUI, o wizard de saída exige motivo. Na Web, `/stock/out` coleta motivo
-    opcional e usa `web` quando vazio; a CLI aceita `--reason` opcional
-    (padrão `manual`) e a API aceita `reason` opcional (padrão `api`).
+  - Na TUI, o wizard de saída aceita motivo opcional e omite `--reason` quando
+    vazio. Na Web, `/stock/out` coleta motivo opcional e usa `web` quando
+    vazio; a CLI aceita `--reason` opcional (padrão `manual`) e a API aceita
+    `reason` opcional (padrão `api`).
 - **Resultado esperado:** Saldo reduzido e movimentação registrada.
 - **Interfaces:** CLI (`stock-out`), TUI (`O` na tela Estoque), Web
   (`/stock/out`), API (`POST /api/v1/stock/out`).
@@ -1027,7 +1028,8 @@ lista de pontos de atenção e lacunas observados.
     `purchase-list:ID` e registro em `purchase_receipts`.
   - O status da lista (`waiting`/`executed`) só muda pela ação manual de
     status; receber todos os itens não marca a lista como `executed`.
-  - A Web retorna à página `/builds` exibindo a mensagem detalhada do domínio.
+  - A Web exibe a mensagem detalhada do domínio com link de retorno para
+    `/bom/purchase-list?list_id=...`.
 - **Resultado esperado:** Estoque incrementado, linha atualizada e estado
   manual da lista preservado.
 - **Interfaces:** CLI (`bom receive`), TUI (`A` → Chegada de compra em
