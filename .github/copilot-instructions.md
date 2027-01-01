@@ -35,17 +35,16 @@ operate on the same SQLite data directory and can be used concurrently. The
 legacy `serve` command remains supported. `installer/install.sh --service`
 installs the Linux `systemd --user` unit.
 
-The TUI has four primary views: components, stock, boards/BOMs, and builds
-with purchase lists. Its guided actions include component details and master
-data editing, inline updates for aliases/parameters/tags/references, BOM
-contents, manual purchases, full purchase-list display and receiving, build
-planning/reservation/consumption/loss/cancellation, reports, and data
-transfer operations. The parts, stock, and boards views use selectable
-Ratatui tables; `Up`/`Down` moves the selection, `Enter` opens the contextual
-detail/action, `/` filters the current table, and `Left`/`Right` move across
-columns. The builds view has separate build-order and purchase-list tables,
-switches with `Tab`, and exposes contextual actions with `Enter`, `v`, `n`,
-`U`, `C`, `L`, `X`, and `P`.
+The TUI has five primary views: components (`1`), stock (`2`), BOM (`3`),
+builds (`4`), and movement (`5`, purchase lists and stock movements). Its
+guided actions include component details and master data editing,
+aliases/tags, BOM contents and substitutes, purchase-list display and
+receiving, build planning/reservation/consumption/loss/cancellation, reports,
+and data transfer operations. Views use selectable Ratatui tables; `Up`/`Down`
+moves the selection, `Enter` opens the contextual detail, `/` searches, and
+`Left`/`Right` move across columns. Each view declares its actions and
+shortcuts in the `*_ACTIONS` tables of `src/tui.rs`. See `docs/WORKFLOW.md`
+for the build and purchase workflows.
 
 ## Architecture
 
@@ -64,7 +63,9 @@ The domain is split into private modules under `src/`:
   purchase lists, manual purchasing, BOM contents, and receiving.
 - `build.rs`: planned/reserved/executed builds, reservations, consumption,
   losses, and cancellation.
-- `transfer.rs`: JSON export, backup, and restore.
+- `transfer.rs`: JSON/CSV export, backup, and restore.
+- `distributors.rs`: optional lookup and enrichment through the Digi-Key,
+  Farnell, and Mouser clients.
 
 These modules contain the database-facing use cases. They receive a
 `rusqlite::Connection` (or transaction) and return the crate-level `Result`,

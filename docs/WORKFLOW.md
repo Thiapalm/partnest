@@ -1,128 +1,127 @@
-# Fluxo implementado
+# Implemented workflows
 
-## Visão geral
+## Overview
 
-O sistema tem cinco áreas navegáveis:
+The TUI has five screens:
 
-1. **Componentes**: cadastro e edição do catálogo.
-2. **Estoque**: saldos, entradas, retiradas e movimentação interna.
-3. **Placas**: placas, revisões e BOM.
-4. **Montagens**: ordens de montagem e seus estados.
-5. **Movimentação**: listas de compras e chegadas de compra.
+1. **Components**: catalog registration and editing.
+2. **Stock**: balances, receipts, issues, and internal transfers.
+3. **BOM**: boards, revisions, and BOM lines.
+4. **Builds**: build orders and their statuses.
+5. **Movement**: purchase lists, purchase arrivals, and stock movements.
 
-A tabela de montagens não contém mais a tabela de compras. O vínculo aparece na
-coluna **Lista** e a linha fica vermelha quando existe uma lista gerada para a
-montagem.
+The builds table does not contain a purchase table. The link appears in the
+**List** column, and the row is shown in red when a purchase list was generated
+for the build.
 
-## Fluxo de uma montagem
+## Build workflow
 
-### 1. Seleção
+### 1. Selection
 
-O usuário escolhe **Montagens > Adicionar**. A TUI abre uma lista com as placas
-e revisões cadastradas, seguida do campo `Quantidade`.
+The user chooses **Builds > New/Prepare**. The TUI lists the registered boards
+and revisions, followed by the quantity field.
 
-### 2. Verificação da disponibilidade
+### 2. Availability check
 
-O comando `build prepare` calcula a necessidade da BOM multiplicada pela
-quantidade solicitada.
+`build prepare` compares the BOM demand, multiplied by the requested quantity,
+with the available stock, including approved substitutes.
 
-- Se todos os componentes estiverem disponíveis: a montagem é reservada.
-- Se faltar pelo menos um componente: a montagem fica `planned` e uma única
-  lista de compras é criada e vinculada pela coluna `purchase_lists.build_order_id`.
+- If every component is available, the build is reserved.
+- If any component is short, the build stays `planned` and one purchase list is
+  created and linked through `purchase_lists.build_order_id`.
 
-Não é criada lista de compras apenas porque uma montagem foi iniciada. A
-condição é existir falta real de componente.
+Starting a build does not create a purchase list by itself. There must be an
+actual shortage.
 
-### 3. Estados da montagem
+### 3. Build statuses
 
-Uma montagem pode estar em:
+- `planned`: waiting for components.
+- `reserved`: the components are reserved.
+- `in_progress`: execution has started.
+- `completed`: the build is finished.
+- `cancelled`: the build was cancelled.
 
-- `planned`: falta componentes e aguarda compras.
-- `reserved`: os componentes disponíveis foram reservados.
-- `in_progress`: o processo de execução começou.
-- `completed`: a montagem foi concluída.
-- `cancelled`: a montagem foi cancelada.
+The status is changed in **Builds > Status** through a selectable list. The
+allowed transitions are `planned` → `reserved` → `in_progress` → `completed`,
+and `reserved` may go directly to `completed`. Completing a build consumes the
+remaining reservations once. A `planned`, `reserved`, or `in_progress` build
+can be cancelled.
 
-O usuário pode alterar o status em **Montagens > Editar** com uma lista
-navegável. Ao alterar diretamente para `completed`, as reservas pendentes são
-consumidas do estoque uma única vez.
+### 4. Deletion
 
-## Fluxo de compra
+A build that is `in_progress`, `completed`, or partially consumed cannot be
+deleted. Deleting an eligible build releases its reservations and removes its
+`waiting` purchase lists that have no receipts.
 
-### Lista de compras
+## Purchase workflow
 
-Uma lista é criada quando `build prepare` detecta falta. A lista contém:
+### Purchase list
 
-- placa e revisão;
-- montagem vinculada, quando aplicável;
-- componentes necessários;
-- quantidade disponível;
-- quantidade faltante;
-- quantidade recebida;
-- estado.
+A list is created when `build prepare` detects a shortage. Lists can also be
+generated from the BOM screen or created manually through the CLI. The list
+view shows only lines still missing, with:
 
-Os estados válidos são:
+- component and company part number;
+- approved substitutes;
+- required, available, missing, and received quantities;
+- reason.
 
-- `waiting`: a compra ainda não foi totalmente recebida;
-- `executed`: todas as faltas necessárias foram recebidas.
+The list status is `waiting` or `executed`. It is changed only manually, through
+**Movement > Status**; receipts do not recalculate it. Legacy `open`,
+`partial`, and `received` statuses are migrated to `waiting` or `executed`.
 
-Estados antigos `open`, `partial` e `received` são migrados para
-`waiting` ou `executed`.
+Lists that are `executed` or have receipts cannot be deleted.
 
-### Chegada de compra
+### Purchase arrival
 
-O usuário entra em **Movimentação > Adicionar** e seleciona uma lista de compras.
-A chegada define componente, quantidade, local, lote opcional e custo opcional.
+In **Movement > Add**, the user selects a purchase list or **Without purchase
+order**, then enters the component, quantity, location, and optional lot and
+unit cost.
 
-Ao executar a chegada:
+- With a list, the quantity is recorded in `purchase_receipts`, the matching
+  line's received quantity is increased, and the components are added to stock
+  in the same transaction.
+- Without a list, a regular stock receipt is recorded.
 
-1. A quantidade é registrada em `purchase_receipts`.
-2. A linha correspondente da compra recebe o valor recebido.
-3. Os componentes são adicionados ao estoque via `stock_in_transaction`.
-4. Quando todas as faltas forem recebidas, a lista muda para `executed`.
+## Loss workflow
 
-Se faltar recebimento, a lista permanece `waiting`.
+**Builds > Loss** opens a list of the components in the selected build's BOM.
+The component is never typed freely.
 
-## Fluxo de perdas
+The user picks the component and enters the quantity and reason. The domain
+verifies that the component belongs to the build's BOM and applies the loss to
+its reservations.
 
-**Montagens > Editar > Perda** abre uma lista dos componentes presentes na BOM
-da montagem selecionada. O componente nunca é informado livremente.
+## Viewing
 
-O usuário escolhe o componente, informa quantidade e motivo. O domínio verifica
-que o componente pertence à BOM da montagem e aplica a perda às reservas do
-componente.
+- **BOM > View**: opens the details of the selected board/revision.
+- **Builds > BOM** (`V`): opens the BOM of the selected build.
+- **Builds > Show list** (`v`): opens the linked purchase list.
+- **Movement > View**: opens the lines of the selected purchase list.
 
-## Visualização
+Inside a purchase list, `V` shows the selected component and `Enter`/`E` edits
+the line. `Esc` returns to the list with the same row selected.
 
-- **Montagens > Visualizar**: abre a BOM da placa/revisão da montagem selecionada.
-- **Movimentação > Visualizar**: abre as linhas da lista de compras selecionada.
-- **Movimentação > Adicionar**: registra uma chegada vinculada à lista selecionada.
-
-## Tabela de montagens
-
-A tabela inclui o vínculo da compra:
+## Builds table
 
 ```text
-ID | Placa | Revisão | Status | Planejado | Consumido | Instalado | Perdido | Lista | Custo
+ID | Board | Revision | Status | Planned | Consumed | Installed | Lost | List | Cost
 ```
 
-Quando `purchase_list` é diferente de zero, a linha da montagem é exibida em
-vermelho.
+When `purchase_list` is not zero, the build row is shown in red.
 
-## Navegação TUI
+## TUI navigation
 
-- `1` Componentes
-- `2` Estoque
-- `3` Placas
-- `4` Montagens
-- `5` Movimentação
+- `1` Components
+- `2` Stock
+- `3` BOM
+- `4` Builds
+- `5` Movement
+- `F1` help
+- `q` quit
 
-As ações principais são exibidas diretamente no painel superior:
+The actions of the current screen and their shortcuts are shown in the top
+panel.
 
-- `Adicionar`
-- `Editar`
-- `Deletar`
-- `Visualizar`
-
-No editor de campo, `↑/↓` seleciona o campo, `Enter` edita e `Esc` volta à lista
-de campos sem fechar todo o formulário.
+In the field editor, `↑`/`↓` selects a field, `Enter` edits it, and `Esc`
+returns to the field list without closing the form.
