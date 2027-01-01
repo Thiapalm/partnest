@@ -6,15 +6,18 @@ prefix="${PREFIX:-${HOME}/.local}"
 data_dir="${PARTNEST_DATA_DIR:-${HOME}/.local/share/partnest}"
 binary_source="${PARTNEST_BINARY:-${project_dir}/target/release/partnest}"
 desktop_dir="${DESKTOP_DIR:-${prefix}/share/applications}"
+install_service=false
 binary_is_explicit=false
 
 usage() {
     cat <<'EOF'
-Usage: installer/install.sh [--prefix DIR] [--data-dir DIR] [--binary FILE]
+Usage: installer/install.sh [--prefix DIR] [--data-dir DIR] [--binary FILE] [--service]
 
 Installs PartNest without downloading dependencies or files.
 If --binary is omitted, target/release/partnest is used. When it does not
 exist, cargo build --release --locked is attempted from the project directory.
+The --service option installs and enables a systemd user service for the local
+web daemon.
 EOF
 }
 
@@ -35,6 +38,10 @@ while (($# > 0)); do
             binary_source="$2"
             binary_is_explicit=true
             shift 2
+            ;;
+        --service)
+            install_service=true
+            shift
             ;;
         -h|--help)
             usage
@@ -81,6 +88,24 @@ Terminal=true
 Categories=Development;Electronics;
 EOF
 
+if [[ "$install_service" == true ]]; then
+    command -v systemctl >/dev/null 2>&1 || {
+        echo "systemctl is required for --service." >&2
+        exit 1
+    }
+    service_dir="${XDG_CONFIG_HOME:-${HOME}/.config}/systemd/user"
+    mkdir -p "$service_dir"
+    sed \
+        -e "s|%h/.local/bin/partnest|${bin_dir}/partnest|g" \
+        -e "s|%h/.local/share/partnest|${data_dir}|g" \
+        "${project_dir}/installer/partnest.service" \
+        > "${service_dir}/partnest.service"
+    systemctl --user daemon-reload
+    systemctl --user enable --now partnest.service
+    echo "PartNest daemon enabled as a systemd user service"
+fi
+
 echo "PartNest installed at ${bin_dir}/partnest"
 echo "Data directory: ${data_dir}"
 echo "Start with: ${bin_dir}/partnest --data-dir ${data_dir} tui"
+echo "Web interface: http://127.0.0.1:8080"

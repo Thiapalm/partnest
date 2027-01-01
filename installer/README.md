@@ -39,6 +39,28 @@ interface remains available with:
 partnest --data-dir "$HOME/.local/share/partnest" serve
 ```
 
+To run PartNest as a persistent local service, install the optional systemd
+user unit:
+
+```bash
+./installer/install.sh --service
+systemctl --user status partnest.service
+```
+
+The service exposes the web interface at `http://127.0.0.1:8080`. The TUI can
+be started in another terminal and uses the same SQLite data directory:
+
+```bash
+partnest --data-dir "$HOME/.local/share/partnest" tui
+```
+
+The `daemon` command is also available directly and is suitable for other
+service managers:
+
+```bash
+partnest --data-dir "$HOME/.local/share/partnest" daemon
+```
+
 ## macOS
 
 Extract the macOS artifact and run:
@@ -85,6 +107,7 @@ When the secrets are absent, unsigned artifacts are still produced.
 ```
 
 This removes the executable and desktop entry but preserves the database.
+Pass `--service` to also stop and remove the systemd user unit.
 To remove the database and all application data explicitly:
 
 ```bash
